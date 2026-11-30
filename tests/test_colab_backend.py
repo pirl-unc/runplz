@@ -128,6 +128,8 @@ def test_colab_config_rejects_invalid_fields(kwargs, match):
         ("T4", None, "T4"),
         ("l4", None, "L4"),
         ("G4", None, "G4"),
+        ("g4-96gb", None, "G4"),
+        ("rtx-pro-6000", None, "G4"),
         ("A100-40GB", None, "A100"),
         ("A100-80GB", None, "A100"),
         ("H100!", None, "H100"),
@@ -136,6 +138,7 @@ def test_colab_config_rejects_invalid_fields(kwargs, match):
         (None, 24, "L4"),
         (None, 40, "A100"),
         (None, 80, "H100"),
+        (None, 96, "G4"),
     ],
 )
 def test_gpu_flag_for_maps_colab_accelerators(gpu, min_gpu_memory, expected):
@@ -209,7 +212,7 @@ def test_colab_run_happy_path_with_high_mem_and_excludes(tmp_path):
     cfg = ColabConfig(auth="oauth2", on_finish="stop", max_runtime_seconds=900)
     app, fn = _make_app_and_fn(
         tmp_path,
-        gpu="H100!",
+        gpu="A100",
         min_memory=32,
         colab_config=cfg,
         env={"CUSTOM_FLAG": "1"},
@@ -257,17 +260,18 @@ def test_colab_run_happy_path_with_high_mem_and_excludes(tmp_path):
     assert ".env" not in uploaded_members
     assert "pkg.py" in uploaded_members
     assert "jobs/train.py" in uploaded_members
-    assert any("--gpu" in c and "H100" in c and "--high-mem" in c for c in calls)
+    assert any("--gpu" in c and "A100" in c and "--high-mem" in c for c in calls)
     assert any("exec" in c and "--timeout" in c and "0" in c for c in calls)
     assert any("stop" in c for c in calls)
     assert '"-m", "runplz._bootstrap"' in runner_text
     assert "CUSTOM_FLAG" in runner_text
 
 
-def test_colab_run_l4_skips_high_mem_and_leave_skips_stop(tmp_path, capsys):
+@pytest.mark.parametrize("gpu_name", ["L4", "G4", "H100"])
+def test_colab_run_single_shape_gpus_skip_high_mem_and_leave_skips_stop(tmp_path, capsys, gpu_name):
     app, fn = _make_app_and_fn(
         tmp_path,
-        gpu="L4",
+        gpu=gpu_name,
         min_memory=40,
         colab_config=ColabConfig(high_mem=True, on_finish="leave"),
     )
@@ -289,7 +293,7 @@ def test_colab_run_l4_skips_high_mem_and_leave_skips_stop(tmp_path, capsys):
         colab.run(app, fn, [], {})
 
     new_cmd = calls[0]
-    assert "--gpu" in new_cmd and "L4" in new_cmd
+    assert "--gpu" in new_cmd and gpu_name in new_cmd
     assert "--high-mem" not in new_cmd
     assert not any("stop" in c for c in calls)
     assert "leaving Colab session" in capsys.readouterr().out

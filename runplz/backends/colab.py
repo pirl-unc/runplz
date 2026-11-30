@@ -62,6 +62,8 @@ _COLAB_GPU_ALIASES = {
     "t4": "T4",
     "l4": "L4",
     "g4": "G4",
+    "g4-96gb": "G4",
+    "rtx-pro-6000": "G4",
     "a100": "A100",
     "a100-40gb": "A100",
     "a100-80gb": "A100",
@@ -75,11 +77,13 @@ _COLAB_VRAM_LADDER = (
     (24, "L4"),
     (40, "A100"),
     (80, "H100"),
+    (96, "G4"),
 )
 
-# High-RAM-only accelerators emit a warning if --high-mem is passed; keep the
-# flag clean when auto-enabling high_mem from min_memory.
-_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4"})
+# Single-shape / high-RAM-only accelerators reject `shape=hm` with HTTP 400 on
+# `/tun/m/assign` (G4, H100) or emit a warning (L4); omit `--high-mem` even when
+# `high_mem=True` or `min_memory > 12`.
+_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "G4", "H100"})
 
 _SESSION_LINE_RE = re.compile(
     r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s+\|\s+"
