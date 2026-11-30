@@ -584,3 +584,147 @@ def test_cli_does_not_override_a_script_assigned_repo_root(tmp_path):
 
     loaded = sys.modules["_runplz_user_job"]
     assert loaded.app.repo_root == monorepo.resolve()
+
+
+def test_cli_default_entrypoint_resolves_postponed_annotations(tmp_path):
+    """Issue #192: default entrypoint must resolve stringized annotations on the original fn."""
+    script = _write_job(
+        tmp_path,
+        """
+        from __future__ import annotations
+        from runplz import App, ColabConfig, Image
+
+        app = App("demo", colab_config=ColabConfig(dry_run=True))
+
+        @app.function(image=Image.from_registry("python"))
+        def work(steps: int = 1, enabled: bool = False):
+            pass
+        """,
+    )
+    dispatched: dict = {}
+
+    def fake_colab_run(app, function, args, kwargs, **backend_kwargs):
+        dispatched["args"] = args
+        dispatched["kwargs"] = kwargs
+
+    with mock.patch("runplz.backends.colab.run", fake_colab_run):
+        cli.main(["colab", str(script), "--no-log-file", "--steps", "3", "--enabled"])
+
+    assert dispatched["kwargs"] == {"steps": 3, "enabled": True}
+    assert type(dispatched["kwargs"]["steps"]) is int
+    assert dispatched["kwargs"]["enabled"] is True
+
+
+def test_cli_required_bool_flag_accepts_no_flag_and_rejects_omission(tmp_path, capsys):
+    """Issue #193: required boolean entrypoint arg accepts --no-flag and rejects omission."""
+    script = _write_job(
+        tmp_path,
+        """
+        from runplz import App
+
+        app = App("demo")
+
+        @app.local_entrypoint()
+        def main(enabled: bool):
+            print("enabled=", enabled)
+        """,
+    )
+    with mock.patch("runplz.backends.local.run", lambda *a, **kw: None):
+        cli.main(["local", str(script), "--no-log-file", "--no-enabled"])
+    assert "enabled= False" in capsys.readouterr().out
+
+    with mock.patch("runplz.backends.local.run", lambda *a, **kw: None):
+        cli.main(["local", str(script), "--no-log-file", "--enabled"])
+    assert "enabled= True" in capsys.readouterr().out
+
+    with mock.patch("runplz.backends.local.run", lambda *a, **kw: None):
+        cli.main(["local", str(script), "--no-log-file", "--enabled=false"])
+    assert "enabled= False" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["local", str(script), "--no-log-file"])
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--enabled" in err and "--no-enabled" in err
+
+
+def test_cli_does_not_swallow_entrypoint_output_flag_as_outputs_dir(tmp_path, capsys):
+    """Issue #194: outer parser must disable long-option abbreviations."""
+    script = _write_job(
+        tmp_path,
+        """
+        from runplz import App, Image
+
+        app = App("demo")
+
+        @app.function(image=Image.from_registry("python"))
+        def work():
+            pass
+
+        @app.local_entrypoint()
+        def main(output: str = "default"):
+            print("selected", output)
+            work.remote()
+        """,
+    )
+    captured: list[str] = []
+
+    def fake_local_run(app, function, args, kwargs, **backend_kwargs):
+        captured.append(backend_kwargs["outputs_dir"])
+
+    with mock.patch("runplz.backends.local.run", fake_local_run):
+        cli.main(["local", str(script), "--no-log-file", "--output", "wanted"])
+    assert "selected wanted" in capsys.readouterr().out
+    assert captured[-1] == "out"
+
+    with mock.patch("runplz.backends.local.run", fake_local_run):
+        cli.main(
+            [
+                "local",
+                str(script),
+                "--no-log-file",
+                "--outputs-dir",
+                "custom-out",
+                "--output",
+                "wanted",
+            ]
+        )
+    assert "selected wanted" in capsys.readouterr().out
+    assert captured[-1] == "custom-out"
+
+
+def test_cli_loads_job_with_sibling_import_and_preserves_precedence(tmp_path, monkeypatch, capsys):
+    """Issue #195: CLI loader adds script dir to sys.path without overriding earlier entries."""
+    import sys
+
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    (jobs_dir / "my_job_support_195.py").write_text("VALUE = 3\n")
+    (jobs_dir / "precedence_mod_195.py").write_text("SOURCE = 'sibling'\n")
+    (tmp_path / "precedence_mod_195.py").write_text("SOURCE = 'root'\n")
+    job_script = jobs_dir / "job.py"
+    job_script.write_text(
+        textwrap.dedent(
+            """
+            from my_job_support_195 import VALUE
+            from precedence_mod_195 import SOURCE
+            from runplz import App
+
+            app = App("demo")
+
+            @app.local_entrypoint()
+            def main():
+                print(f"VALUE={VALUE} SOURCE={SOURCE}")
+            """
+        )
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    for mod_name in ("my_job_support_195", "precedence_mod_195"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    cli.main(["local", "jobs/job.py", "--no-log-file"])
+
+    out = capsys.readouterr().out
+    assert "VALUE=3 SOURCE=root" in out

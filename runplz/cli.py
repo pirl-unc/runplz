@@ -66,7 +66,9 @@ def main(argv=None):
         return _kill_main(argv_list[1:], prog=argv_list[0])
 
     p = argparse.ArgumentParser(
-        prog="runplz", description="Run a Python @app.function on a chosen backend."
+        prog="runplz",
+        description="Run a Python @app.function on a chosen backend.",
+        allow_abbrev=False,
     )
     p.add_argument("backend", choices=list(registry.names()))
     p.add_argument("script", help="Path to a job script defining an App with @local_entrypoint.")
@@ -197,8 +199,9 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
         description=f"Arguments for @app.local_entrypoint def {entrypoint.__name__}(...):",
         add_help=False,  # --help is already owned by the outer parser
     )
+    hint_target = inspect.unwrap(entrypoint)
     try:
-        hints = typing.get_type_hints(entrypoint)
+        hints = typing.get_type_hints(hint_target)
     except Exception:
         hints = {}
     for name, param in sig.parameters.items():
@@ -253,9 +256,10 @@ def _coercer_for(declared_type, *, param_name, fail):
         try:
             return declared_type(value)
         except (TypeError, ValueError) as exc:
+            type_name = getattr(declared_type, "__name__", repr(declared_type))
             raise argparse.ArgumentTypeError(
                 f"entrypoint param --{param_name.replace('_', '-')} "
-                f"expected {declared_type.__name__}, got {value!r}: {exc}"
+                f"expected {type_name}, got {value!r}: {exc}"
             ) from exc
 
     return coerce
@@ -282,22 +286,23 @@ def _add_bool_flag(parser, flag, dest, has_default, default_value):
             f"expected true/false (or yes/no, 1/0) for {flag}; got {s!r}"
         )
 
+    target = parser if has_default else parser.add_mutually_exclusive_group(required=True)
     # --flag (no value → True), --flag=<bool>
-    parser.add_argument(
+    target.add_argument(
         flag,
         dest=dest,
         nargs="?",
         const=True,
-        default=(default_value if has_default else None),
+        default=(default_value if has_default else argparse.SUPPRESS),
         type=str_to_bool,
-        required=not has_default,
     )
     # --no-flag → False
     no_flag = flag.replace("--", "--no-", 1)
-    parser.add_argument(
+    target.add_argument(
         no_flag,
         dest=dest,
         action="store_false",
+        default=argparse.SUPPRESS,
     )
 
 
@@ -330,11 +335,25 @@ def _install_default_entrypoint_or_error(app, script_path, fail):
         return only_fn.remote(**kwargs)
 
     # Mirror the function's signature so _parse_entrypoint_args can build the
-    # right --flag set, and copy the name so the generated --help and error
-    # messages still point at something meaningful.
+    # right --flag set, preserve __wrapped__ so postponed annotations resolve
+    # against the original function's globals, and copy the name so generated
+    # --help and error messages still point at something meaningful.
     _default_entrypoint.__signature__ = inspect.signature(only_fn.fn)
     _default_entrypoint.__name__ = only_fn.name
+    _default_entrypoint.__wrapped__ = only_fn.fn
     app.entrypoint = _default_entrypoint
+
+
+def _add_script_dir_to_path(script_path: Path) -> None:
+    """Append the script's directory to sys.path so sibling imports resolve.
+
+    Matches `runplz.bootstrap._add_script_dir_to_path` (#89, #195): appending
+    preserves existing import precedence (CWD / repo root / stdlib / site-packages
+    stay ahead of the script's directory).
+    """
+    script_dir = str(script_path.resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.append(script_dir)
 
 
 def _load_app(script_path: Path):
@@ -344,6 +363,7 @@ def _load_app(script_path: Path):
     # would get no notice at all before the alias is removed in 4.0.
     warnings.filterwarnings("default", category=DeprecationWarning, module=r"runplz\..*")
     warnings.filterwarnings("default", category=DeprecationWarning, module="_runplz_user_job")
+    _add_script_dir_to_path(script_path)
     spec = importlib.util.spec_from_file_location("_runplz_user_job", script_path)
     module = importlib.util.module_from_spec(spec)
     sys.modules["_runplz_user_job"] = module

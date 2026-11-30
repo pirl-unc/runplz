@@ -99,9 +99,11 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 _WORKSPACE = {workspace!r}
@@ -143,17 +145,38 @@ def _stream(cmd, *, shell: bool = False, cwd=None, env=None, timeout=None) -> in
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
     assert proc.stdout is not None
+
+    def _pump() -> None:
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        except ValueError:
+            pass
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
     try:
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        rc = proc.wait(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            proc.kill()
         proc.wait()
+        reader.join(timeout=2.0)
+        if not reader.is_alive():
+            proc.stdout.close()
         raise
+    reader.join(timeout=5.0)
+    if not reader.is_alive():
+        proc.stdout.close()
+    return rc
 
 
 def _stream_check(cmd, *, shell: bool = False, cwd=None, env=None) -> None:
@@ -258,10 +281,14 @@ def _main() -> None:
         error_msg = f"{{type(exc).__name__}}: {{exc}}"
         print(f"[runplz] {{error_msg}}", file=sys.stderr, flush=True)
     finally:
-        with open(_RESULT_JSON, "w") as f:
-            json.dump({{"exit_code": exit_code, "error": error_msg}}, f)
-        with tarfile.open(_OUT_TAR, "w:gz") as tar:
+        out_tar_tmp = _OUT_TAR + ".tmp"
+        with tarfile.open(out_tar_tmp, "w:gz") as tar:
             tar.add(_OUT_DIR, arcname=".")
+        os.replace(out_tar_tmp, _OUT_TAR)
+        result_tmp = _RESULT_JSON + ".tmp"
+        with open(result_tmp, "w") as f:
+            json.dump({{"exit_code": exit_code, "error": error_msg}}, f)
+        os.replace(result_tmp, _RESULT_JSON)
         with open(_DONE_FLAG, "w") as f:
             f.write("done\\n")
 
@@ -954,6 +981,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 )
 
         _provision(session, allow_high_mem=want_high_mem)
+        session_active = True
         try:
             try:
                 _run_colab(
@@ -963,7 +991,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     cmd_timeout=300.0,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
-            except subprocess.CalledProcessError:
+            except subprocess.CalledProcessError as upload_exc:
                 if cfg.dry_run:
                     raise
                 print(
@@ -972,17 +1000,26 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     file=sys.stderr,
                     flush=True,
                 )
-                _run_colab(
+                stop_res = _run_colab(
                     [*base_cmd, "stop", "-s", session],
                     dry_run=False,
                     check=False,
+                    retries=_TRANSIENT_ATTEMPTS,
                     cmd_timeout=120.0,
                 )
+                if stop_res.returncode != 0:
+                    raise RuntimeError(
+                        f"Initial upload failed on Colab session {session!r}, and stopping it "
+                        f"failed (rc={stop_res.returncode}); refusing to allocate a replacement "
+                        f"session. Stop manually with: colab --auth={cfg.auth} stop -s {session}"
+                    ) from upload_exc
+                session_active = False
                 session = _session_name(app.name, function.name)
                 _provision(
                     session,
                     allow_high_mem=want_high_mem and not cfg.fallback_to_standard_mem,
                 )
+                session_active = True
                 _run_colab(
                     [*base_cmd, "upload", "-s", session, str(local_repo_tar), _REMOTE_REPO_TAR],
                     dry_run=False,
@@ -990,22 +1027,27 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     cmd_timeout=300.0,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
-            _run_colab_exec(
-                [*base_cmd, "exec", "-s", session, "-f", str(local_runner), "--timeout", "0"],
-                dry_run=cfg.dry_run,
-                cmd_timeout=float(timeout_s) + 600.0,
-                retries=_TRANSIENT_ATTEMPTS,
-                attach_cmd=[
-                    *base_cmd,
-                    "exec",
-                    "-s",
-                    session,
-                    "-f",
-                    str(local_attach),
-                    "--timeout",
-                    "0",
-                ],
-            )
+            exec_error: Optional[subprocess.CalledProcessError] = None
+            try:
+                _run_colab_exec(
+                    [*base_cmd, "exec", "-s", session, "-f", str(local_runner), "--timeout", "0"],
+                    dry_run=cfg.dry_run,
+                    cmd_timeout=float(timeout_s) + 600.0,
+                    retries=_TRANSIENT_ATTEMPTS,
+                    attach_cmd=[
+                        *base_cmd,
+                        "exec",
+                        "-s",
+                        session,
+                        "-f",
+                        str(local_attach),
+                        "--timeout",
+                        "0",
+                    ],
+                )
+            except subprocess.CalledProcessError as exc:
+                exec_error = exc
+
             if cfg.dry_run:
                 _run_colab(
                     [*base_cmd, "download", "-s", session, _REMOTE_RESULT_JSON, str(local_result)],
@@ -1017,59 +1059,120 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 )
                 return
 
-            # Always attempt to salvage /content/out before raising on failure.
+            # Always attempt to collect /content/out and result.json before
+            # teardown, including when exec/reconnect failed (the detached
+            # worker may have finished while log streaming was down). Use a
+            # tighter retry budget on the exec-error recovery path.
+            dl_retries = 2 if exec_error is not None else _TRANSFER_ATTEMPTS
+            dl_backoff = _TRANSIENT_BACKOFF_S if exec_error is not None else _TRANSFER_BACKOFF_S
+            dl_timeout = 60.0 if exec_error is not None else 300.0
+
             out_dl = _run_colab(
                 [*base_cmd, "download", "-s", session, _REMOTE_OUT_TAR, str(local_out_tar)],
                 dry_run=False,
                 check=False,
-                retries=_TRANSFER_ATTEMPTS,
-                backoff_s=_TRANSFER_BACKOFF_S,
+                retries=dl_retries,
+                cmd_timeout=dl_timeout,
+                backoff_s=dl_backoff,
             )
-            if out_dl.returncode == 0 and local_out_tar.is_file():
-                _extract_tar(local_out_tar, host_out)
+            out_ok = out_dl.returncode == 0 and local_out_tar.is_file()
+            out_extract_error: Optional[Exception] = None
+            if out_ok:
+                try:
+                    _extract_tar(local_out_tar, host_out)
+                except Exception as exc:
+                    if exec_error is None:
+                        raise
+                    out_ok = False
+                    out_extract_error = exc
+                    print(
+                        f"[runplz] warning: failed to extract salvaged outputs: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
             res_dl = _run_colab(
                 [*base_cmd, "download", "-s", session, _REMOTE_RESULT_JSON, str(local_result)],
                 dry_run=False,
                 check=False,
-                retries=_TRANSFER_ATTEMPTS,
-                backoff_s=_TRANSFER_BACKOFF_S,
+                retries=dl_retries,
+                cmd_timeout=dl_timeout,
+                backoff_s=dl_backoff,
             )
-            if res_dl.returncode != 0 or not local_result.is_file():
+            receipt = None
+            if res_dl.returncode == 0 and local_result.is_file():
+                try:
+                    parsed = json.loads(local_result.read_text())
+                    if isinstance(parsed, dict):
+                        receipt = parsed
+                except (OSError, ValueError):
+                    receipt = None
+
+            if receipt is None:
+                if exec_error is not None:
+                    raise exec_error
                 raise RuntimeError(
                     f"Colab session {session!r} finished without a result receipt "
                     f"({_REMOTE_RESULT_JSON}); partial outputs (if any) were saved to {host_out}."
                 )
-            receipt = json.loads(local_result.read_text())
+
             exit_code = int(receipt.get("exit_code", 1))
             if exit_code != 0:
                 detail = receipt.get("error") or f"exit code {exit_code}"
-                raise RuntimeError(
+                msg = (
                     f"Colab job {function.name!r} failed ({detail}). "
                     f"Partial outputs (if any) were salvaged to {host_out}."
                 )
-        finally:
-            if cfg.on_finish == "stop":
-                unwinding = sys.exc_info()[0] is not None
-                try:
-                    _run_colab(
-                        [*base_cmd, "stop", "-s", session],
-                        dry_run=cfg.dry_run,
-                        check=not unwinding,
-                        cmd_timeout=120.0,
-                    )
-                except Exception:
-                    if not unwinding:
-                        raise
-                    print(
-                        f"[runplz] warning: failed to stop Colab session {session!r}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            else:
+                if exec_error is not None:
+                    raise RuntimeError(msg) from exec_error
+                raise RuntimeError(msg)
+
+            if not out_ok:
+                detail = (
+                    str(out_extract_error)
+                    if out_extract_error is not None
+                    else f"download exited with code {out_dl.returncode}"
+                )
+                msg = (
+                    f"Colab job {function.name!r} succeeded on session {session!r}, "
+                    f"but failed to collect output archive {_REMOTE_OUT_TAR} ({detail}); "
+                    f"outputs in {host_out} are incomplete."
+                )
+                if exec_error is not None:
+                    raise RuntimeError(msg) from exec_error
+                raise RuntimeError(msg)
+
+            if exec_error is not None:
                 print(
-                    f"[runplz] leaving Colab session {session!r} running (on_finish='leave'). "
-                    f"Stop manually with: colab --auth={cfg.auth} stop -s {session}",
+                    f"[runplz] colab log stream disconnected (rc={exec_error.returncode}), "
+                    f"but worker receipt confirmed exit_code=0 and outputs were recovered "
+                    f"to {host_out}.",
+                    file=sys.stderr,
                     flush=True,
                 )
+        finally:
+            if session_active:
+                if cfg.on_finish == "stop":
+                    unwinding = sys.exc_info()[0] is not None
+                    try:
+                        _run_colab(
+                            [*base_cmd, "stop", "-s", session],
+                            dry_run=cfg.dry_run,
+                            check=not unwinding,
+                            cmd_timeout=120.0,
+                        )
+                    except Exception:
+                        if not unwinding:
+                            raise
+                        print(
+                            f"[runplz] warning: failed to stop Colab session {session!r}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                else:
+                    print(
+                        f"[runplz] leaving Colab session {session!r} running (on_finish='leave'). "
+                        f"Stop manually with: colab --auth={cfg.auth} stop -s {session}",
+                        flush=True,
+                    )
     print(f"Colab run complete. Outputs in {host_out}", flush=True)

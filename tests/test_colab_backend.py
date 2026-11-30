@@ -326,6 +326,7 @@ def test_colab_run_salvages_outputs_and_stops_on_nonzero_exit(tmp_path):
 
 def test_colab_run_missing_receipt_and_stop_error_during_unwind(tmp_path, capsys):
     app, fn = _make_app_and_fn(tmp_path, gpu=None)
+    slept: list[float] = []
 
     def fake_run(cmd, check=False, **kwargs):
         if "download" in cmd:
@@ -338,10 +339,12 @@ def test_colab_run_missing_receipt_and_stop_error_during_unwind(tmp_path, capsys
         mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/local/bin/colab"),
         mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
         mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+        mock.patch("runplz.backends.colab.time.sleep", side_effect=slept.append),
     ):
         with pytest.raises(RuntimeError, match="without a result receipt"):
             colab.run(app, fn, [], {})
 
+    assert slept == [5.0, 10.0, 15.0, 20.0, 25.0] * 2
     assert "warning: failed to stop Colab session" in capsys.readouterr().err
 
 
@@ -807,3 +810,341 @@ def test_colab_reprovisions_session_when_initial_upload_fails(tmp_path: Path):
     assert new_sessions[0][0] != new_sessions[1][0]
     assert stopped_sessions == [new_sessions[0][0], new_sessions[1][0]]
     assert (tmp_path / "out" / "ok.txt").read_text() == "reprovisioned"
+
+
+def test_colab_worker_enforces_timeout_while_streaming_output(tmp_path: Path):
+    """Issue #188: worker _stream must enforce timeout while child holds stdout open."""
+    import os
+    import sys
+    import time
+
+    repo_root = Path(__file__).resolve().parents[1]
+    job_src = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from runplz import App, Image\n"
+        "app = App('timeout-demo')\n"
+        "@app.function(image=Image.from_registry('python'))\n"
+        "def slow():\n"
+        "    Path(os.environ['RUNPLZ_OUT'], 'partial.txt').write_text('started\\n')\n"
+        "    print('tick', flush=True)\n"
+        "    time.sleep(5.0)\n"
+        "    print('finished', flush=True)\n"
+    )
+    repo_tar = tmp_path / "repo.tar.gz"
+    _write_tar(repo_tar, {"job.py": job_src.encode("utf-8")})
+
+    workspace = tmp_path / "workspace"
+    out_dir = tmp_path / "out"
+    out_tar = tmp_path / "out.tar.gz"
+    result_json = tmp_path / "result.json"
+    done_flag = tmp_path / "done"
+
+    worker_src = colab._WORKER_TEMPLATE.format(
+        workspace=str(workspace),
+        out_dir=str(out_dir),
+        repo_tar=str(repo_tar),
+        out_tar=str(out_tar),
+        result_json=str(result_json),
+        done_flag=str(done_flag),
+        image_ops=[],
+        container_env={
+            "RUNPLZ_OUT": str(out_dir),
+            "RUNPLZ_SCRIPT": str(workspace / "job.py"),
+            "RUNPLZ_FUNCTION": "slow",
+            "RUNPLZ_ARGS": "[]",
+            "RUNPLZ_KWARGS": "{}",
+        },
+        preconditions={},
+        timeout=1,
+    )
+    worker_py = tmp_path / "worker.py"
+    worker_py.write_text(worker_src)
+
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-u", str(worker_py)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    elapsed = time.monotonic() - t0
+
+    assert proc.returncode == 0
+    assert elapsed < 4.0
+    assert "tick" in proc.stdout
+    assert "finished" not in proc.stdout
+    assert done_flag.is_file()
+    receipt = json.loads(result_json.read_text())
+    assert receipt["exit_code"] == 124
+    assert "timed out" in receipt["error"]
+    assert out_tar.is_file()
+    with tarfile.open(out_tar, "r:gz") as tar:
+        member = tar.extractfile("./partial.txt") or tar.extractfile("partial.txt")
+        assert member is not None
+        assert member.read() == b"started\n"
+
+
+@pytest.mark.parametrize("download_rc", [1, 0])
+def test_colab_run_fails_when_output_archive_not_collected(tmp_path: Path, capsys, download_rc):
+    """Issue #189: a failed or missing output archive download must fail the run."""
+    app, fn = _make_app_and_fn(tmp_path, gpu=None)
+    stopped: list[str] = []
+
+    def fake_run(cmd, check=False, **kwargs):
+        if "download" in cmd and cmd[-2].endswith("out.tar.gz"):
+            # Even if rc == 0, do not write the local archive file to verify existence check.
+            return subprocess.CompletedProcess(cmd, download_rc, stdout="", stderr="download err")
+        if "download" in cmd and cmd[-2].endswith("result.json"):
+            Path(cmd[-1]).write_text(json.dumps({"exit_code": 0, "error": ""}))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "stop" in cmd:
+            stopped.append(cmd[cmd.index("-s") + 1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/local/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        with pytest.raises(RuntimeError, match="failed to collect output archive"):
+            colab.run(app, fn, [], {})
+
+    assert "Colab run complete" not in capsys.readouterr().out
+    assert len(stopped) == 1
+
+
+def test_colab_reprovision_refuses_replacement_when_first_stop_fails(tmp_path: Path, capsys):
+    """Issue #190: do not allocate a replacement session if stopping the first fails."""
+    app, fn = _make_app_and_fn(
+        tmp_path,
+        colab_config=ColabConfig(high_mem=True, fallback_to_standard_mem=True),
+        gpu="A100",
+    )
+    active_sessions: set[str] = set()
+    created_sessions: list[str] = []
+    stop_attempts: list[str] = []
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        if "new" in cmd:
+            sess = cmd[cmd.index("-s") + 1]
+            created_sessions.append(sess)
+            active_sessions.add(sess)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "upload" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="SSL error")
+        if "stop" in cmd:
+            sess = cmd[cmd.index("-s") + 1]
+            stop_attempts.append(sess)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="stop failed")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        with pytest.raises(RuntimeError, match="refusing to allocate a replacement") as exc_info:
+            colab.run(app, fn, [], {}, outputs_dir="out")
+
+    assert len(created_sessions) == 1
+    first_session = created_sessions[0]
+    assert first_session in str(exc_info.value)
+    assert f"stop -s {first_session}" in str(exc_info.value)
+    assert first_session in active_sessions
+    assert len(stop_attempts) >= 3
+
+
+def test_colab_reprovision_recovers_after_transient_stop_failure(tmp_path: Path):
+    """Issue #190: a transient stop failure during reprovision succeeds on retry."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="A100")
+    active_sessions: set[str] = set()
+    created: list[str] = []
+    first_stop_calls = 0
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        nonlocal first_stop_calls
+        if "new" in cmd:
+            sess = cmd[cmd.index("-s") + 1]
+            created.append(sess)
+            active_sessions.add(sess)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "upload" in cmd:
+            sess = cmd[cmd.index("-s") + 1]
+            rc = 1 if sess == created[0] else 0
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+        if "stop" in cmd:
+            sess = cmd[cmd.index("-s") + 1]
+            if sess == created[0]:
+                first_stop_calls += 1
+                if first_stop_calls == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient")
+            active_sessions.discard(sess)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "download" in cmd:
+            dest = Path(cmd[-1])
+            if dest.name == "result.json":
+                dest.write_text(json.dumps({"exit_code": 0, "error": ""}))
+            else:
+                _write_tar(dest, {"ok.txt": b"recovered"})
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        colab.run(app, fn, [], {}, outputs_dir="out")
+
+    assert len(created) == 2
+    assert first_stop_calls == 2
+    assert active_sessions == set()
+    assert (tmp_path / "out" / "ok.txt").read_text() == "recovered"
+
+
+def test_colab_exec_reconnect_failure_recovers_artifacts_before_stop(tmp_path: Path, capsys):
+    """Issue #191: attempt bounded download before stop when exec reconnects exhaust."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="T4")
+    events: list[str] = []
+
+    def fake_exec(cmd, *, cmd_timeout, hang_grace_s=5.0):
+        script_name = Path(cmd[cmd.index("-f") + 1]).name
+        events.append(f"exec:{script_name}")
+        return (1, True) if script_name == "runner.py" else (1, False)
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        sub = next(tok for tok in cmd[1:] if not tok.startswith("-"))
+        if sub == "download":
+            remote = cmd[-2]
+            dest = Path(cmd[-1])
+            events.append(f"download:{Path(remote).name}")
+            if remote.endswith("out.tar.gz"):
+                _write_tar(dest, {"artifact.txt": b"saved-while-disconnected"})
+            elif remote.endswith("result.json"):
+                dest.write_text(json.dumps({"exit_code": 0, "error": ""}))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        events.append(sub)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", side_effect=fake_exec),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        colab.run(app, fn, [], {}, outputs_dir="out")
+
+    assert events == [
+        "new",
+        "upload",
+        "exec:runner.py",
+        "exec:attach.py",
+        "exec:attach.py",
+        "exec:attach.py",
+        "download:runplz-out.tar.gz",
+        "download:runplz-result.json",
+        "stop",
+    ]
+    assert (tmp_path / "out" / "artifact.txt").read_text() == "saved-while-disconnected"
+    assert "outputs were recovered" in capsys.readouterr().err
+
+
+def test_colab_exec_reconnect_failure_retains_transport_error_when_outcome_unknown(
+    tmp_path: Path,
+):
+    """Issue #191: salvage archive before stop and retain transport error without a receipt."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="T4")
+    events: list[str] = []
+
+    def fake_exec(cmd, *, cmd_timeout, hang_grace_s=5.0):
+        script_name = Path(cmd[cmd.index("-f") + 1]).name
+        events.append(f"exec:{script_name}")
+        return (1, True) if script_name == "runner.py" else (1, False)
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        sub = next(tok for tok in cmd[1:] if not tok.startswith("-"))
+        if sub == "download":
+            remote = cmd[-2]
+            dest = Path(cmd[-1])
+            events.append(f"download:{Path(remote).name}")
+            if remote.endswith("out.tar.gz"):
+                _write_tar(dest, {"checkpoint.pt": b"partial"})
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404")
+        events.append(sub)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", side_effect=fake_exec),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        with pytest.raises(subprocess.CalledProcessError):
+            colab.run(app, fn, [], {}, outputs_dir="out")
+
+    assert events.index("download:runplz-out.tar.gz") < events.index("stop")
+    assert events.index("download:runplz-result.json") < events.index("stop")
+    assert (tmp_path / "out" / "checkpoint.pt").read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize(
+    ("tar_mode", "receipt_payload", "match"),
+    [
+        ("corrupt", None, None),
+        ("missing", {"exit_code": 0, "error": ""}, "failed to collect output archive"),
+        ("valid", {"exit_code": 2, "error": "OOM"}, "OOM"),
+    ],
+)
+def test_colab_exec_reconnect_failure_handles_partial_and_failed_recovery(
+    tmp_path: Path, capsys, tar_mode, receipt_payload, match
+):
+    """Issue #191: cover corrupt tar, missing tar with ok receipt, and nonzero receipt."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="T4")
+
+    def fake_exec(cmd, *, cmd_timeout, hang_grace_s=5.0):
+        script_name = Path(cmd[cmd.index("-f") + 1]).name
+        return (1, True) if script_name == "runner.py" else (1, False)
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        sub = next(tok for tok in cmd[1:] if not tok.startswith("-"))
+        if sub == "download":
+            remote = cmd[-2]
+            dest = Path(cmd[-1])
+            if remote.endswith("out.tar.gz"):
+                if tar_mode == "valid":
+                    _write_tar(dest, {"partial.txt": b"x"})
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if tar_mode == "corrupt":
+                    dest.write_bytes(b"not-a-tar")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404")
+            if receipt_payload is None:
+                dest.write_text("{bad-json")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            dest.write_text(json.dumps(receipt_payload))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", side_effect=fake_exec),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        if match is None:
+            with pytest.raises(subprocess.CalledProcessError):
+                colab.run(app, fn, [], {}, outputs_dir="out")
+            assert "warning: failed to extract salvaged outputs" in capsys.readouterr().err
+        else:
+            with pytest.raises(RuntimeError, match=match):
+                colab.run(app, fn, [], {}, outputs_dir="out")
