@@ -318,7 +318,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         **function.env,
     }
 
-    image_src = _render_modal_image(function.image, repo=repo)
+    image_src = _render_modal_image(
+        function.image,
+        repo=repo,
+        exclude=app.modal_config.exclude,
+        script_rel=rel_script,
+    )
     image_src += "\nimage = image.env(_CONTAINER_ENV)"
 
     # Modal's @app.function accepts memory in MB; our API uses GB. Convert.
@@ -568,7 +573,54 @@ def _modal_default_gpu_for_vram(min_gpu_memory) -> str:
     )
 
 
-def _render_modal_image(image, *, repo: Path) -> str:
+_MODAL_NOISE_EXCLUDES = (
+    ".git",
+    ".venv",
+    "__pycache__",
+    "*.egg-info",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+)
+
+
+def _read_gitignore_patterns(local_dir: Path) -> list[str]:
+    """Read non-empty, non-comment patterns from `local_dir/.gitignore` if present."""
+    gitignore = local_dir / ".gitignore"
+    if not gitignore.is_file():
+        return []
+    patterns: list[str] = []
+    for raw in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _build_modal_ignore_list(local_dir: Path, exclude: tuple[str, ...] = ()) -> list[str]:
+    """Combine secret excludes, VCS/cache noise, `.gitignore`, and user excludes."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for pat in (
+        *DEFAULT_TRANSFER_EXCLUDES,
+        *_MODAL_NOISE_EXCLUDES,
+        *_read_gitignore_patterns(local_dir),
+        *exclude,
+    ):
+        if pat not in seen:
+            seen.add(pat)
+            ordered.append(pat)
+    return ordered
+
+
+def _render_modal_image(
+    image,
+    *,
+    repo: Path,
+    exclude: tuple[str, ...] = (),
+    script_rel: Path | None = None,
+) -> str:
     """Render an `image = ...` assignment using Modal's Image DSL.
 
     Maps our Image layer ops 1:1 onto modal.Image methods.
@@ -593,16 +645,24 @@ def _render_modal_image(image, *, repo: Path) -> str:
             editable = kw.get("editable", "1") == "1"
             local_dir = (repo / path).resolve()
             flags = "-e " if editable else ""
-            # Plumb the shared secret-exclude list into Modal's add_local_dir
-            # so `.env` / ssh keys / credentials.json don't get baked into
-            # an image layer and uploaded to Modal. See runplz/excludes.py.
-            ignore_list = list(DEFAULT_TRANSFER_EXCLUDES)
+            # Plumb secret excludes, VCS/cache noise, `.gitignore`, and
+            # `ModalConfig.exclude` into Modal's `add_local_dir` so large
+            # untracked/excluded trees (e.g. `artifacts/`, `data/`, `.git/`)
+            # are pruned instead of uploaded into the Modal image layer.
+            ignore_list = _build_modal_ignore_list(local_dir, exclude=exclude)
             lines.append(
                 f"image = image.add_local_dir({str(local_dir)!r}, "
                 f"remote_path='/workspace', copy=True, "
                 f"ignore={ignore_list!r}).run_commands("
                 f"'pip install {flags}/workspace')"
             )
+            if script_rel is not None and (exclude or (local_dir / ".gitignore").is_file()):
+                script_abs = (repo / script_rel).resolve()
+                if script_abs.is_file():
+                    lines.append(
+                        f"image = image.add_local_file({str(script_abs)!r}, "
+                        f"remote_path={f'/workspace/{script_rel.as_posix()}'!r}, copy=True)"
+                    )
         elif op.kind == "run" and op.args:
             args = ", ".join(repr(a) for a in op.args)
             lines.append(f"image = image.run_commands({args})")

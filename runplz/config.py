@@ -211,10 +211,24 @@ class ModalConfig:
     """
 
     detach: bool = False
+    # Extra dockerignore/gitignore-style patterns excluded when Modal copies the
+    # local repo into `/workspace` via `Image.pip_install_local_dir(...)`. The
+    # entrypoint script itself is always preserved.
+    exclude: tuple = ()
 
     def __post_init__(self):
         if not isinstance(self.detach, bool):
             raise ValueError("ModalConfig.detach must be a bool.")
+        if not isinstance(self.exclude, tuple):
+            raise ValueError(
+                f"ModalConfig.exclude must be a tuple of glob patterns; "
+                f"got {type(self.exclude).__name__}."
+            )
+        for pattern in self.exclude:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError(
+                    f"ModalConfig.exclude entries must be non-empty strings; got {pattern!r}."
+                )
 
 
 _VALID_CLOUD_ON_FINISH = ("delete", "stop", "leave")
