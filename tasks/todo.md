@@ -1,3 +1,29 @@
+## 2026-11-30 PR Plan — Colab runtime/cleanup & CLI fixes (#188–#196)
+
+Branch: `fix/colab-and-cli-bugs` (after PR #187 and PR #186)
+
+- [x] #188: Enforce job timeout while streaming stdout in generated Colab worker `_stream` (daemon reader thread + `proc.wait(timeout=...)` + process-group kill) and atomically write `_OUT_TAR` before `_RESULT_JSON`
+- [x] #189: Require successful output archive download + local archive existence before reporting Colab success
+- [x] #190: Retry and verify stop of the broken first Colab session during upload recovery; refuse to allocate a replacement session and surface the unresolved session if stop fails
+- [x] #191: Attempt bounded artifact and receipt collection before session stop when `colab exec` / reconnect exhausts; retain the transport error when remote outcome is unknown
+- [x] #192: Set `__wrapped__` on default CLI entrypoint and resolve postponed annotations via `inspect.unwrap(entrypoint)`
+- [x] #193: Use a required mutually exclusive group for required boolean entrypoint flags so `--no-flag` satisfies the requirement and omitting both fails
+- [x] #194: Pass `allow_abbrev=False` to the outer `runplz` `ArgumentParser` so `--output` is not consumed as `--outputs-dir`
+- [x] #195: Append the script's directory to `sys.path` in `cli._load_app`, matching `bootstrap._add_script_dir_to_path` (#89) and preserving existing import precedence
+- [x] #196: Stub `runplz.backends.colab.time.sleep` in `test_colab_run_missing_receipt_and_stop_error_during_unwind`
+- [x] Rebase onto `main` after PR #187 + PR #186 merge, bump version to `4.6.7`, run `./format.sh`, `./lint.sh`, `./test.sh`
+- [ ] Merge PR and deploy via `./deploy.sh`
+
+### Review
+
+All nine issues (#188–#196) reproduced and covered by targeted regression tests:
+- Colab worker timeout (#188) runs the rendered worker against a 5s job with `timeout=1` and verifies exit code 124, `out.tar.gz` salvage, and prompt termination.
+- Colab archive collection (#189) verifies both nonzero download exit codes and exit-0-without-local-file raise `RuntimeError` even when `result.json` reports `exit_code == 0`.
+- Colab upload recovery (#190) verifies persistent `stop` failure refuses to allocate a replacement session and surfaces the unresolved session, while transient `stop` failure recovers cleanly on retry.
+- Colab exec reconnect exhaustion (#191) verifies bounded download happens before `stop`, recovering already-written artifacts and retaining `CalledProcessError` when remote outcome is unknown.
+- CLI tests (#192–#195) cover postponed annotations on default entrypoints, required booleans with `--no-flag` and omission, `--output` alongside `--outputs-dir`, and sibling imports preserving `sys.path` precedence.
+- Offline receipt test (#196) stubs `time.sleep` and asserts the retry backoff schedule, cutting Colab backend test wall time from ~153s to ~3s.
+
 ## 2026-11-21 PR Plan — Google Colab backend (`colab`)
 
 Branch: `colab-backend` (off `main` @ 4.5.5)
