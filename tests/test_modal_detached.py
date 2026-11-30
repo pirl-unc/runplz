@@ -732,7 +732,8 @@ def test_provider_termination_allows_status_and_committed_artifact_salvage(
     lookup_response = getattr(api_pb2, "FunctionCallFromIdResponse", None)
     if lookup_response is not None:
         stub.FunctionCallFromId = mock.AsyncMock(return_value=lookup_response(num_inputs=1))
-    client = SimpleNamespace(_snapshotted=False, stub=stub)
+    # Modal 1.6+ reads `client._stub`; earlier SDKs read `client.stub`.
+    client = SimpleNamespace(_snapshotted=False, stub=stub, _stub=stub)
     call = modal_sdk.FunctionCall.from_id("fc-call", client=client)
     call.hydrate(client=client)
     sdk[0].FunctionCall.from_id.return_value = call

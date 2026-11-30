@@ -670,3 +670,37 @@ def test_the_readme_volume_example_is_executable_as_written():
     body_free = body_free.replace('torch.save(model.state_dict(), "/out/weights.pt")', "pass")
     exec(compile(body_free, "<README>", "exec"), namespace)
     assert namespace["app"].functions["train"].volumes == {"/out": "training-outputs"}
+
+
+def test_modal_config_exclude_validation():
+    from runplz import ModalConfig
+
+    cfg = ModalConfig(exclude=("artifacts", "data/raw"))
+    assert cfg.exclude == ("artifacts", "data/raw")
+    with pytest.raises(ValueError, match="tuple"):
+        ModalConfig(exclude=["artifacts"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty"):
+        ModalConfig(exclude=("",))
+
+
+def test_render_modal_image_honors_gitignore_noise_and_exclude_and_preserves_script(tmp_path):
+    (tmp_path / ".gitignore").write_text("# comment\nartifacts/\nmodal_runs/\n\n")
+    script_rel = Path("experiments/exp1/train.py")
+    (tmp_path / script_rel).parent.mkdir(parents=True)
+    (tmp_path / script_rel).write_text("print('ok')\n")
+
+    img = Image.from_registry("ubuntu:22.04").pip_install_local_dir(".", editable=True)
+    src = modal_backend._render_modal_image(
+        img,
+        repo=tmp_path,
+        exclude=("experiments", "data/iedb"),
+        script_rel=script_rel,
+    )
+    assert "'.git'" in src
+    assert "'artifacts/'" in src
+    assert "'modal_runs/'" in src
+    assert "'experiments'" in src
+    assert "'data/iedb'" in src
+    assert "add_local_file(" in src
+    assert "remote_path='/workspace/experiments/exp1/train.py'" in src
+    assert "copy=True" in src
