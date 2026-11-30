@@ -576,11 +576,14 @@ teardown.
 
 ### ModalConfig
 
-`ModalConfig(detach=False)` keeps the default attached behavior: wait for
+`ModalConfig(detach=False, exclude=())` keeps the default attached behavior: wait for
 completion, then download outputs. Set `detach=True` to return after submission
 and collect persistent outputs later. `runplz modal --detach` / `--no-detach`
 and `app.bind("modal", detach=True/False)` override the config for that binding.
-These overrides are rejected on other backends. Modal still reads credentials
+These overrides are rejected on other backends. Pass `exclude=("experiments", ...)`
+to omit large tracked directories (in addition to `.gitignore` and VCS/cache noise)
+from `Image.pip_install_local_dir(...)`; the entrypoint script itself is always
+preserved. Modal still reads credentials
 and environment from its own CLI configuration; resources remain on the function.
 
 ### ColabConfig

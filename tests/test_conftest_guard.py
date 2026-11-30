@@ -317,6 +317,7 @@ def test_guard_allows_harmless_modal_cli_when_opted_in(cmd):
 @pytest.mark.live_modal
 def test_guard_allows_modal_control_plane_delegation_when_opted_in():
     client = mock.Mock()
+    client._closed = False
     client._reset_on_pid_change = mock.AsyncMock()
     expected_channel = object()
     client._connection_manager.get_or_create_channel = mock.AsyncMock(return_value=expected_channel)
