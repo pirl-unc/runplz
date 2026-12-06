@@ -54,9 +54,10 @@ class Function:
         # min_memory / min_gpu_memory). num_gpus is the legacy alias — kept
         # so existing scripts don't break. Setting both with conflicting
         # values is rejected so we never silently drop one.
-        num_gpus = _coalesce_min_gpus(fn.__name__, min_gpus=min_gpus, num_gpus=num_gpus)
+        fn_name: str = getattr(fn, "__name__")
+        num_gpus = _coalesce_min_gpus(fn_name, min_gpus=min_gpus, num_gpus=num_gpus)
         _validate_resources(
-            fn_name=fn.__name__,
+            fn_name=fn_name,
             gpu=gpu,
             min_cpu=min_cpu,
             min_memory=min_memory,
@@ -73,7 +74,7 @@ class Function:
         # through the normal return path. Names, not live volume objects: the
         # Modal backend generates an entrypoint file and shells to `modal run`,
         # so nothing constructed in this process crosses into it.
-        self.volumes = _validate_volumes(fn.__name__, volumes)
+        self.volumes = _validate_volumes(fn_name, volumes)
         # Resource requests — all minimums. Units: vCPUs (float OK), GB for
         # everything memory/disk-related. Each backend picks a matching
         # instance (Modal: direct; Brev: via `brev search`).
@@ -103,15 +104,15 @@ class Function:
         self.num_gpus = num_gpus
         self.min_gpus = num_gpus
         self.timeout = timeout
-        self.env = _normalize_env(fn.__name__, env)
+        self.env = _normalize_env(fn_name, env)
         # Preconditions: declarative remote-state requirements probed *after*
         # rsync_up but *before* bootstrap, so a misprovisioned box (small
         # /dev/shm, full disk, missing GPU) fails fast instead of wasting
         # paid GPU minutes on a doomed run. See runplz/backends/ssh_common.py
         # `check_preconditions`. v1 keys: shm_gb, disk_free_gb, gpu_count,
         # gpu_memory_gb. Issue #56.
-        self.preconditions = _normalize_preconditions(fn.__name__, preconditions)
-        self.name = fn.__name__
+        self.preconditions = _normalize_preconditions(fn_name, preconditions)
+        self.name = fn_name
         self.module_file = str(Path(inspect.getfile(fn)).resolve())
 
     def local(self, *args, **kwargs):
@@ -224,7 +225,7 @@ class App:
                 # entrypoint to disambiguate. Issue #87.
                 raise ValueError(
                     f"{self.name} already has an @app.local_entrypoint "
-                    f"({self.entrypoint.__name__}); only one is allowed. "
+                    f"({getattr(self.entrypoint, '__name__')}); only one is allowed. "
                     f"Remove one, or have it call the other."
                 )
             self.entrypoint = fn
@@ -447,15 +448,15 @@ class App:
         # Checked here, not in a backend: every backend funnels through this
         # method, and the provisioning ones would otherwise create and pay for
         # a box before noticing that no repo could be staged to it.
-        self.require_repo_root(context=f"{function.name}.remote(...)")
+        repo_root = self.require_repo_root(context=f"{function.name}.remote(...)")
         # The backends compute the script's path *relative to* repo_root to
         # find it on the remote. If it is not underneath, `relative_to` raises
         # -- but only after a provisioning backend has created a paid box,
         # waited for ssh and rsynced the whole tree up. Check it here instead.
         script = Path(function.module_file).resolve()
-        if not script.is_relative_to(self.repo_root):
+        if not script.is_relative_to(repo_root):
             raise ValueError(
-                f"App.repo_root ({self.repo_root}) does not contain "
+                f"App.repo_root ({repo_root}) does not contain "
                 f"{function.name}'s script ({script}). runplz stages repo_root "
                 f"to the remote and locates the script inside it, so the script "
                 f"must live under it."

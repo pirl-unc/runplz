@@ -1261,6 +1261,7 @@ def rsync_down(
         else:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                assert timeout_s is not None
                 raise subprocess.TimeoutExpired(cmd, timeout_s)
             run_local(cmd, timeout_s=remaining)
 
@@ -2933,6 +2934,7 @@ def tail_and_wait_for_detached(
             # The tail blocks until the job ends, so without a bound there is
             # no moment at which silence could be noticed. This is what wakes
             # the loop; it is not a timeout on anything.
+            assert max_inactivity_seconds is not None
             bounds.append(float(min(INACTIVITY_POLL_INTERVAL_S, max_inactivity_seconds)))
         return min(bounds) if bounds else None
 
@@ -3124,6 +3126,7 @@ def stream_and_wait(
             # `docker logs -f` blocks until the container ends, so without a
             # bound there is no moment at which silence could be noticed. This
             # is what wakes the loop; it is not a timeout on anything.
+            assert max_inactivity_seconds is not None
             bounds.append(float(min(INACTIVITY_POLL_INTERVAL_S, max_inactivity_seconds)))
         return min(bounds) if bounds else None
 

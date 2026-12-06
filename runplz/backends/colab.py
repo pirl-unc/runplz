@@ -439,6 +439,7 @@ def gpu_flag_for(
                 f"GPU {gpu!r} is not supported on Google Colab. Supported Colab GPUs: {supported}."
             )
         return mapped
+    assert min_gpu_memory is not None
     for vram_gb, model in _COLAB_VRAM_LADDER:
         if min_gpu_memory <= vram_gb:
             return model
@@ -683,16 +684,19 @@ def _exec_colab_once(
         bufsize=1,
     )
     assert proc.stdout is not None
-    state = {"started": False, "hang_seen_at": None}
+    stdout = proc.stdout
+    started = False
+    hang_seen_at: Optional[float] = None
 
     def _pump() -> None:
-        for line in proc.stdout:
+        nonlocal started, hang_seen_at
+        for line in stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
             if _RUNNER_STARTED_SENTINEL in line:
-                state["started"] = True
-            if state["hang_seen_at"] is None and any(pat in line for pat in _COLAB_HANG_PATTERNS):
-                state["hang_seen_at"] = time.monotonic()
+                started = True
+            if hang_seen_at is None and any(pat in line for pat in _COLAB_HANG_PATTERNS):
+                hang_seen_at = time.monotonic()
 
     reader = threading.Thread(target=_pump, daemon=True)
     reader.start()
@@ -713,7 +717,7 @@ def _exec_colab_once(
             proc.wait()
             rc = 124
             break
-        if state["hang_seen_at"] is not None and (now - state["hang_seen_at"]) >= hang_grace_s:
+        if hang_seen_at is not None and (now - hang_seen_at) >= hang_grace_s:
             print(
                 "[runplz] colab exec hung after WebSocket disconnect; reaping CLI process",
                 file=sys.stderr,
@@ -725,7 +729,7 @@ def _exec_colab_once(
             break
         time.sleep(0.1)
     reader.join(timeout=2.0)
-    return rc, bool(state["started"])
+    return rc, started
 
 
 _MAX_RECONNECTS = 20

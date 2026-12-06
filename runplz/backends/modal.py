@@ -415,6 +415,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
                 )
             raise
         if detached:
+            assert receipt_path is not None
             receipt = json.loads(receipt_path.read_text())
             if not receipt.get("call_id"):
                 raise RuntimeError(

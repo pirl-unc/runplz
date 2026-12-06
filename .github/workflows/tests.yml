@@ -24,6 +24,8 @@ jobs:
         run: ruff check runplz tests
       - name: Ruff format check
         run: ruff format --check runplz tests
+      - name: Ty check
+        run: ty check --error-on-warning --python "$(python -c 'import sys; print(sys.executable)')" runplz
 
   test:
     runs-on: ubuntu-latest
