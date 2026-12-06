@@ -13,7 +13,7 @@
 Before considering any code change complete, you MUST:
 
 1. **Run `./format.sh`** - Auto-format all code
-2. **Run `./lint.sh`** - Verify linting passes (this runs both `ruff check` and `ruff format --check`)
+2. **Run `./lint.sh`** - Verify linting passes (this runs `ruff check`, `ruff format --check`, and `ty check --error-on-warning`)
 3. **Run `./test.sh`** - Verify all tests pass
 
 Do not tell the user you are "done" or that changes are "complete" until all three of these pass.

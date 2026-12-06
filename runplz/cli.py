@@ -48,8 +48,8 @@ def main(argv=None):
     # Without this, block buffering kicks in under `| tee` or `> file`, and
     # prints like "+ rsync ..." land minutes late, making logs unreadable.
     try:
-        sys.stdout.reconfigure(line_buffering=True)
-        sys.stderr.reconfigure(line_buffering=True)
+        getattr(sys.stdout, "reconfigure")(line_buffering=True)
+        getattr(sys.stderr, "reconfigure")(line_buffering=True)
     except (AttributeError, io.UnsupportedOperation):
         pass
 
@@ -338,9 +338,9 @@ def _install_default_entrypoint_or_error(app, script_path, fail):
     # right --flag set, preserve __wrapped__ so postponed annotations resolve
     # against the original function's globals, and copy the name so generated
     # --help and error messages still point at something meaningful.
-    _default_entrypoint.__signature__ = inspect.signature(only_fn.fn)
+    setattr(_default_entrypoint, "__signature__", inspect.signature(only_fn.fn))
     _default_entrypoint.__name__ = only_fn.name
-    _default_entrypoint.__wrapped__ = only_fn.fn
+    setattr(_default_entrypoint, "__wrapped__", only_fn.fn)
     app.entrypoint = _default_entrypoint
 
 
@@ -365,6 +365,7 @@ def _load_app(script_path: Path):
     warnings.filterwarnings("default", category=DeprecationWarning, module="_runplz_user_job")
     _add_script_dir_to_path(script_path)
     spec = importlib.util.spec_from_file_location("_runplz_user_job", script_path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["_runplz_user_job"] = module
     spec.loader.exec_module(module)
@@ -506,7 +507,9 @@ def _ps_selection(chosen: str, scope: dict) -> list:
     for name in registry.listable_names():
         if name in selected or name in fan_out:
             continue
-        if registry.get(name).listing.invited_by(scope):
+        listing_spec = registry.get(name).listing
+        assert listing_spec is not None
+        if listing_spec.invited_by(scope):
             selected.append(name)
     return selected
 
@@ -521,6 +524,7 @@ def _ps_targets(backends: list, scope: dict):
     """
     for backend in backends:
         spec = registry.get(backend).listing
+        assert spec is not None
         base = {f.name: scope.get(f.name) for f in spec.scope}
         fan = next((f for f in spec.scope if f.multiple), None)
         values = fan.resolve_all(base.get(fan.name)) if fan else []
@@ -529,6 +533,7 @@ def _ps_targets(backends: list, scope: dict):
             # scope resolution report a required field the user left out.
             yield backend, base, backend
             continue
+        assert fan is not None
         for value in values:
             yield backend, {**base, fan.name: value}, f"{backend}:{value}"
 
@@ -544,7 +549,9 @@ def _note_backends_not_listed(selected: list) -> None:
     for name in registry.listable_names():
         if name in selected:
             continue
-        required = registry.get(name).listing.required_fields()
+        listing_spec = registry.get(name).listing
+        assert listing_spec is not None
+        required = listing_spec.required_fields()
         # A backend kept out of the fan-out without required scope cannot be
         # invited by a flag, so "pass  to include it" would name nothing.
         how = (

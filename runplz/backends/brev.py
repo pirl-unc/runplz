@@ -610,6 +610,7 @@ def _create_instance(name: str, *, cfg=None, image=None, function=None):
     if cfg is not None and cfg.mode == "container":
         # `image.base` is guaranteed to be set here — Dockerfile images are
         # rejected at function-decoration time by runplz.app's validator.
+        assert image is not None
         cmd += ["--mode", "container", "--container-image", image.base]
 
     # `brev create` can take a while; 10 minutes per attempt gives the API

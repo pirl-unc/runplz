@@ -230,7 +230,9 @@ def scope_fields() -> list:
     seen = {}
     owner = {}
     for name in listable_names():
-        for field in BACKENDS[name].listing.scope:
+        listing = BACKENDS[name].listing
+        assert listing is not None
+        for field in listing.scope:
             # A field is identified by three things the CLI keys off: its
             # `name`, which becomes argparse's `dest` and the driver keyword,
             # and every option string it answers to. Two backends may share

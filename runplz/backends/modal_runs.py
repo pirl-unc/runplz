@@ -5,6 +5,7 @@ need not contain this version of runplz. SDK operations run in a subprocess:
 `FunctionCall.get(timeout=0)` bounds result waiting, not every network request.
 """
 
+import importlib
 import json
 import os
 import re
@@ -197,7 +198,7 @@ def _probe(receipt):
 
 
 def _download(receipt, outputs_dir, *, staging_dir):
-    from modal.volume import FileEntryType
+    FileEntryType = getattr(importlib.import_module("modal.volume"), "FileEntryType")
 
     volume = _volume(receipt)
     root = PurePosixPath(receipt["remote_path"].lstrip("/"))

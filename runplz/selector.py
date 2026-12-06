@@ -39,7 +39,7 @@ DEFAULT_COST_TOLERANCE = 0.05
 @dataclass(frozen=True)
 class Candidate:
     name: str
-    hourly_usd: float
+    hourly_usd: Optional[float]
     availability_hint: Optional[float] = None
     region: Optional[str] = None
     # Backend-specific passthrough. Consumers may stash the whole
@@ -77,37 +77,41 @@ def pick_machine(
 
     Returns None if no candidate has a usable price.
     """
-    pool = [c for c in candidates if c.hourly_usd is not None and c.hourly_usd > 0]
-    if not pool:
+    priced: list[tuple[float, Candidate]] = [
+        (c.hourly_usd, c) for c in candidates if c.hourly_usd is not None and c.hourly_usd > 0
+    ]
+    if not priced:
         return None
-    pool.sort(key=lambda c: c.hourly_usd)
+    priced.sort(key=lambda item: item[0])
 
-    cheapest = pool[0].hourly_usd
+    cheapest = priced[0][0]
     band_ceiling = cheapest * (1.0 + cost_tolerance)
-    band = [c for c in pool if c.hourly_usd <= band_ceiling]
+    band = [(price, c) for price, c in priced if price <= band_ceiling]
 
     # Availability tiebreaker inside the band.
-    hinted = [c for c in band if c.availability_hint is not None]
+    hinted = [
+        (c.availability_hint, price, c) for price, c in band if c.availability_hint is not None
+    ]
     if hinted:
-        hinted.sort(key=lambda c: (c.availability_hint, c.hourly_usd))
-        winner = hinted[0]
-        if winner is band[0]:
+        hinted.sort(key=lambda item: (item[0], item[1]))
+        winner_hint, winner_price, winner = hinted[0]
+        if winner is band[0][1]:
             reason = "cheapest (also lowest availability hint in tolerance band)"
         else:
             reason = (
                 f"within {int(cost_tolerance * 100)}% of cheapest "
                 f"${cheapest:.3f}/hr but lower availability hint "
-                f"({winner.availability_hint} vs {band[0].availability_hint})"
+                f"({winner_hint} vs {band[0][1].availability_hint})"
             )
         return MachineChoice(
             name=winner.name,
-            hourly_usd=winner.hourly_usd,
+            hourly_usd=winner_price,
             region=winner.region,
             reason=reason,
         )
 
     # No availability signal anywhere in the band → cost wins.
-    winner = band[0]
+    winner_price, winner = band[0]
     if len(band) == 1:
         reason = "cheapest"
     else:
@@ -117,7 +121,7 @@ def pick_machine(
         )
     return MachineChoice(
         name=winner.name,
-        hourly_usd=winner.hourly_usd,
+        hourly_usd=winner_price,
         region=winner.region,
         reason=reason,
     )
@@ -146,49 +150,54 @@ def pick_machines(
     if n < 1:
         raise ValueError(f"pick_machines(n={n!r}): n must be a positive int.")
 
-    pool = [c for c in candidates if c.hourly_usd is not None and c.hourly_usd > 0]
-    if not pool:
+    priced: list[tuple[float, Candidate]] = [
+        (c.hourly_usd, c) for c in candidates if c.hourly_usd is not None and c.hourly_usd > 0
+    ]
+    if not priced:
         return []
-    pool.sort(key=lambda c: c.hourly_usd)
+    priced.sort(key=lambda item: item[0])
 
-    cheapest = pool[0].hourly_usd
+    cheapest = priced[0][0]
     band_ceiling = cheapest * (1.0 + cost_tolerance)
-    band = [c for c in pool if c.hourly_usd <= band_ceiling]
-    outside = [c for c in pool if c.hourly_usd > band_ceiling]
+    band = [(price, c) for price, c in priced if price <= band_ceiling]
+    outside = [(price, c) for price, c in priced if price > band_ceiling]
 
     # Within-band ordering: if ANY band member has a hint, sort the
     # whole band by (hint presence, hint value, cost). Unhinted entries
     # come after hinted ones so a known-fast box always beats an
     # unknown-fast box at the same price tier.
-    hinted_present = any(c.availability_hint is not None for c in band)
+    hinted_present = any(c.availability_hint is not None for _, c in band)
     if hinted_present:
 
-        def _band_key(c: Candidate):
+        def _band_key(item: tuple[float, Candidate]) -> tuple[float, float]:
             # (hint_available, hint_value, cost) — tuples sort
             # left-to-right. Using `float('inf')` for missing hints puts
             # unhinted entries last within the band.
+            price, c = item
             hint = c.availability_hint if c.availability_hint is not None else float("inf")
-            return (hint, c.hourly_usd)
+            return (hint, price)
 
         band.sort(key=_band_key)
 
     ordered = band + outside  # band wins over outside; outside stays cost-ascending
+    band_candidates = [c for _, c in band]
 
     choices = []
-    for i, c in enumerate(ordered[:n]):
+    for i, (price, c) in enumerate(ordered[:n]):
         if i == 0:
-            reason = _describe_pick(c, band, cheapest, cost_tolerance, hinted_present)
+            reason = _describe_pick(
+                c, price, band_candidates, cheapest, cost_tolerance, hinted_present
+            )
         else:
             reason = f"fallback #{i} (ordered by tolerance-band first, then cheapest-outside-band)"
-        choices.append(
-            MachineChoice(name=c.name, hourly_usd=c.hourly_usd, region=c.region, reason=reason)
-        )
+        choices.append(MachineChoice(name=c.name, hourly_usd=price, region=c.region, reason=reason))
     return choices
 
 
 def _describe_pick(
     winner: Candidate,
-    band: list,
+    winner_price: float,
+    band: list[Candidate],
     cheapest_price: float,
     cost_tolerance: float,
     hinted_present: bool,
@@ -207,7 +216,7 @@ def _describe_pick(
         return (
             f"lowest availability hint in the {int(cost_tolerance * 100)}% "
             f"tolerance band (hint={winner.availability_hint}, "
-            f"cost=${winner.hourly_usd:.3f}/hr)"
+            f"cost=${winner_price:.3f}/hr)"
         )
     if len(band) == 1:
         return "cheapest"

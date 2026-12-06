@@ -174,7 +174,9 @@ class RetryPolicy:
 NO_RETRIES = RetryPolicy()
 
 
-def retry_budget_spent(policy: RetryPolicy, started_all: float, now: float = None) -> bool:
+def retry_budget_spent(
+    policy: RetryPolicy, started_all: float, now: Optional[float] = None
+) -> bool:
     """True once the policy's overall wall-clock budget is spent.
 
     `now` lets a caller supply its own clock, so a loop that measures elapsed
