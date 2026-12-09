@@ -25,7 +25,6 @@ __all__ = [
 ]
 
 import fnmatch
-import io
 import json
 import os
 import re
@@ -116,6 +115,59 @@ _IMAGE_OPS = {image_ops!r}
 _CONTAINER_ENV = {container_env!r}
 _PRECONDITIONS = {preconditions!r}
 _TIMEOUT = {timeout!r}
+_TERM_GRACE_S = max(
+    0.0,
+    float(
+        _CONTAINER_ENV.get(
+            "RUNPLZ_TERM_GRACE_SECONDS",
+            os.environ.get("RUNPLZ_TERM_GRACE_SECONDS", "15"),
+        )
+    ),
+)
+
+
+def _pack_out_dir(out_dir: str, out_tar_tmp: str) -> None:
+    """Archive out_dir while dereferencing valid symlinks and skipping broken/cyclic ones."""
+    visited_dirs = set()
+    root_st = os.stat(out_dir)
+    visited_dirs.add((root_st.st_dev, root_st.st_ino))
+
+    def _walk(tar: tarfile.TarFile, cur_dir: str, rel_prefix: str) -> None:
+        for entry in sorted(os.scandir(cur_dir), key=lambda e: e.name):
+            rel = f"{{rel_prefix}}/{{entry.name}}" if rel_prefix else entry.name
+            if not os.path.exists(entry.path):
+                print(
+                    f"[runplz] warning: skipping dangling symlink in outputs: {{rel}}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            try:
+                st = os.stat(entry.path)
+            except OSError as exc:
+                print(
+                    f"[runplz] warning: skipping unreadable output {{rel}}: {{exc}}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if os.path.isdir(entry.path):
+                key = (st.st_dev, st.st_ino)
+                if key in visited_dirs:
+                    print(
+                        f"[runplz] warning: skipping cyclic directory symlink in outputs: {{rel}}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                visited_dirs.add(key)
+                tar.add(entry.path, arcname=rel, recursive=False)
+                _walk(tar, entry.path, rel)
+            else:
+                tar.add(entry.path, arcname=rel, recursive=False)
+
+    with tarfile.open(out_tar_tmp, "w:gz", dereference=True) as tar:
+        _walk(tar, out_dir, ".")
 
 
 def _safe_extract(tar_path: str, dest: str) -> None:
@@ -161,6 +213,30 @@ def _stream(cmd, *, shell: bool = False, cwd=None, env=None, timeout=None) -> in
     reader.start()
     try:
         rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if _TERM_GRACE_S > 0:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.terminate()
+            try:
+                proc.wait(timeout=_TERM_GRACE_S)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+            proc.wait()
+        reader.join(timeout=2.0)
+        if not reader.is_alive():
+            proc.stdout.close()
+        raise
     except BaseException:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -282,8 +358,7 @@ def _main() -> None:
         print(f"[runplz] {{error_msg}}", file=sys.stderr, flush=True)
     finally:
         out_tar_tmp = _OUT_TAR + ".tmp"
-        with tarfile.open(out_tar_tmp, "w:gz") as tar:
-            tar.add(_OUT_DIR, arcname=".")
+        _pack_out_dir(_OUT_DIR, out_tar_tmp)
         os.replace(out_tar_tmp, _OUT_TAR)
         result_tmp = _RESULT_JSON + ".tmp"
         with open(result_tmp, "w") as f:
@@ -626,8 +701,7 @@ def _pack_repo(
 
 
 def _extract_tar(tar_path: Path, dest: Path) -> None:
-    blob = tar_path.read_bytes()
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+    with tarfile.open(tar_path, mode="r:gz") as tar:
         members = _validated_tar_members(tar, dest)
         try:
             tar.extractall(dest, members=members, filter="data")
@@ -933,6 +1007,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 
         local_runner.write_text(runner_src)
         local_attach.write_text(attach_src)
+        upload_timeout = 300.0
         if not cfg.dry_run:
             out_excludes: list[str] = list(cfg.exclude)
             try:
@@ -948,6 +1023,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 always_include=rel_script,
             )
             size_mb = local_repo_tar.stat().st_size / (1024 * 1024)
+            upload_timeout = min(1800.0, max(300.0, size_mb * 2.0))
             print(f"+ packed repo archive: {size_mb:.2f} MB", flush=True)
 
         def _provision(sess: str, *, allow_high_mem: bool) -> None:
@@ -992,7 +1068,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     [*base_cmd, "upload", "-s", session, str(local_repo_tar), _REMOTE_REPO_TAR],
                     dry_run=cfg.dry_run,
                     retries=_TRANSFER_ATTEMPTS,
-                    cmd_timeout=300.0,
+                    cmd_timeout=upload_timeout,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
             except subprocess.CalledProcessError as upload_exc:
@@ -1028,7 +1104,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     [*base_cmd, "upload", "-s", session, str(local_repo_tar), _REMOTE_REPO_TAR],
                     dry_run=False,
                     retries=_TRANSFER_ATTEMPTS,
-                    cmd_timeout=300.0,
+                    cmd_timeout=upload_timeout,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
             exec_error: Optional[subprocess.CalledProcessError] = None
