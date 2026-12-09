@@ -1148,3 +1148,154 @@ def test_colab_exec_reconnect_failure_handles_partial_and_failed_recovery(
         else:
             with pytest.raises(RuntimeError, match=match):
                 colab.run(app, fn, [], {}, outputs_dir="out")
+
+
+def _load_worker_namespace(
+    tmp_path: Path,
+    *,
+    container_env: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> dict[str, object]:
+    """Compile and exec `_WORKER_TEMPLATE` without running `_main()`."""
+    worker_src = colab._WORKER_TEMPLATE.format(
+        workspace=str(tmp_path / "workspace"),
+        out_dir=str(tmp_path / "remote_out"),
+        repo_tar=str(tmp_path / "repo.tar.gz"),
+        out_tar=str(tmp_path / "out.tar.gz"),
+        result_json=str(tmp_path / "result.json"),
+        done_flag=str(tmp_path / "done"),
+        image_ops=[],
+        container_env=container_env or {},
+        preconditions={},
+        timeout=timeout,
+    )
+    prefix, sep, _ = worker_src.rpartition("\n_main()\n")
+    assert sep
+    ns: dict[str, object] = {}
+    exec(compile(prefix, "worker.py", "exec"), ns)
+    return ns
+
+
+def test_colab_worker_packs_symlinks_and_skips_broken_or_cyclic_links(tmp_path: Path, capsys):
+    """Symlinked outputs are dereferenced so `_extract_tar` succeeds; broken/cyclic links skip."""
+    ns = _load_worker_namespace(tmp_path)
+    pack_out_dir = ns["_pack_out_dir"]
+    assert callable(pack_out_dir)
+
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    real_file = external_dir / "result.tsv"
+    real_file.write_text("col\n42\n")
+    real_subdir = external_dir / "nested"
+    real_subdir.mkdir()
+    (real_subdir / "item.txt").write_text("hello")
+
+    out_dir = tmp_path / "remote_out"
+    out_dir.mkdir()
+    (out_dir / "direct.txt").write_text("direct")
+    (out_dir / "linked_file.tsv").symlink_to(real_file)
+    (out_dir / "linked_dir").symlink_to(real_subdir)
+    (out_dir / "broken_link").symlink_to(tmp_path / "does_not_exist")
+    (out_dir / "loop_dir").symlink_to(out_dir)
+
+    out_tar = tmp_path / "out.tar.gz"
+    pack_out_dir(str(out_dir), str(out_tar))
+
+    stderr = capsys.readouterr().err
+    assert "skipping dangling symlink in outputs: ./broken_link" in stderr
+    assert "skipping cyclic directory symlink in outputs: ./loop_dir" in stderr
+
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    colab._extract_tar(out_tar, extracted)
+
+    assert (extracted / "direct.txt").read_text() == "direct"
+    assert (extracted / "linked_file.tsv").read_text() == "col\n42\n"
+    assert not (extracted / "linked_file.tsv").is_symlink()
+    assert (extracted / "linked_dir" / "item.txt").read_text() == "hello"
+    assert not (extracted / "broken_link").exists()
+    assert not (extracted / "loop_dir").exists()
+
+
+def test_colab_extract_tar_streams_without_read_bytes(tmp_path: Path):
+    """`_extract_tar` streams from disk rather than buffering the full archive via `read_bytes`."""
+    tar_path = tmp_path / "out.tar.gz"
+    _write_tar(tar_path, {"sub/data.txt": b"streamed"})
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must stream")):
+        colab._extract_tar(tar_path, dest)
+
+    assert (dest / "sub" / "data.txt").read_bytes() == b"streamed"
+
+
+def test_colab_worker_timeout_sends_sigterm_before_sigkill(tmp_path: Path):
+    """On timeout, `_stream` sends SIGTERM so jobs can flush checkpoints before SIGKILL."""
+    import sys
+
+    ns = _load_worker_namespace(tmp_path, container_env={"RUNPLZ_TERM_GRACE_SECONDS": "2.0"})
+    stream = ns["_stream"]
+    assert callable(stream)
+
+    ckpt_file = tmp_path / "flushed.txt"
+    graceful_script = tmp_path / "graceful.py"
+    graceful_script.write_text(
+        "import signal, sys, time\n"
+        f"ckpt = {str(ckpt_file)!r}\n"
+        "def on_term(signum, frame):\n"
+        "    open(ckpt, 'w').write('flushed-on-sigterm')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        stream([sys.executable, str(graceful_script)], timeout=0.4)
+    assert ckpt_file.read_text() == "flushed-on-sigterm"
+
+    # Also verify a process ignoring SIGTERM is escalated to SIGKILL after grace expires.
+    ns_fast = _load_worker_namespace(tmp_path, container_env={"RUNPLZ_TERM_GRACE_SECONDS": "0.2"})
+    stream_fast = ns_fast["_stream"]
+    assert callable(stream_fast)
+    stubborn_script = tmp_path / "stubborn.py"
+    stubborn_script.write_text(
+        "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        stream_fast([sys.executable, str(stubborn_script)], timeout=0.3)
+
+
+def test_colab_upload_timeout_scales_with_large_repo_archive(tmp_path: Path):
+    """Upload timeout scales above the 300s floor when the packed repo archive is large."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="T4")
+    upload_timeouts: list[float | None] = []
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        if "upload" in cmd:
+            upload_timeouts.append(timeout)
+        elif "download" in cmd:
+            dest = Path(cmd[-1])
+            if dest.name == "result.json":
+                dest.write_text(json.dumps({"exit_code": 0, "error": ""}))
+            else:
+                _write_tar(dest, {"ok.txt": b"ok"})
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self.name == "repo.tar.gz":
+            return mock.Mock(st_size=400 * 1024 * 1024)
+        return st
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+        mock.patch.object(Path, "stat", fake_stat),
+    ):
+        colab.run(app, fn, [], {}, outputs_dir="out")
+
+    assert upload_timeouts == [800.0]
