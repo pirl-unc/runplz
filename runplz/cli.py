@@ -182,8 +182,8 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
     """Map leftover CLI argv onto the entrypoint's typed signature.
 
     Each `@app.local_entrypoint()` parameter becomes a `--<name>` flag with
-    coercion driven by the param's annotation. Anything with a default is
-    optional; anything without one is required.
+    scalar conversion driven by the annotation. Collection annotations
+    are unsupported. Parameters without a default are required.
     """
     sig = inspect.signature(entrypoint)
     if not sig.parameters:
@@ -251,6 +251,10 @@ def _coercer_for(declared_type, *, param_name, fail):
     CLI value to the annotated type. Surfaces a clean error on mismatch."""
     if declared_type is str:
         return str
+    origin = typing.get_origin(declared_type) or declared_type
+    if origin in (list, tuple, dict, set, frozenset):
+        flag = param_name.replace("_", "-")
+        fail(f"--{flag} requires a scalar annotation, got {declared_type!r}")
 
     def coerce(value):
         try:

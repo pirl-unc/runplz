@@ -188,3 +188,23 @@ def test_pick_machines_fallback_entries_have_a_reason_each():
     assert got[0].reason  # top-pick reason
     assert "fallback" in got[1].reason
     assert "fallback" in got[2].reason
+
+
+@pytest.mark.parametrize("tolerance", [-0.1, float("nan"), float("inf")])
+def test_invalid_tolerance_rejected_by_both_selectors(tolerance):
+    candidates = [_c("one", 1.0)]
+    with pytest.raises(ValueError, match="cost_tolerance"):
+        pick_machine(candidates, cost_tolerance=tolerance)
+    with pytest.raises(ValueError, match="cost_tolerance"):
+        pick_machines(candidates, n=2, cost_tolerance=tolerance)
+
+
+def test_first_choice_and_reason_are_identical_for_one_or_many():
+    candidates = [_c("cheap", 1.0), _c("ready", 1.01, hint=1)]
+    assert pick_machine(iter(candidates)) == pick_machines(candidates, n=2)[0]
+
+
+@pytest.mark.parametrize("n", [True, 1.5])
+def test_fallback_count_requires_an_integer(n):
+    with pytest.raises(ValueError, match="positive int"):
+        pick_machines([_c("one", 1)], n=n)
