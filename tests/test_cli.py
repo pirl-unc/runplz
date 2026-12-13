@@ -728,3 +728,15 @@ def test_cli_loads_job_with_sibling_import_and_preserves_precedence(tmp_path, mo
 
     out = capsys.readouterr().out
     assert "VALUE=3 SOURCE=root" in out
+
+
+@pytest.mark.parametrize(
+    "annotation", [list[str], tuple[str], set, dict[str, str], list[str] | None]
+)
+def test_collection_parameter_fails_before_dispatch(annotation):
+    def entrypoint(files):
+        pytest.fail("must not dispatch")
+
+    entrypoint.__annotations__["files"] = annotation
+    with pytest.raises(pytest.fail.Exception, match="--files requires a scalar"):
+        cli._parse_entrypoint_args(entrypoint, ["--files", "a.csv"], pytest.fail)

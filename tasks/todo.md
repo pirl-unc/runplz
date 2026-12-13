@@ -1,3 +1,11 @@
+## CLI arguments and machine selection (2026-12-12)
+
+- [x] Reject unsupported collection arguments before dispatch (#203).
+- [x] Use one ranking function and reject invalid tolerances (#204).
+
+Review covered annotation errors, matching first choices, and fallback ordering.
+Formatting and lint passed. The suite passed 1,678 tests and skipped 15.
+
 ## 2026-11-30 PR Plan — Colab runtime/cleanup & CLI fixes (#188–#196)
 
 Branch: `fix/colab-and-cli-bugs` (after PR #187 and PR #186)
