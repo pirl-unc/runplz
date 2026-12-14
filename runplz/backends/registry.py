@@ -190,6 +190,21 @@ BACKENDS = {
                 ),
             ),
         ),
+        BackendSpec(
+            name="cloudflare",
+            module="runplz.backends.cloudflare",
+            listing=ListingSpec(
+                default_fan_out=False,
+                scope=(
+                    ScopeField(
+                        name="account_id",
+                        flag="--cf-account-id",
+                        env=("CLOUDFLARE_ACCOUNT_ID",),
+                        help="Cloudflare account ID for `wrangler containers`.",
+                    ),
+                ),
+            ),
+        ),
     )
 }
 

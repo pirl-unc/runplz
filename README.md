@@ -342,9 +342,9 @@ internal that can move in a patch release.
 
 | Module | What it is |
 |---|---|
-| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `Image`, `ImageOp`, and the six backend configs. The only import most scripts need. |
+| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `Image`, `ImageOp`, and the seven backend configs. The only import most scripts need. |
 | `runplz.app` | `App`, `Function`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
-| `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`. |
+| `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`. |
 | `runplz.image` | `Image` and the `ImageOp` DSL. |
 | `runplz.cli` | The `runplz` console script (`main`). Also reachable as `python -m runplz.cli`. |
 | `runplz.runs` | The `tail` / `status` / `kill` verbs, plus the reader for the `run.json` manifest that `rsync_down` leaves in your outputs dir. |
@@ -353,7 +353,7 @@ internal that can move in a patch release.
 | `runplz.backends.listing` | The shape of a listed job and the scope a backend needs to produce one: `JobRecord`, `ScopeField`, `ListingSpec`, `MissingScope`, `InvalidScope`, `ListingUnsupported`. |
 | `runplz.backends.ssh_common` | The shared layer every ssh-reachable backend runs on: `dispatch_to_target`, `run_on_provisioned_vm`, and the individual pipeline stages. |
 | `runplz.backends.provisioning` | Retry policy, GPU shape tables, instance naming, and teardown shared by the cloud drivers. |
-| `runplz.backends.local`, `runplz.backends.ssh`, `runplz.backends.brev`, `runplz.backends.modal`, `runplz.backends.gcp`, `runplz.backends.aws`, `runplz.backends.colab` | The backend drivers. Each exports `run` and — where the backend declares a `ListingSpec` — `list_jobs`, returning `JobRecord`s. The contract `registry.load()` calls. Normally reached through the CLI or `App.bind()`, not imported directly. |
+| `runplz.backends.local`, `runplz.backends.ssh`, `runplz.backends.brev`, `runplz.backends.modal`, `runplz.backends.gcp`, `runplz.backends.aws`, `runplz.backends.colab`, `runplz.backends.cloudflare` | The backend drivers. Each exports `run` and — where the backend declares a `ListingSpec` — `list_jobs`, returning `JobRecord`s. The contract `registry.load()` calls. Normally reached through the CLI or `App.bind()`, not imported directly. |
 | `runplz.backends.docker` | Container labels and `docker ps` parsing, shared by the local and ssh backends. |
 | `runplz.backends.modal_runs` | Detached Modal receipts (`prepare_run`, `record_launch`), bounded `status`, and later artifact `collect`. |
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
@@ -612,6 +612,38 @@ VMs do not run nested Docker, `Image.from_dockerfile(...)` is rejected upfront
 and `Image.from_registry(...)` layer ops execute inline on the VM. Use
 `runplz ps colab` to inspect active `runplz-*` Colab sessions.
 
+### CloudflareConfig
+
+Runs CPU-only containerized jobs on **Cloudflare Containers** under the
+`durable_object` scheduling policy via `wrangler`, designed for horizontal
+scale-out (up to 4 vCPU, 12 GiB RAM, and 20 GB disk per container instance;
+1,500 concurrent vCPUs / 6 TiB RAM default account quota).
+
+```python
+from runplz import App, CloudflareConfig
+
+app = App(
+    "my-fanout-job",
+    cloudflare_config=CloudflareConfig(
+        instance_type="standard-2",  # optional pin: lite, basic, standard-1..4
+        on_finish="destroy",         # "destroy" (default, stops billing immediately) or "sleep"
+        keep_worker=True,            # reuse deployed Worker across fan-out calls
+    ),
+)
+```
+
+Auth relies on `wrangler login` (or `CLOUDFLARE_API_TOKEN` +
+`CLOUDFLARE_ACCOUNT_ID`) on a Cloudflare Workers Paid plan, plus a local
+Docker daemon capable of building `linux/amd64` images. `runplz` deploys the
+generated Worker + container image once per content hash (thread-safe for
+concurrent `.remote()` fan-out), secures the Worker endpoint with a random
+bearer token via `wrangler secret put RUNPLZ_AUTH_TOKEN`, streams logs,
+collects `/out` over HTTP (capped at Cloudflare Workers' 100 MB body limit),
+and destroys the container on exit. GPU requests and resource constraints
+above 4 vCPU / 12 GiB RAM / 20 GB disk fail eagerly before deploy. Use
+`runplz ps cloudflare` to inspect deployed `runplz-*` container apps and
+active instances.
+
 ### Why not one unified config?
 
 Surveyed the fields — there is no genuine overlap today. Brev has real
@@ -783,6 +815,7 @@ system-installed CLIs:
 - `brev`  → `brev`, `docker` (or skipped in `mode="container"`), `ssh`, `rsync`
 - `ssh`   → `ssh`, `rsync` (docker on the remote if `use_docker=True`)
 - `modal` → `modal>=1.1,<2` Python package (included automatically)
+- `cloudflare` → `wrangler` (Node.js CLI, Workers Paid plan) + local `docker` (`linux/amd64`)
 
 ## Data in and out
 
