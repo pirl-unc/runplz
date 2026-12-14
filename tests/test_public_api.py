@@ -32,6 +32,7 @@ PUBLIC_MODULES = (
         "runplz.excludes",
         "runplz.selector",
         "runplz.logcapture",
+        "runplz.storage",
     )
     + ("runplz.backends.listing", "runplz.backends.modal_runs")
     + tuple(

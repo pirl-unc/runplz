@@ -348,7 +348,7 @@ internal that can move in a patch release.
 
 | Module | What it is |
 |---|---|
-| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `ShardResult`, `MapError`, `Image`, `ImageOp`, and the seven backend configs. The only import most scripts need. |
+| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `ShardResult`, `MapError`, `Image`, `ImageOp`, `storage`, and the seven backend configs. The only import most scripts need. |
 | `runplz.app` | `App`, `Function`, `ShardResult`, `MapError`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`. |
 | `runplz.image` | `Image` and the `ImageOp` DSL. |
@@ -365,6 +365,7 @@ internal that can move in a patch release.
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
+| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, and typed `StorageError` hierarchy). |
 
 ### 4.0.0: `list_jobs` takes its scope, it no longer finds it
 
@@ -824,6 +825,42 @@ system-installed CLIs:
 - `cloudflare` → `wrangler` (Node.js CLI, Workers Paid plan) + local `docker` (`linux/amd64`)
 
 ## Data in and out
+
+### Unified storage API (`runplz.storage`)
+
+`runplz.storage` provides backend-agnostic, JSON-serializable references
+(`StorageRef`) and volume specifications (`VolumeSpec`) that work identically
+before submission, inside a worker, and during collection — keeping live
+clients, credentials, and signed URLs out of serialized state:
+
+```python
+from runplz import storage
+
+src = storage.ref("/path/to/input.bin")
+info = src.stat()
+with src.open("rb", offset=0, length=4096) as reader:
+    header = reader.read()
+
+vol = storage.volume(src, access="ro", mode="stage")
+```
+
+- **Capabilities & errors**: Providers advertise explicit
+  `ProviderCapabilities` (`read`, `write`, `stat`, `list`, `range_read`,
+  `mount`, `remote_copy`, `conditional_write`, `resume`, `versioning`,
+  `checksums`). Errors distinguish configuration (`StorageConfigError`),
+  missing data (`StorageNotFoundError`), authorization
+  (`StoragePermissionError`), unsupported capabilities
+  (`StorageUnsupportedError`), version/destination conflicts
+  (`StorageConflictError`), integrity failures (`StorageIntegrityError`),
+  and retryable transport errors (`StorageTransientError`, `retryable=True`).
+- **Retry safety**: Only `StorageTransientError` sets `retryable=True`.
+  Read operations (`stat`, `list`, `open`, `materialize`) and conditional
+  writes (`if_match` / `if_none_match`) are safe to retry on transient
+  failures; unconditional `put` without digest/version guards should not be
+  blindly retried across ambiguous network boundaries.
+- **Backwards compatibility**: Existing `volumes={"/out": "name"}` strings,
+  `$RUNPLZ_OUT`, and `.runplz/run.json` receipts remain unchanged and
+  supported alongside typed `storage.volume(...)` specs.
 
 runplz doesn't serialize args/returns — you move data via files. The
 remote function sees your repo under `/workspace/` and writes results

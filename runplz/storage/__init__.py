@@ -1,0 +1,164 @@
+"""Unified ``runplz.storage`` API for files, object stores, and volumes.
+
+Provides serializable :class:`StorageRef` and :class:`VolumeSpec` descriptors,
+a typed capability and error model, a central provider/profile registry, a
+local POSIX filesystem adapter (:class:`LocalStorageProvider`), and an
+in-memory configurable fake adapter (:class:`FakeStorageProvider`) for offline
+conformance testing.
+
+Example::
+
+    from runplz import storage
+
+    src = storage.ref("/path/to/input.bin")
+    info = src.stat()
+    with src.open("rb", offset=0, length=64) as reader:
+        header = reader.read()
+
+    vol = storage.volume(src, access="ro", mode="stage")
+"""
+
+__all__ = [
+    # Primary entry points
+    "ref",
+    "volume",
+    # Core types
+    "StorageRef",
+    "VolumeSpec",
+    "StorageProfile",
+    "StorageProvider",
+    "ProviderCapabilities",
+    "ObjectInfo",
+    "ListPage",
+    "MaterializeResult",
+    "SyncResult",
+    # Constants & helpers
+    "VALID_REF_KINDS",
+    "VALID_ACCESS_MODES",
+    "VALID_DELIVERY_MODES",
+    "VALID_LIFETIMES",
+    "VALID_CONFLICT_POLICIES",
+    "parse_digest",
+    "compute_sha256_bytes",
+    "compute_sha256_file",
+    "verify_digest_value",
+    "redact_uri",
+    # Errors
+    "StorageError",
+    "StorageConfigError",
+    "StorageNotFoundError",
+    "StoragePermissionError",
+    "StorageUnsupportedError",
+    "StorageConflictError",
+    "StorageTransientError",
+    "StorageIntegrityError",
+    # Registry
+    "register_provider",
+    "unregister_provider",
+    "list_providers",
+    "register_profile",
+    "unregister_profile",
+    "get_profile",
+    "list_profiles",
+    "resolve_provider",
+    # Built-in providers
+    "LocalStorageProvider",
+    "FakeStorageProvider",
+    "NativeVolumeProvider",
+]
+
+from pathlib import Path
+from typing import Optional, Union
+
+from runplz.storage.errors import (
+    StorageConfigError,
+    StorageConflictError,
+    StorageError,
+    StorageIntegrityError,
+    StorageNotFoundError,
+    StoragePermissionError,
+    StorageTransientError,
+    StorageUnsupportedError,
+)
+from runplz.storage.fake import FakeStorageProvider
+from runplz.storage.local import LocalStorageProvider
+from runplz.storage.registry import (
+    NativeVolumeProvider,
+    get_profile,
+    list_profiles,
+    list_providers,
+    parse_ref,
+    register_profile,
+    register_provider,
+    resolve_provider,
+    unregister_profile,
+    unregister_provider,
+)
+from runplz.storage.types import (
+    VALID_ACCESS_MODES,
+    VALID_CONFLICT_POLICIES,
+    VALID_DELIVERY_MODES,
+    VALID_LIFETIMES,
+    VALID_REF_KINDS,
+    ListPage,
+    MaterializeResult,
+    ObjectInfo,
+    ProviderCapabilities,
+    StorageProfile,
+    StorageProvider,
+    StorageRef,
+    SyncResult,
+    VolumeSpec,
+    compute_sha256_bytes,
+    compute_sha256_file,
+    parse_digest,
+    redact_uri,
+    verify_digest_value,
+)
+
+
+def ref(
+    target: Union[str, Path, StorageRef],
+    *,
+    profile: Optional[str] = None,
+    kind: Optional[str] = None,
+    version: Optional[str] = None,
+    digest: Optional[str] = None,
+) -> StorageRef:
+    """Create a validated, serializable :class:`StorageRef`."""
+    return parse_ref(target, profile=profile, kind=kind, version=version, digest=digest)
+
+
+def volume(
+    source: Union[str, Path, StorageRef],
+    *,
+    access: str = "ro",
+    mode: str = "auto",
+    lifetime: str = "persistent",
+    create_if_missing: bool = False,
+    allow_fallback: bool = False,
+    target_path: Optional[str] = None,
+    profile: Optional[str] = None,
+    kind: Optional[str] = None,
+) -> VolumeSpec:
+    """Create a validated, serializable :class:`VolumeSpec` from a ref, path, or URI."""
+    resolved_ref = ref(source, profile=profile, kind=kind)
+    return VolumeSpec(
+        source=resolved_ref,
+        access=access,
+        mode=mode,
+        lifetime=lifetime,
+        create_if_missing=create_if_missing,
+        allow_fallback=allow_fallback,
+        target_path=target_path,
+    )
+
+
+def _register_builtin_providers() -> None:
+    register_provider(LocalStorageProvider(), replace=True)
+    register_provider(NativeVolumeProvider("volume", ("volume",)), replace=True)
+    register_provider(NativeVolumeProvider("modal", ("modal",)), replace=True)
+    register_provider(FakeStorageProvider(name="memory", schemes=("memory",)), replace=True)
+
+
+_register_builtin_providers()
