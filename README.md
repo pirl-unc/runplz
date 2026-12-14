@@ -208,6 +208,12 @@ functions.
 
 - `train.remote(...)` → dispatch on the currently-selected backend (what
   the CLI set). This is the normal case.
+- `train.map(items, max_concurrency=16)` / `train.starmap(arg_tuples_or_dicts)` →
+  fan out concurrently across the bound backend, isolating each shard's
+  outputs under `<outputs_dir>/shard-0000/`, `shard-0001/`, etc., and
+  returning ordered `ShardResult` objects (or raising `MapError` if any
+  shard failed unless `return_exceptions=True`). Pairs naturally with
+  `cloudflare` and `modal` for horizontal scale-out.
 - `train.local(...)` → run the body *in this Python process*. No
   container, no remote. Useful for `pytest` or a quick REPL sanity check
   where you don't want to shell out to docker/brev/modal.
@@ -342,8 +348,8 @@ internal that can move in a patch release.
 
 | Module | What it is |
 |---|---|
-| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `Image`, `ImageOp`, and the seven backend configs. The only import most scripts need. |
-| `runplz.app` | `App`, `Function`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
+| `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `ShardResult`, `MapError`, `Image`, `ImageOp`, and the seven backend configs. The only import most scripts need. |
+| `runplz.app` | `App`, `Function`, `ShardResult`, `MapError`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`. |
 | `runplz.image` | `Image` and the `ImageOp` DSL. |
 | `runplz.cli` | The `runplz` console script (`main`). Also reachable as `python -m runplz.cli`. |

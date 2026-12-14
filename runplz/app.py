@@ -12,19 +12,23 @@ Args passed to .remote(...) must be JSON-serializable. No closures, no locals.
 __all__ = [
     "App",
     "Function",
+    "ShardResult",
+    "MapError",
     "repo_root_for",
     "validate_image_vs_brev_mode",
     "PRECONDITION_KEYS",
 ]
 
 
+import concurrent.futures
 import inspect
 import json
 import os
 import re
 import warnings
-from pathlib import Path
-from typing import Callable, Optional
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable, Optional
 
 from runplz.backends import registry
 from runplz.config import (
@@ -37,6 +41,34 @@ from runplz.config import (
     SshConfig,
 )
 from runplz.image import Image
+
+_DEFAULT_MAP_MAX_CONCURRENCY = 32
+_DEFAULT_SHARD_SUBDIR_TEMPLATE = "shard-{index:04d}"
+
+
+@dataclass(frozen=True)
+class ShardResult:
+    """Outcome for one shard dispatched by :meth:`Function.map` or :meth:`Function.starmap`."""
+
+    index: int
+    args: tuple
+    kwargs: dict
+    outputs_dir: Path
+    value: Any = None
+    error: Optional[BaseException] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+class MapError(RuntimeError):
+    """Raised by :meth:`Function.map` / :meth:`Function.starmap` when one or more shards fail."""
+
+    def __init__(self, message: str, *, results: list[ShardResult], failures: list[ShardResult]):
+        super().__init__(message)
+        self.results = results
+        self.failures = failures
 
 
 class Function:
@@ -129,6 +161,177 @@ class Function:
     def remote(self, *args, **kwargs):
         _ensure_json_safe(args, kwargs)
         return self.app._dispatch(self, list(args), dict(kwargs))
+
+    def map(
+        self,
+        *iterables: Iterable[Any],
+        max_concurrency: Optional[int] = None,
+        return_exceptions: bool = False,
+        outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
+    ) -> list[ShardResult]:
+        """Fan out calls concurrently across the bound backend, Modal-style.
+
+        Zips ``*iterables`` into positional-argument tuples, isolates each
+        shard's outputs into ``<outputs_dir>/<subdir>``, and preserves input
+        ordering in the returned :class:`ShardResult` list.
+        """
+        if not iterables:
+            raise ValueError(f"{self.name}.map() requires at least one iterable.")
+        calls = [(tuple(pos), {}) for pos in zip(*iterables)]
+        return self._fanout(
+            calls,
+            max_concurrency=max_concurrency,
+            return_exceptions=return_exceptions,
+            outputs_subdir_template=outputs_subdir_template,
+            method_name="map",
+        )
+
+    def starmap(
+        self,
+        iterable: Iterable[Any],
+        *,
+        max_concurrency: Optional[int] = None,
+        return_exceptions: bool = False,
+        outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
+    ) -> list[ShardResult]:
+        """Fan out calls where each element is an args tuple/list or a kwargs dict."""
+        calls: list[tuple[tuple, dict]] = []
+        for idx, item in enumerate(iterable):
+            if isinstance(item, dict):
+                calls.append(((), dict(item)))
+            elif isinstance(item, (tuple, list)):
+                calls.append((tuple(item), {}))
+            else:
+                raise TypeError(
+                    f"{self.name}.starmap() item {idx} must be a tuple/list of args or a "
+                    f"dict of kwargs; got {type(item).__name__}."
+                )
+        return self._fanout(
+            calls,
+            max_concurrency=max_concurrency,
+            return_exceptions=return_exceptions,
+            outputs_subdir_template=outputs_subdir_template,
+            method_name="starmap",
+        )
+
+    def _fanout(
+        self,
+        calls: list[tuple[tuple, dict]],
+        *,
+        max_concurrency: Optional[int],
+        return_exceptions: bool,
+        outputs_subdir_template: str,
+        method_name: str,
+    ) -> list[ShardResult]:
+        if max_concurrency is not None and (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ValueError(
+                f"{self.name}.{method_name}(max_concurrency=...) must be a positive int "
+                f"(or None); got {max_concurrency!r}."
+            )
+        if not isinstance(return_exceptions, bool):
+            raise ValueError(
+                f"{self.name}.{method_name}(return_exceptions=...) must be a bool; "
+                f"got {return_exceptions!r}."
+            )
+        if not isinstance(outputs_subdir_template, str) or not outputs_subdir_template.strip():
+            raise ValueError(
+                f"{self.name}.{method_name}(outputs_subdir_template=...) must be a non-empty "
+                "format string."
+            )
+
+        # Fail fast before dispatching a single shard: validate binding, repo
+        # containment, JSON-serializability of every shard's arguments, and
+        # distinct safe output subdirectories.
+        _, repo_root = self.app._validate_dispatch_target(self, call_label=f"{method_name}(...)")
+        base_out = str(self.app._backend_kwargs.get("outputs_dir", "out"))
+
+        shard_specs: list[tuple[int, tuple, dict, str, Path]] = []
+        seen_subdirs: set[str] = set()
+        for index, (pos, kw) in enumerate(calls):
+            _ensure_json_safe(pos, kw)
+            try:
+                subdir = outputs_subdir_template.format(index=index)
+            except (KeyError, IndexError, ValueError) as exc:
+                raise ValueError(
+                    f"{self.name}.{method_name}: invalid outputs_subdir_template "
+                    f"{outputs_subdir_template!r}: {exc}"
+                ) from exc
+            rel_subdir = _validate_shard_subdir(subdir)
+            if rel_subdir in seen_subdirs:
+                raise ValueError(
+                    f"{self.name}.{method_name}: outputs_subdir_template "
+                    f"{outputs_subdir_template!r} produced duplicate subdirectory "
+                    f"{rel_subdir!r} for shard {index}; include '{{index}}' so shards stay "
+                    "isolated."
+                )
+            seen_subdirs.add(rel_subdir)
+            shard_out_rel = str(Path(base_out) / rel_subdir)
+            shard_out_abs = (repo_root / shard_out_rel).resolve()
+            shard_specs.append((index, pos, kw, shard_out_rel, shard_out_abs))
+
+        if not shard_specs:
+            return []
+
+        workers = (
+            min(max_concurrency, len(shard_specs))
+            if max_concurrency is not None
+            else min(_DEFAULT_MAP_MAX_CONCURRENCY, len(shard_specs))
+        )
+
+        def _run_one(spec: tuple[int, tuple, dict, str, Path]) -> ShardResult:
+            idx, pos, kw, shard_out_rel, shard_out_abs = spec
+            try:
+                val = self.app._dispatch(
+                    self,
+                    list(pos),
+                    dict(kw),
+                    outputs_dir_override=shard_out_rel,
+                )
+                return ShardResult(
+                    index=idx,
+                    args=pos,
+                    kwargs=dict(kw),
+                    outputs_dir=shard_out_abs,
+                    value=val,
+                )
+            except Exception as exc:
+                return ShardResult(
+                    index=idx,
+                    args=pos,
+                    kwargs=dict(kw),
+                    outputs_dir=shard_out_abs,
+                    error=exc,
+                )
+
+        if workers == 1:
+            results = [_run_one(spec) for spec in shard_specs]
+        else:
+            results_by_idx: dict[int, ShardResult] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_idx = {pool.submit(_run_one, spec): spec[0] for spec in shard_specs}
+                for fut in concurrent.futures.as_completed(future_to_idx):
+                    res = fut.result()
+                    results_by_idx[res.index] = res
+            results = [results_by_idx[i] for i in range(len(shard_specs))]
+
+        failures = [r for r in results if not r.ok]
+        if failures and not return_exceptions:
+            summary = "; ".join(
+                f"shard {f.index}: {type(f.error).__name__}: {f.error}" for f in failures[:5]
+            )
+            if len(failures) > 5:
+                summary += f" (+{len(failures) - 5} more)"
+            raise MapError(
+                f"{self.name}.{method_name}() failed on {len(failures)}/{len(results)} "
+                f"shard(s): {summary}",
+                results=results,
+                failures=failures,
+            )
+        return results
 
     def __call__(self, *args, **kwargs):
         # Show a CWD-relative path when possible — bare absolute paths are
@@ -442,10 +645,10 @@ class App:
             )
         return self._repo_root_value
 
-    def _dispatch(self, function: Function, args: list, kwargs: dict):
+    def _validate_dispatch_target(self, function: Function, *, call_label: str = "remote(...)"):
         if self._backend is None:
             raise RuntimeError(
-                f"{function.name}.remote(...) was called but no backend is "
+                f"{function.name}.{call_label} was called but no backend is "
                 "selected. runplz Functions dispatch via the `runplz` CLI, "
                 "which binds a backend before invoking @local_entrypoint. "
                 f"Run: `runplz <{'|'.join(registry.names())}> {function.module_file}`. "
@@ -458,7 +661,7 @@ class App:
         # Checked here, not in a backend: every backend funnels through this
         # method, and the provisioning ones would otherwise create and pay for
         # a box before noticing that no repo could be staged to it.
-        repo_root = self.require_repo_root(context=f"{function.name}.remote(...)")
+        repo_root = self.require_repo_root(context=f"{function.name}.{call_label}")
         # The backends compute the script's path *relative to* repo_root to
         # find it on the remote. If it is not underneath, `relative_to` raises
         # -- but only after a provisioning backend has created a paid box,
@@ -471,7 +674,33 @@ class App:
                 f"to the remote and locates the script inside it, so the script "
                 f"must live under it."
             )
-        return module.run(self, function, args, kwargs, **self._backend_kwargs)
+        return module, repo_root
+
+    def _dispatch(
+        self,
+        function: Function,
+        args: list,
+        kwargs: dict,
+        *,
+        outputs_dir_override: Optional[str] = None,
+    ):
+        module, _ = self._validate_dispatch_target(function)
+        call_kwargs = dict(self._backend_kwargs)
+        if outputs_dir_override is not None:
+            call_kwargs["outputs_dir"] = outputs_dir_override
+        return module.run(self, function, args, kwargs, **call_kwargs)
+
+
+def _validate_shard_subdir(subdir: str) -> str:
+    cleaned = subdir.strip()
+    if not cleaned:
+        raise ValueError("Shard output subdirectory must be non-empty.")
+    posix = PurePosixPath(cleaned.replace("\\", "/"))
+    if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+        raise ValueError(
+            f"Shard output subdirectory must be a safe relative path without '..'; got {subdir!r}."
+        )
+    return str(posix)
 
 
 def _ensure_json_safe(args, kwargs):

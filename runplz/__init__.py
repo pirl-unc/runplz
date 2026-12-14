@@ -34,7 +34,7 @@ Multi-step driver? Add an explicit ``@app.local_entrypoint()`` and call
 operations on long-running runs.
 """
 
-from runplz.app import App, Function
+from runplz.app import App, Function, MapError, ShardResult
 from runplz.config import (
     AwsConfig,
     BrevConfig,
@@ -50,6 +50,8 @@ from runplz.version import __version__
 __all__ = [
     "App",
     "Function",
+    "ShardResult",
+    "MapError",
     "Image",
     "ImageOp",
     "AwsConfig",
