@@ -17,10 +17,12 @@ __all__ = [
     "GcpConfig",
     "AwsConfig",
     "ColabConfig",
+    "CloudflareConfig",
 ]
 
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -455,6 +457,89 @@ class ColabConfig:
                 )
         if not isinstance(self.dry_run, bool):
             raise ValueError("ColabConfig.dry_run must be a bool.")
+
+
+_VALID_CLOUDFLARE_INSTANCES = (
+    "lite",
+    "basic",
+    "standard-1",
+    "standard-2",
+    "standard-3",
+    "standard-4",
+)
+_VALID_CLOUDFLARE_ON_FINISH = ("destroy", "sleep")
+_CLOUDFLARE_WORKER_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+@dataclass(frozen=True)
+class CloudflareConfig:
+    """Configuration for the Cloudflare Containers backend (`runplz cloudflare`).
+
+    Targets Cloudflare Containers under the `durable_object` scheduling policy
+    for CPU-only horizontal fan-out (up to 4 vCPU, 12 GiB RAM, 20 GB disk per
+    container instance). Auth relies on `wrangler login` or
+    `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`.
+    """
+
+    account_id: Optional[str] = None
+    worker_name: Optional[str] = None
+    instance_type: Optional[str] = None
+    enable_internet: bool = True
+    on_finish: str = "destroy"
+    keep_worker: bool = True
+    max_runtime_seconds: Optional[int] = None
+    exclude: tuple = ()
+    dry_run: bool = False
+
+    def __post_init__(self):
+        if self.account_id is not None and (
+            not isinstance(self.account_id, str) or not self.account_id.strip()
+        ):
+            raise ValueError("CloudflareConfig.account_id must be a non-empty string (or None).")
+        if self.worker_name is not None:
+            if not isinstance(self.worker_name, str) or not _CLOUDFLARE_WORKER_NAME_RE.fullmatch(
+                self.worker_name
+            ):
+                raise ValueError(
+                    "CloudflareConfig.worker_name must be 1-63 lowercase letters, digits, "
+                    "or hyphens (not starting or ending with a hyphen); "
+                    f"got {self.worker_name!r}."
+                )
+        if self.instance_type is not None and self.instance_type not in _VALID_CLOUDFLARE_INSTANCES:
+            raise ValueError(
+                f"CloudflareConfig.instance_type must be one of {_VALID_CLOUDFLARE_INSTANCES} "
+                f"(or None); got {self.instance_type!r}."
+            )
+        if not isinstance(self.enable_internet, bool):
+            raise ValueError("CloudflareConfig.enable_internet must be a bool.")
+        if self.on_finish not in _VALID_CLOUDFLARE_ON_FINISH:
+            raise ValueError(
+                f"CloudflareConfig.on_finish must be one of {_VALID_CLOUDFLARE_ON_FINISH}; "
+                f"got {self.on_finish!r}."
+            )
+        if not isinstance(self.keep_worker, bool):
+            raise ValueError("CloudflareConfig.keep_worker must be a bool.")
+        if self.max_runtime_seconds is not None and (
+            isinstance(self.max_runtime_seconds, bool)
+            or not isinstance(self.max_runtime_seconds, int)
+            or self.max_runtime_seconds <= 0
+        ):
+            raise ValueError(
+                f"CloudflareConfig.max_runtime_seconds must be a positive int (or None); "
+                f"got {self.max_runtime_seconds!r}."
+            )
+        if not isinstance(self.exclude, tuple):
+            raise ValueError(
+                f"CloudflareConfig.exclude must be a tuple of glob patterns; "
+                f"got {type(self.exclude).__name__}."
+            )
+        for pattern in self.exclude:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError(
+                    f"CloudflareConfig.exclude entries must be non-empty strings; got {pattern!r}."
+                )
+        if not isinstance(self.dry_run, bool):
+            raise ValueError("CloudflareConfig.dry_run must be a bool.")
 
 
 def _validate_ssh_key_path(cls_name: str, path) -> None:

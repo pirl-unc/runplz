@@ -74,6 +74,7 @@ _BILLED_COMMANDS = {
     "rsync": "live_ssh",
     "modal": "live_modal",
     "colab": "live_colab",
+    "wrangler": "live_cloudflare",
 }
 
 # Python modules whose execution reaches a billed provider, looked up by exact
