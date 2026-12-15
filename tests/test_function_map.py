@@ -230,3 +230,72 @@ def test_map_integrates_with_cloudflare_deploy_once_fanout(tmp_path):
     finally:
         cloudflare.clear_deploy_cache()
         server.close()
+
+
+def test_map_retries_transient_failures_and_cleans_stale_shard_dir(tmp_path):
+    from runplz import app as app_mod
+
+    app, work = _make_bound_fn(tmp_path)
+    seen_attempts: dict[int, int] = {}
+
+    def fake_run(_app, _fn, args, kwargs, *, outputs_dir="out"):
+        x = args[0]
+        seen_attempts[x] = seen_attempts.get(x, 0) + 1
+        out_path = (tmp_path / outputs_dir).resolve()
+        out_path.mkdir(parents=True, exist_ok=True)
+        if x == 1 and seen_attempts[x] < 3:
+            (out_path / "stale.tmp").write_text("partial", encoding="utf-8")
+            raise RuntimeError("transient spot preemption")
+        if x == 2:
+            raise ValueError("non-retriable user bug")
+        assert not (out_path / "stale.tmp").exists()
+        (out_path / "ok.txt").write_text(f"val={x}", encoding="utf-8")
+        return x * 10
+
+    from types import SimpleNamespace
+
+    dummy = SimpleNamespace(run=fake_run)
+    sleeps: list[float] = []
+    with (
+        mock.patch.object(registry, "load", return_value=dummy),
+        mock.patch.object(app_mod.time, "sleep", side_effect=sleeps.append),
+    ):
+        results = work.map(
+            [0, 1, 2],
+            max_concurrency=1,
+            retries=2,
+            retry_delay=0.5,
+            retry_backoff=2.0,
+            return_exceptions=True,
+        )
+
+    assert results[0].ok and results[0].value == 0 and results[0].attempts == 1
+    assert results[1].ok and results[1].value == 10 and results[1].attempts == 3
+    assert not results[2].ok and isinstance(results[2].error, ValueError)
+    # ValueError is NOT retried by default
+    assert results[2].attempts == 1
+    assert len(sleeps) == 2
+    assert sleeps[1] >= sleeps[0] * 1.0  # exponential growth (with jitter)
+
+    # Custom retry_on and validation errors
+    with mock.patch.object(registry, "load", return_value=dummy):
+        with pytest.raises(ValueError, match="retries"):
+            work.map([0], retries=-1)
+        with pytest.raises(ValueError, match="retries"):
+            work.map([0], retries=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="retry_delay"):
+            work.map([0], retry_delay=-0.1)
+        with pytest.raises(ValueError, match="retry_backoff"):
+            work.map([0], retry_backoff=0.5)
+        with pytest.raises(ValueError, match="retry_on"):
+            work.map([0], retry_on=())
+        with pytest.raises(ValueError, match="retry_on"):
+            work.map([0], retry_on=(int,))  # type: ignore[arg-type]
+        res_custom = work.starmap(
+            [(2,)],
+            retries=1,
+            retry_delay=0,
+            retry_on=(ValueError,),
+            return_exceptions=True,
+        )
+        assert res_custom[0].attempts == 2
