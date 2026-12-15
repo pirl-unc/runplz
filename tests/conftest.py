@@ -473,3 +473,14 @@ def sshd_server(request, tmp_path_factory):
         yield server
     finally:
         server.stop()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cloud_metadata_auth(monkeypatch):
+    """Prevent offline unit tests from probing link-local EC2/GCE metadata IPs (#232)."""
+    from runplz.storage.object_store import clear_metadata_credential_cache
+
+    monkeypatch.setenv("RUNPLZ_DISABLE_METADATA_AUTH", "1")
+    clear_metadata_credential_cache()
+    yield
+    clear_metadata_credential_cache()

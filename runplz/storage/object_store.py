@@ -15,9 +15,12 @@ Implements:
   unsigned requests, and secrets are never included in specs, logs, or errors.
 """
 
+from __future__ import annotations
+
 __all__ = [
     "HttpResponse",
     "urllib_transport",
+    "clear_metadata_credential_cache",
     "sign_sigv4",
     "s3_profile",
     "r2_profile",
@@ -35,6 +38,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,7 +47,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Optional, Union
+from typing import Any, BinaryIO, Callable, Optional, Union
 
 from runplz.storage.errors import (
     StorageConfigError,
@@ -69,8 +74,175 @@ from runplz.storage.types import (
 )
 
 _HTTP_TIMEOUT_S = 60
+_METADATA_TIMEOUT_S = 2
+_METADATA_REFRESH_BUFFER_S = 300.0
+_EC2_IMDS_BASE = "http://169.254.169.254"
+_ECS_CREDS_BASE = "http://169.254.170.2"
+_GCE_METADATA_TOKEN_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+)
 _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _VALID_ADDRESSING_STYLES = ("virtual", "path")
+
+_METADATA_CACHE_LOCK = threading.Lock()
+_METADATA_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def clear_metadata_credential_cache() -> None:
+    """Clear cached cloud IAM metadata-server credentials (EC2/ECS/GCE)."""
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE.clear()
+
+
+def _metadata_auth_enabled(metadata_transport: Optional[TransportFn]) -> bool:
+    if metadata_transport is not None:
+        return True
+    return os.environ.get("RUNPLZ_DISABLE_METADATA_AUTH", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _parse_iso_expiry(raw: Optional[str], *, default_ttl_s: float = 900.0) -> float:
+    now = time.time()
+    if not raw or not isinstance(raw, str):
+        return now + default_ttl_s
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ttl = dt.timestamp() - now
+        if ttl <= 0:
+            return now
+        buffer_s = min(_METADATA_REFRESH_BUFFER_S, ttl / 2.0)
+        return now + max(1.0, ttl - buffer_s)
+    except ValueError:
+        return now + default_ttl_s
+
+
+def _is_safe_ecs_full_uri(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https":
+        return bool(parsed.hostname)
+    if parsed.scheme == "http":
+        return parsed.hostname in ("127.0.0.1", "localhost", "169.254.170.2", "::1")
+    return False
+
+
+def _resolve_aws_metadata_credentials(
+    transport: TransportFn,
+) -> Optional[tuple[str, str, Optional[str]]]:
+    """Resolve AWS IAM credentials from ECS task metadata or EC2 IMDSv2/v1 (#232)."""
+    now = time.time()
+    rel_uri = os.environ.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "").strip()
+    full_uri = os.environ.get("AWS_CONTAINER_CREDENTIALS_FULL_URI", "").strip()
+    cache_key = f"aws:ecs:{rel_uri or full_uri}" if (rel_uri or full_uri) else "aws:ec2"
+
+    with _METADATA_CACHE_LOCK:
+        cached = _METADATA_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+    creds_data: Optional[dict[str, Any]] = None
+    try:
+        if rel_uri or full_uri:
+            url = f"{_ECS_CREDS_BASE}{rel_uri}" if rel_uri else full_uri
+            if not rel_uri and not _is_safe_ecs_full_uri(url):
+                return None
+            headers: dict[str, str] = {}
+            auth_tok = os.environ.get("AWS_CONTAINER_AUTHORIZATION_TOKEN", "").strip()
+            if auth_tok:
+                headers["Authorization"] = auth_tok
+            resp = transport("GET", url, headers, None, _METADATA_TIMEOUT_S)
+            if resp.status == 200:
+                creds_data = json.loads(resp.body.decode("utf-8"))
+        else:
+            imds_headers: dict[str, str] = {}
+            tok_resp = transport(
+                "PUT",
+                f"{_EC2_IMDS_BASE}/latest/api/token",
+                {"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+                None,
+                _METADATA_TIMEOUT_S,
+            )
+            if tok_resp.status == 200 and tok_resp.body:
+                imds_headers["X-aws-ec2-metadata-token"] = tok_resp.body.decode("utf-8").strip()
+            elif tok_resp.status not in (403, 404, 405):
+                return None
+            roles_resp = transport(
+                "GET",
+                f"{_EC2_IMDS_BASE}/latest/meta-data/iam/security-credentials/",
+                imds_headers,
+                None,
+                _METADATA_TIMEOUT_S,
+            )
+            if roles_resp.status != 200:
+                return None
+            role_lines = [
+                ln.strip() for ln in roles_resp.body.decode("utf-8").splitlines() if ln.strip()
+            ]
+            if not role_lines:
+                return None
+            role = urllib.parse.quote(role_lines[0], safe="")
+            cred_resp = transport(
+                "GET",
+                f"{_EC2_IMDS_BASE}/latest/meta-data/iam/security-credentials/{role}",
+                imds_headers,
+                None,
+                _METADATA_TIMEOUT_S,
+            )
+            if cred_resp.status == 200:
+                creds_data = json.loads(cred_resp.body.decode("utf-8"))
+    except Exception:
+        return None
+
+    if not isinstance(creds_data, dict):
+        return None
+    ak = str(creds_data.get("AccessKeyId") or "").strip()
+    sk = str(creds_data.get("SecretAccessKey") or "").strip()
+    tok = str(creds_data.get("Token") or "").strip() or None
+    if not (ak and sk):
+        return None
+    creds = (ak, sk, tok)
+    expires_at = _parse_iso_expiry(creds_data.get("Expiration"))
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE[cache_key] = (expires_at, creds)
+    return creds
+
+
+def _resolve_gcs_metadata_token(transport: TransportFn) -> Optional[str]:
+    """Resolve a GCE metadata-server OAuth2 bearer token with TTL caching (#232)."""
+    now = time.time()
+    cache_key = "gcs:gce"
+    with _METADATA_CACHE_LOCK:
+        cached = _METADATA_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    try:
+        resp = transport(
+            "GET",
+            _GCE_METADATA_TOKEN_URL,
+            {"Metadata-Flavor": "Google"},
+            None,
+            _METADATA_TIMEOUT_S,
+        )
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.body.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        return None
+    ttl = float(data.get("expires_in") or 900.0)
+    buffer_s = min(_METADATA_REFRESH_BUFFER_S, ttl / 2.0)
+    expires_at = now + max(1.0, ttl - buffer_s)
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE[cache_key] = (expires_at, token)
+    return token
 
 
 @dataclass(frozen=True)
@@ -364,10 +536,15 @@ def _atomic_write_file(dest: Path, payload: bytes) -> None:
 
 
 def _resolve_s3_credentials(
-    scheme: str, profile: Optional[StorageProfile]
+    scheme: str,
+    profile: Optional[StorageProfile],
+    *,
+    metadata_transport: Optional[TransportFn] = None,
 ) -> Optional[tuple[str, str, Optional[str]]]:
     """Resolve host credentials without mutating ambient env.
 
+    Checks static environment variables first, then AWS ECS/EC2 IAM metadata
+    when targeting default ``s3://`` without a custom non-AWS env prefix.
     Returns ``None`` ONLY when ``profile.anonymous`` is explicitly True.
     Private profiles with missing credentials raise :class:`StoragePermissionError`
     so private requests never silently downgrade to anonymous.
@@ -392,11 +569,22 @@ def _resolve_s3_credentials(
         if ak and sk:
             return ak, sk, tok
 
+    allow_aws_metadata = (
+        scheme == "s3"
+        and (profile is None or profile.credentials_env_prefix in (None, "AWS_"))
+        and _metadata_auth_enabled(metadata_transport)
+    )
+    if allow_aws_metadata:
+        meta_creds = _resolve_aws_metadata_credentials(metadata_transport or urllib_transport)
+        if meta_creds is not None:
+            return meta_creds
+
     hint = ", ".join(f"{p}ACCESS_KEY_ID/{p}SECRET_ACCESS_KEY" for p in prefixes)
     label = f"profile {profile.name!r}" if profile else f"scheme {scheme!r}"
     raise StoragePermissionError(
-        f"No credentials found for private {label} (checked {hint}). "
-        "Private profiles never silently retry anonymously; set credentials on the executing "
+        f"No credentials found for private {label} (checked {hint}"
+        + (", AWS IAM metadata" if allow_aws_metadata else "")
+        + "). Private profiles never silently retry anonymously; set credentials on the executing "
         "host or register an explicit anonymous=True profile for public objects."
     )
 
@@ -461,11 +649,13 @@ class S3CompatibleProvider(StorageProvider):
         name: str = "s3",
         schemes: tuple[str, ...] = ("s3",),
         transport: Optional[TransportFn] = None,
+        metadata_transport: Optional[TransportFn] = None,
         capabilities: Optional[ProviderCapabilities] = None,
     ):
         self.name = name
         self.schemes = schemes
         self._transport = transport or urllib_transport
+        self._metadata_transport = metadata_transport
         self._caps = capabilities or self._default_caps(name)
 
     @staticmethod
@@ -583,7 +773,9 @@ class S3CompatibleProvider(StorageProvider):
         body: Optional[bytes] = None,
     ) -> HttpResponse:
         req_headers = dict(headers or {})
-        creds = _resolve_s3_credentials(scheme, profile)
+        creds = _resolve_s3_credentials(
+            scheme, profile, metadata_transport=self._metadata_transport
+        )
         if creds is not None:
             ak, sk, tok = creds
             payload_hash = hashlib.sha256(body or b"").hexdigest()
@@ -866,7 +1058,11 @@ class S3CompatibleProvider(StorageProvider):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_gcs_token(profile: Optional[StorageProfile]) -> Optional[str]:
+def _resolve_gcs_token(
+    profile: Optional[StorageProfile],
+    *,
+    metadata_transport: Optional[TransportFn] = None,
+) -> Optional[str]:
     if profile is not None and profile.anonymous:
         return None
     env_names: list[str] = []
@@ -877,10 +1073,18 @@ def _resolve_gcs_token(profile: Optional[StorageProfile]) -> Optional[str]:
         tok = os.environ.get(var, "").strip()
         if tok:
             return tok
+    allow_gce_metadata = (
+        profile is None or not profile.credentials_env_prefix
+    ) and _metadata_auth_enabled(metadata_transport)
+    if allow_gce_metadata:
+        meta_tok = _resolve_gcs_metadata_token(metadata_transport or urllib_transport)
+        if meta_tok is not None:
+            return meta_tok
     label = f"profile {profile.name!r}" if profile else "gs://"
     raise StoragePermissionError(
-        f"No bearer token found for private GCS {label} (checked {', '.join(env_names)}). "
-        "Private profiles never silently retry anonymously."
+        f"No bearer token found for private GCS {label} (checked {', '.join(env_names)}"
+        + (", GCE metadata" if allow_gce_metadata else "")
+        + "). Private profiles never silently retry anonymously."
     )
 
 
@@ -890,8 +1094,14 @@ class GCSProvider(StorageProvider):
     name = "gcs"
     schemes = ("gs",)
 
-    def __init__(self, *, transport: Optional[TransportFn] = None):
+    def __init__(
+        self,
+        *,
+        transport: Optional[TransportFn] = None,
+        metadata_transport: Optional[TransportFn] = None,
+    ):
         self._transport = transport or urllib_transport
+        self._metadata_transport = metadata_transport
 
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -923,7 +1133,7 @@ class GCSProvider(StorageProvider):
         body: Optional[bytes] = None,
     ) -> HttpResponse:
         req_headers = dict(headers or {})
-        token = _resolve_gcs_token(profile)
+        token = _resolve_gcs_token(profile, metadata_transport=self._metadata_transport)
         if token is not None:
             req_headers["Authorization"] = f"Bearer {token}"
         return self._transport(method, url, req_headers, body, _HTTP_TIMEOUT_S)
