@@ -36,12 +36,17 @@ def test_capability_table_covers_every_registered_backend():
     )
     assert "modal" not in BACKEND_VOLUME_CAPABILITIES["modal"].readonly_enforced_schemes
     assert "s3" in BACKEND_VOLUME_CAPABILITIES["modal"].readonly_enforced_schemes
-    for backend in ("brev", "ssh", "gcp", "aws", "colab"):
+    for backend in ("brev", "gcp", "aws", "colab"):
         caps = BACKEND_VOLUME_CAPABILITIES[backend]
         assert caps.native_shorthand is False
         assert caps.native_schemes == ()
         assert caps.supports_stage is True
         assert caps.supports_publish is True
+    ssh_caps = BACKEND_VOLUME_CAPABILITIES["ssh"]
+    assert ssh_caps.native_shorthand is False
+    assert ssh_caps.native_schemes == ("shared", "cluster", "worker")
+    assert ssh_caps.supports_stage is True
+    assert ssh_caps.supports_publish is True
 
 
 def test_volume_target_validation_rejects_reserved_overlapping_and_mismatched():

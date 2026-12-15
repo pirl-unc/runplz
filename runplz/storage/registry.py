@@ -303,20 +303,21 @@ def parse_ref(
             f"Unknown storage scheme {scheme!r} in {raw!r}. Registered schemes: {known_str}."
         )
 
-    if scheme == "file":
+    if scheme in ("file", "worker"):
         if parsed.netloc and parsed.netloc not in ("", "localhost"):
             raise StorageConfigError(
-                f"file:// URI must not specify remote host {parsed.netloc!r}; got {raw!r}."
+                f"{scheme}:// URI must not specify remote host {parsed.netloc!r}; got {raw!r}."
             )
         location = urllib.parse.unquote(parsed.path)
-        inferred_kind = kind or ("prefix" if location.endswith("/") else "file")
+        default_kind = "host_path" if scheme == "worker" else "file"
+        inferred_kind = kind or ("prefix" if location.endswith("/") else default_kind)
     elif scheme in ("volume", "modal"):
         location = parsed.netloc + parsed.path
         inferred_kind = kind or "volume"
     else:
         if not parsed.netloc:
             raise StorageConfigError(f"{scheme}:// URI must include a bucket/host; got {raw!r}.")
-        location = parsed.netloc + parsed.path
+        location = parsed.netloc + urllib.parse.unquote(parsed.path)
         inferred_kind = kind or ("prefix" if raw.endswith("/") else "file")
 
     return StorageRef(

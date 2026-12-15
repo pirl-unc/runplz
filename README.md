@@ -366,7 +366,7 @@ internal that can move in a patch release.
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
-| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, `BACKEND_VOLUME_CAPABILITIES`, `resolve_volumes`, `CollectionFilter`, `preflight_collection`, and typed `StorageError` hierarchy). |
+| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `SharedFilesystemProvider`, `WorkerPathProvider`, `SshStorageProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, `shared_filesystem_profile`, `ssh_storage_profile`, `resolve_transfer_route`, `BACKEND_VOLUME_CAPABILITIES`, `resolve_volumes`, `CollectionFilter`, `preflight_collection`, and typed `StorageError` hierarchy). |
 
 ### 4.0.0: `list_jobs` takes its scope, it no longer finds it
 
@@ -912,6 +912,38 @@ vol = storage.volume(src, access="ro", mode="stage")
   backend. To run a synthetic live round trip against your own bucket,
   register a profile pointing at a scratch prefix, `put(b"ok")`, `stat()`,
   `open("rb", offset=0, length=2)`, and verify the returned `sha256` digest.
+- **Cluster shared filesystems & SSH/SFTP/rsync storage**: Map named cluster
+  filesystems to per-worker mount roots with `shared_filesystem_profile(...)`
+  and access independent SSH transfer hosts with `ssh_storage_profile(...)`
+  (reusing `SSHOptions` host-key verification, always setting
+  `ForwardAgent=no` / `BatchMode=yes`, never copying SSH keys, and requiring
+  explicit `allow_submitter_relay=True` for submitter-relayed paths). Example
+  targeting an already authorized cluster worker allocation (scheduler
+  submission and provisioning are separate):
+
+```python
+from runplz import storage
+
+storage.register_profile(
+    storage.shared_filesystem_profile(
+        "cluster-gpfs",
+        roots={"node-a": "/mnt/gpfs/data", "node-b": "/gpfs/data"},
+    ),
+    replace=True,
+)
+storage.register_profile(
+    storage.ssh_storage_profile("archive-box", host="storage.internal", transport="rsync"),
+    replace=True,
+)
+
+# Zero-upload mounted input on an authorized worker + separate SSH archive destination
+inputs = storage.ref("shared://cluster-gpfs/datasets/v1", profile="cluster-gpfs")
+archive = storage.ref("ssh://storage.internal/archives/run-01", profile="archive-box")
+route = storage.resolve_transfer_route(
+    inputs, compute_backend="ssh", compute_host="node-a", profile=storage.get_profile("cluster-gpfs")
+)
+assert route.strategy == "mount" and not route.requires_upload
+```
 
 runplz doesn't serialize args/returns — you move data via files. The
 remote function sees your repo under `/workspace/` and writes results

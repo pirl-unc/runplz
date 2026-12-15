@@ -58,8 +58,8 @@ BACKEND_VOLUME_CAPABILITIES: dict[str, BackendVolumeCapabilities] = {
     "local": BackendVolumeCapabilities(
         backend="local",
         native_shorthand=False,
-        native_schemes=("file", "local"),
-        readonly_enforced_schemes=("file", "local"),
+        native_schemes=("file", "local", "shared", "cluster", "worker"),
+        readonly_enforced_schemes=("file", "local", "shared", "cluster", "worker"),
         supports_stage=True,
         supports_publish=True,
         native_write_visibility="live",
@@ -93,10 +93,11 @@ BACKEND_VOLUME_CAPABILITIES: dict[str, BackendVolumeCapabilities] = {
     "ssh": BackendVolumeCapabilities(
         backend="ssh",
         native_shorthand=False,
-        native_schemes=(),
-        readonly_enforced_schemes=(),
+        native_schemes=("shared", "cluster", "worker"),
+        readonly_enforced_schemes=("shared", "cluster", "worker"),
         supports_stage=True,
         supports_publish=True,
+        native_write_visibility="live",
     ),
     "gcp": BackendVolumeCapabilities(
         backend="gcp",

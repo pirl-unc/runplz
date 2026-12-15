@@ -93,11 +93,32 @@ __all__ = [
     "build_collection_filter",
     "match_collection_glob",
     "preflight_collection",
+    # Cluster filesystems, worker paths & SSH/SFTP/rsync storage
+    "SharedFilesystemProvider",
+    "WorkerPathProvider",
+    "SshStorageProvider",
+    "TransferRoute",
+    "shared_filesystem_profile",
+    "ssh_storage_profile",
+    "classify_location_scope",
+    "build_container_bind",
+    "resolve_transfer_route",
 ]
 
 from pathlib import Path
 from typing import Optional, Union
 
+from runplz.storage.cluster import (
+    SharedFilesystemProvider,
+    SshStorageProvider,
+    TransferRoute,
+    WorkerPathProvider,
+    build_container_bind,
+    classify_location_scope,
+    resolve_transfer_route,
+    shared_filesystem_profile,
+    ssh_storage_profile,
+)
 from runplz.storage.collection import (
     COLLECTION_PROFILES,
     CollectionEntry,
@@ -223,6 +244,9 @@ def _register_builtin_providers() -> None:
     register_provider(S3CompatibleProvider(name="r2", schemes=("r2",)), replace=True)
     register_provider(S3CompatibleProvider(name="b2", schemes=("b2",)), replace=True)
     register_provider(GCSProvider(), replace=True)
+    register_provider(WorkerPathProvider(), replace=True)
+    register_provider(SharedFilesystemProvider(), replace=True)
+    register_provider(SshStorageProvider(), replace=True)
 
 
 _register_builtin_providers()
