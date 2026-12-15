@@ -366,7 +366,7 @@ internal that can move in a patch release.
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
-| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `SharedFilesystemProvider`, `WorkerPathProvider`, `SshStorageProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, `shared_filesystem_profile`, `ssh_storage_profile`, `resolve_transfer_route`, `BACKEND_VOLUME_CAPABILITIES`, `resolve_volumes`, `CollectionFilter`, `preflight_collection`, and typed `StorageError` hierarchy). |
+| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `SharedFilesystemProvider`, `WorkerPathProvider`, `SshStorageProvider`, `HttpsStorageProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, `shared_filesystem_profile`, `ssh_storage_profile`, `https_profile`, `MirrorSet`, `InputCache`, `resolve_transfer_route`, `BACKEND_VOLUME_CAPABILITIES`, `resolve_volumes`, `CollectionFilter`, `preflight_collection`, and typed `StorageError` hierarchy). |
 
 ### 4.0.0: `list_jobs` takes its scope, it no longer finds it
 
