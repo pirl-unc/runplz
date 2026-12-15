@@ -56,10 +56,38 @@ def test_list_jobs_requires_modal_package(monkeypatch):
         modal_backend.list_jobs()
 
 
-def test_modal_gpu_string_appends_suffix():
+def test_modal_gpu_string_appends_suffix_only_for_sized_families():
+    # Modal accepts -<N>GB suffixes for variable-VRAM families like A100,
+    # snapping intermediate minimums up to the next valid tier (#179).
+    assert modal_backend._modal_gpu_string("A100", 40) == "A100-40GB"
+    assert modal_backend._modal_gpu_string("A100", 60) == "A100-80GB"
     assert modal_backend._modal_gpu_string("A100", 80) == "A100-80GB"
-    assert modal_backend._modal_gpu_string("H100", 40) == "H100-40GB"
-    assert modal_backend._modal_gpu_string("T4", 16) == "T4-16GB"
+    # Fixed-memory GPUs must keep their accepted Modal name without -<N>GB.
+    assert modal_backend._modal_gpu_string("H100", 80, 4) == "H100:4"
+    assert modal_backend._modal_gpu_string("H100!", 80, 4) == "H100!:4"
+    assert modal_backend._modal_gpu_string("H100", 40) == "H100"
+    assert modal_backend._modal_gpu_string("T4", 16) == "T4"
+    assert modal_backend._modal_gpu_string("L4", 24) == "L4"
+    assert modal_backend._modal_gpu_string("H200", 141, 2) == "H200:2"
+    assert modal_backend._modal_gpu_string("B200", 192) == "B200"
+    # Existing count suffix on A100 still gets VRAM inserted before :N.
+    assert modal_backend._modal_gpu_string("A100:4", 80) == "A100-80GB:4"
+    # Fallback lists are translated model-aware (#179).
+    assert modal_backend._modal_gpu_string(["H100!", "A100"], 80, 4) == [
+        "H100!:4",
+        "A100-80GB:4",
+    ]
+
+
+def test_modal_gpu_string_rejects_min_vram_above_model_capacity():
+    with pytest.raises(ValueError, match="exceeds the fixed VRAM"):
+        modal_backend._modal_gpu_string("H100!", 100, 4)
+    with pytest.raises(ValueError, match="exceeds the fixed VRAM"):
+        modal_backend._modal_gpu_string("T4", 24)
+    with pytest.raises(ValueError, match="exceeds the largest Modal A100 VRAM tier"):
+        modal_backend._modal_gpu_string("A100", 100)
+    with pytest.raises(ValueError, match="exceeds explicit VRAM"):
+        modal_backend._modal_gpu_string("A100-40GB", 80)
 
 
 def test_modal_gpu_string_respects_existing_suffix():
@@ -288,12 +316,11 @@ def test_run_shells_modal_with_generated_entrypoint_and_extracts_tar(tmp_path):
     with mock.patch("runplz.backends.modal.subprocess.run", fake_run):
         modal_backend.run(app, fn, [1], {"k": "v"})
 
-    # Called `modal run <tmpfile>::main`
+    # Called `<sys.executable> -m modal run <tmpfile>::main` (#178)
     assert len(calls) == 1
     cmd = calls[0]
-    assert cmd[0] == "modal"
-    assert cmd[1] == "run"
-    assert cmd[2].endswith("::main")
+    assert cmd[:4] == [sys.executable, "-m", "modal", "run"]
+    assert cmd[4].endswith("::main")
 
     # The tar blob we planted should have been extracted to out/.
     assert (tmp_path / "out" / "weights.bin").read_bytes() == b"abcde"
@@ -613,9 +640,50 @@ def test_the_volume_is_downloaded_after_the_run(tmp_path):
         modal_backend.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")
     ) as run:
         modal_backend._download_volume("training-outputs", out)
-    assert run.call_args.args[0][:3] == ["modal", "volume", "get"]
+    assert run.call_args.args[0][:5] == [sys.executable, "-m", "modal", "volume", "get"]
     assert "training-outputs" in run.call_args.args[0]
     assert str(out) in run.call_args.args[0]
+
+
+def test_modal_cli_uses_active_python_even_when_decoy_modal_is_first_on_path(tmp_path, monkeypatch):
+    """Issue #178: an unrelated `modal` earlier on PATH must never shadow the
+    active interpreter's Modal installation."""
+    decoy_bin = tmp_path / "other-venv-bin"
+    decoy_bin.mkdir()
+    decoy_modal = decoy_bin / "modal"
+    decoy_modal.write_text("#!/bin/sh\nexit 99\n")
+    decoy_modal.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{decoy_bin}:{modal_backend.os.environ.get('PATH', '')}")
+
+    app, fn = _app_with_job(tmp_path)
+    seen_cmds = []
+
+    def fake_run(cmd, *a, **kw):
+        seen_cmds.append(cmd)
+        entry_file = cmd[-1].split("::")[0]
+        content = Path(entry_file).read_text()
+        for line in content.splitlines():
+            if line.startswith("_OUT_BLOB = "):
+                out_blob = line.split("=", 1)[1].strip().strip("'\"")
+                Path(out_blob).write_bytes(_fake_tarball_blob())
+                break
+        return mock.Mock(returncode=0)
+
+    with mock.patch("runplz.backends.modal.subprocess.run", fake_run):
+        modal_backend.run(app, fn, [], {})
+
+    assert seen_cmds[0][:4] == [sys.executable, "-m", "modal", "run"]
+    assert seen_cmds[0][0] != "modal"
+    assert str(decoy_bin) not in seen_cmds[0][0]
+
+    monkeypatch.setitem(sys.modules, "modal", types.ModuleType("modal"))
+    with mock.patch.object(
+        modal_backend.subprocess,
+        "run",
+        return_value=mock.Mock(returncode=0, stdout="[]", stderr=""),
+    ) as list_run:
+        modal_backend.list_jobs()
+    assert list_run.call_args.args[0][:5] == [sys.executable, "-m", "modal", "app", "list"]
 
 
 def test_a_failed_download_says_the_outputs_are_still_in_the_volume(tmp_path):

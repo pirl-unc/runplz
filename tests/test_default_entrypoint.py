@@ -202,10 +202,9 @@ def test_modal_gpu_string_returns_none_when_no_gpu_constraints():
 
 
 def test_modal_gpu_string_synthesizes_when_only_min_gpu_memory_set():
-    # min 24 GB → L4 base; VRAM suffix appended.
-    s = _modal_gpu_string(None, 24)
-    assert s.startswith("L4")
-    assert "24GB" in s
+    # min 24 GB → fixed-memory L4 (no invalid -24GB suffix, #179).
+    assert _modal_gpu_string(None, 24) == "L4"
+    assert _modal_gpu_string(None, 80) == "A100-80GB"
 
 
 def test_modal_gpu_string_passes_through_explicit_gpu():

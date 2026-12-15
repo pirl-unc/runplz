@@ -104,7 +104,7 @@ def _entrypoint_runner(sdk, captured):
     fake.App = FakeApp
 
     def run(cmd, **kwargs):
-        assert cmd[:3] == ["modal", "run", "--detach"]
+        assert cmd[:5] == [sys.executable, "-m", "modal", "run", "--detach"]
         path = Path(cmd[-1].split("::")[0])
         namespace = {}
         source = path.read_text()
@@ -696,7 +696,7 @@ def test_explicit_attached_override_keeps_blocking_backend_path(tmp_path, sdk, m
 
     def launch(cmd, **kwargs):
         commands.append(cmd)
-        assert cmd[:2] == ["modal", "run"]
+        assert cmd[:4] == [sys.executable, "-m", "modal", "run"]
         assert "--detach" not in cmd
         assert "_DETACHED_RECEIPT = None" in Path(cmd[-1].split("::")[0]).read_text()
 
