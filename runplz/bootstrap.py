@@ -98,8 +98,12 @@ def main():
 
     script_path = os.environ["RUNPLZ_SCRIPT"]
     function_name = os.environ["RUNPLZ_FUNCTION"]
-    args = json.loads(os.environ.get("RUNPLZ_ARGS", "[]"))
-    kwargs = json.loads(os.environ.get("RUNPLZ_KWARGS", "{}"))
+    raw_args = json.loads(os.environ.get("RUNPLZ_ARGS", "[]"))
+    raw_kwargs = json.loads(os.environ.get("RUNPLZ_KWARGS", "{}"))
+    from runplz.storage.runtime import decode_rpc_value
+
+    args = decode_rpc_value(raw_args)
+    kwargs = decode_rpc_value(raw_kwargs)
 
     script_path = str(Path(script_path).resolve())
     _add_script_dir_to_path(script_path)

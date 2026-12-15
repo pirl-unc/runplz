@@ -647,6 +647,8 @@ def build_remote_run_manifest(
     kwargs: dict,
     env: dict[str, Any],
 ) -> dict[str, Any]:
+    from runplz.storage.runtime import encode_rpc_value
+
     git_state = inspect_local_repo(repo)
     return {
         "run_id": remote_run.run_id,
@@ -660,8 +662,8 @@ def build_remote_run_manifest(
         "repo_dirty": git_state.dirty,
         "repo_untracked": git_state.untracked,
         "repo_ignored": git_state.ignored,
-        "args": args,
-        "kwargs": kwargs,
+        "args": encode_rpc_value(args),
+        "kwargs": encode_rpc_value(kwargs),
         "env": _masked_env_for_manifest(env),
         "remote_paths": {
             "run_root": f"~/{remote_run.run_root_rel}",

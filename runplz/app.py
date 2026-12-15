@@ -705,12 +705,15 @@ def _validate_shard_subdir(subdir: str) -> str:
 
 
 def _ensure_json_safe(args, kwargs):
+    from runplz.storage.runtime import encode_rpc_value
+
     try:
-        json.dumps([list(args), dict(kwargs)])
+        json.dumps(encode_rpc_value([list(args), dict(kwargs)]))
     except (TypeError, ValueError) as exc:
         raise TypeError(
-            "Function.remote(...) args must be JSON-serializable. "
-            "Use primitives/lists/dicts, not closures or custom objects."
+            "Function.remote(...) args must be JSON-serializable (or runplz.storage "
+            "descriptors like StorageRef / VolumeSpec / OutputDestination / PublicationReceipt). "
+            f"Use primitives/lists/dicts, not closures or custom objects. ({exc})"
         ) from exc
 
 

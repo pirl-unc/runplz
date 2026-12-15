@@ -14,3 +14,7 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#230](https://github.com/pirl-unc/runplz/issues/230): Streamline storage API and wire `volumes=`/`outputs=`/profiles across all 8 backends.
 - [x] [#231](https://github.com/pirl-unc/runplz/issues/231): Unify `runplz collect` and run-lifecycle dispatch across all backends.
 - [x] [#232](https://github.com/pirl-unc/runplz/issues/232): Cloud IAM metadata-server authentication for S3 and GCS storage providers.
+- [x] [#238](https://github.com/pirl-unc/runplz/issues/238): Transparent `StorageRef` / `PublicationReceipt` serialization in `.remote()` / `.map()`.
+- [ ] [#239](https://github.com/pirl-unc/runplz/issues/239): Per-shard retries on `Function.map` / `starmap` and opt-in live cloud smoke suite.
+- [ ] [#237](https://github.com/pirl-unc/runplz/issues/237): Safe runtime secret forwarding across all backends (`@app.function(secrets=...)`).
+- [ ] [#236](https://github.com/pirl-unc/runplz/issues/236): Streaming downloads and multipart/resumable uploads in `object_store.py`.
