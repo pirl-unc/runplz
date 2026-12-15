@@ -111,6 +111,7 @@ _REPO_TAR = {repo_tar!r}
 _OUT_TAR = {out_tar!r}
 _RESULT_JSON = {result_json!r}
 _DONE_FLAG = {done_flag!r}
+_JOB_LOG = os.path.join(os.path.dirname(_RESULT_JSON), "runplz-job.log")
 _IMAGE_OPS = {image_ops!r}
 _CONTAINER_ENV = {container_env!r}
 _PRECONDITIONS = {preconditions!r}
@@ -357,12 +358,29 @@ def _main() -> None:
         error_msg = f"{{type(exc).__name__}}: {{exc}}"
         print(f"[runplz] {{error_msg}}", file=sys.stderr, flush=True)
     finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        log_tail = ""
+        try:
+            if os.path.isfile(_JOB_LOG):
+                shutil.copy2(_JOB_LOG, os.path.join(_OUT_DIR, "runplz-job.log"))
+                if exit_code != 0:
+                    with open(_JOB_LOG, "rb") as lf:
+                        lf.seek(0, os.SEEK_END)
+                        size = lf.tell()
+                        lf.seek(max(0, size - 4096))
+                        log_tail = lf.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
         out_tar_tmp = _OUT_TAR + ".tmp"
         _pack_out_dir(_OUT_DIR, out_tar_tmp)
         os.replace(out_tar_tmp, _OUT_TAR)
         result_tmp = _RESULT_JSON + ".tmp"
+        receipt_obj = {{"exit_code": exit_code, "error": error_msg}}
+        if log_tail:
+            receipt_obj["log_tail"] = log_tail
         with open(result_tmp, "w") as f:
-            json.dump({{"exit_code": exit_code, "error": error_msg}}, f)
+            json.dump(receipt_obj, f)
         os.replace(result_tmp, _RESULT_JSON)
         with open(_DONE_FLAG, "w") as f:
             f.write("done\\n")
@@ -1198,6 +1216,13 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 
             exit_code = int(receipt.get("exit_code", 1))
             if exit_code != 0:
+                log_tail = str(receipt.get("log_tail") or "").strip()
+                if log_tail:
+                    print(
+                        f"[runplz] remote worker log tail:\n{log_tail}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 detail = receipt.get("error") or f"exit code {exit_code}"
                 msg = (
                     f"Colab job {function.name!r} failed ({detail}). "

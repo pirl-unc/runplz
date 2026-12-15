@@ -1299,3 +1299,63 @@ def test_colab_upload_timeout_scales_with_large_repo_archive(tmp_path: Path):
         colab.run(app, fn, [], {}, outputs_dir="out")
 
     assert upload_timeouts == [800.0]
+
+
+def test_colab_worker_archives_job_log_and_records_tail_on_failure(tmp_path: Path):
+    """Generated Colab worker copies runplz-job.log into out.tar.gz and embeds the 4 KiB
+    tail in result.json on failure so errors remain diagnosable after exec disconnects."""
+    ns = _load_worker_namespace(tmp_path)
+    _write_tar(tmp_path / "repo.tar.gz", {"job.py": b"pass\n"})
+    long_log = ("A" * 5000) + "\nTraceback: final boom\n"
+    (tmp_path / "runplz-job.log").write_text(long_log, encoding="utf-8")
+
+    ns["_apply_image_ops"] = lambda: None
+    ns["_check_preconditions"] = lambda: None
+    ns["_stream"] = lambda *_a, **_kw: 1
+    ns["_main"]()  # type: ignore[operator]
+
+    receipt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert receipt["exit_code"] == 1
+    assert "log_tail" in receipt
+    assert len(receipt["log_tail"]) <= 4096
+    assert "Traceback: final boom" in receipt["log_tail"]
+
+    # runplz-job.log was also copied into out.tar.gz
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    colab._extract_tar(tmp_path / "out.tar.gz", extracted)
+    assert (extracted / "runplz-job.log").read_text(encoding="utf-8") == long_log
+
+
+def test_colab_run_prints_remote_log_tail_on_failure(tmp_path: Path, capsys):
+    """Submitter surfaces receipt['log_tail'] on stderr when a remote Colab job fails."""
+    app, fn = _make_app_and_fn(tmp_path, gpu="T4")
+
+    def fake_run(cmd, *, check=False, timeout=None, **kw):
+        if "download" in cmd:
+            dest = Path(cmd[-1])
+            if dest.name == "result.json":
+                dest.write_text(
+                    json.dumps(
+                        {
+                            "exit_code": 1,
+                            "error": "bootstrap exited with code 1",
+                            "log_tail": "ValueError: bad input shape",
+                        }
+                    )
+                )
+            else:
+                _write_tar(dest, {"runplz-job.log": b"ValueError: bad input shape\n"})
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch("runplz.backends.colab.shutil.which", return_value="/usr/bin/colab"),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_run),
+        mock.patch("runplz.backends.colab._exec_colab_once", return_value=(0, True)),
+    ):
+        with pytest.raises(RuntimeError, match="bootstrap exited with code 1"):
+            colab.run(app, fn, [], {}, outputs_dir="out")
+
+    err = capsys.readouterr().err
+    assert "[runplz] remote worker log tail:" in err
+    assert "ValueError: bad input shape" in err
