@@ -62,6 +62,8 @@ def main(argv=None):
         return _status_main(argv_list[1:])
     if argv_list and argv_list[0] == "collect":
         return _collect_main(argv_list[1:])
+    if argv_list and argv_list[0] == "plan":
+        return _plan_main(argv_list[1:])
     if argv_list and argv_list[0] in ("kill", "cancel"):
         return _kill_main(argv_list[1:], prog=argv_list[0])
 
@@ -737,6 +739,79 @@ def _collect_main(argv):
     except (OSError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+
+
+def _plan_main(argv):
+    from runplz.storage.planning import TransferPolicy, plan_transfers, preflight_plan
+
+    p = argparse.ArgumentParser(
+        prog="runplz plan",
+        description=(
+            "Plan data transfers offline (or run opt-in preflight checks) for a "
+            "job's declared volumes on a chosen backend without provisioning."
+        ),
+        allow_abbrev=False,
+    )
+    p.add_argument("backend", choices=list(registry.names()))
+    p.add_argument("script", help="Path to a job script defining an App.")
+    p.add_argument("--function", dest="fn_name", help="Function name to plan (default: first).")
+    p.add_argument("--host", help="Optional compute host name (for ssh/shared mount routing).")
+    p.add_argument("--worker-id", help="Optional worker ID (for shared filesystem root lookup).")
+    p.add_argument("--json", dest="as_json", action="store_true", help="Emit versioned JSON.")
+    p.add_argument("--preflight", action="store_true", help="Run opt-in live/local preflight.")
+    p.add_argument(
+        "--write-probe",
+        action="store_true",
+        help="With --preflight, perform an opt-in disposable write probe on writable destinations.",
+    )
+    p.add_argument("--max-transfer-mb", type=float, default=None)
+    p.add_argument("--max-scratch-mb", type=float, default=None)
+    p.add_argument("--min-free-gb", type=float, default=None)
+    p.add_argument("--allow-relay", action="store_true")
+    p.add_argument("--allow-fallback-copy", action="store_true")
+    p.add_argument("--allow-region", action="append", default=None)
+    args = p.parse_args(argv)
+
+    script_path = Path(args.script).resolve()
+    if not script_path.is_file():
+        print(f"Script not found: {script_path}", file=sys.stderr)
+        return 2
+    app = _load_app(script_path)
+    if not app.functions:
+        print(f"No @app.function found in {script_path}", file=sys.stderr)
+        return 2
+    if args.fn_name:
+        if args.fn_name not in app.functions:
+            print(f"Function {args.fn_name!r} not found in {script_path}", file=sys.stderr)
+            return 2
+        fn = app.functions[args.fn_name]
+    else:
+        fn = next(iter(app.functions.values()))
+
+    policy = TransferPolicy(
+        max_transfer_bytes=(
+            int(args.max_transfer_mb * 1024**2) if args.max_transfer_mb is not None else None
+        ),
+        max_scratch_bytes=(
+            int(args.max_scratch_mb * 1024**2) if args.max_scratch_mb is not None else None
+        ),
+        min_free_bytes=(int(args.min_free_gb * 1024**3) if args.min_free_gb is not None else None),
+        allowed_regions=tuple(args.allow_region) if args.allow_region else None,
+        allow_submitter_relay=args.allow_relay,
+        allow_fallback_copy=args.allow_fallback_copy,
+    )
+    plan = plan_transfers(
+        args.backend,
+        dict(getattr(fn, "volumes", {}) or {}),
+        fn_name=fn.name,
+        compute_host=args.host,
+        worker_id=args.worker_id,
+        policy=policy,
+    )
+    if args.preflight:
+        plan = preflight_plan(plan, write_probe=args.write_probe)
+    print(plan.to_json() if args.as_json else plan.format_summary())
+    return 0 if plan.ok else 2
 
 
 def _kill_main(argv, *, prog="kill"):
