@@ -73,6 +73,17 @@ __all__ = [
     "r2_profile",
     "b2_profile",
     "gcs_profile",
+    # Generalized volumes= resolution & staging
+    "BackendVolumeCapabilities",
+    "ResolvedVolume",
+    "StageContext",
+    "BACKEND_VOLUME_CAPABILITIES",
+    "RESERVED_MOUNT_PATHS",
+    "validate_volume_map",
+    "resolve_volumes",
+    "stage_volumes_for_run",
+    "publish_volumes_after_run",
+    "stage_into_container_paths",
 ]
 
 from pathlib import Path
@@ -132,6 +143,18 @@ from runplz.storage.types import (
     parse_digest,
     redact_uri,
     verify_digest_value,
+)
+from runplz.storage.volumes import (
+    BACKEND_VOLUME_CAPABILITIES,
+    RESERVED_MOUNT_PATHS,
+    BackendVolumeCapabilities,
+    ResolvedVolume,
+    StageContext,
+    publish_volumes_after_run,
+    resolve_volumes,
+    stage_into_container_paths,
+    stage_volumes_for_run,
+    validate_volume_map,
 )
 
 

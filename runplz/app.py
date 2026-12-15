@@ -519,21 +519,11 @@ class App:
                 f"(it skips `docker build`). On backend={backend!r} it would be "
                 f"silently ignored."
             )
-        if not spec.accepts_volumes:
-            mounted = sorted(
-                f"{fn.name}({', '.join(sorted(fn.volumes))})"
-                for fn in self.functions.values()
-                if fn.volumes
-            )
-            if mounted:
-                raise ValueError(
-                    f"backend={backend!r} cannot mount a volume, but "
-                    f"{'; '.join(mounted)} asks for one. Dropping the mount would run "
-                    f"the job and write its outputs to container-local disk that "
-                    f"disappears with the box — so this fails before anything is "
-                    f"provisioned. Run these on modal, or remove volumes= and let the "
-                    f"outputs come back through the normal path."
-                )
+        from runplz.storage.volumes import resolve_volumes
+
+        for fn in self.functions.values():
+            if fn.volumes:
+                resolve_volumes(backend, fn.volumes, fn_name=fn.name)
         if not outputs_dir or not str(outputs_dir).strip():
             raise ValueError("outputs_dir must be a non-empty path string.")
         # Only needed to *infer* the repo root — with one handed in, or a
@@ -767,39 +757,10 @@ def validate_image_vs_brev_mode(*, fn_name: str, image: Image, brev_config: Brev
 
 
 def _validate_volumes(fn_name: str, volumes) -> dict:
-    """Normalize and check `{mount_path: volume_name}`.
+    """Normalize and check ``{mount_path: volume_name_or_VolumeSpec}``."""
+    from runplz.storage.volumes import validate_volume_map
 
-    Names rather than live volume objects, because the Modal backend renders a
-    standalone entrypoint file and shells to `modal run` — an object built in
-    this process cannot reach it. The README documented the object form for
-    several releases without it ever being implemented (#143), so that mistake
-    gets its own message rather than a generic type error.
-    """
-    if volumes is None:
-        return {}
-    if not isinstance(volumes, dict):
-        raise ValueError(
-            f"{fn_name}: volumes must be a dict of {{mount_path: volume_name}}; "
-            f"got {type(volumes).__name__}."
-        )
-    checked = {}
-    for mount_path, name in volumes.items():
-        if not isinstance(mount_path, str) or not mount_path.startswith("/"):
-            raise ValueError(
-                f"{fn_name}: volume mount path must be an absolute path; got {mount_path!r}."
-            )
-        if not isinstance(name, str):
-            raise ValueError(
-                f"{fn_name}: volume for {mount_path!r} must be the volume's *name*, not a "
-                f"{type(name).__name__}. runplz generates a standalone entrypoint and runs it "
-                f"in a separate process, so a volume object created here cannot reach it — "
-                f'pass volumes={{{mount_path!r}: "my-volume"}} and runplz will call '
-                f"modal.Volume.from_name(..., create_if_missing=True) for you."
-            )
-        if not name.strip():
-            raise ValueError(f"{fn_name}: volume name for {mount_path!r} must not be empty.")
-        checked[mount_path.rstrip("/") or "/"] = name.strip()
-    return checked
+    return validate_volume_map(fn_name, volumes)
 
 
 def _validate_resources(
