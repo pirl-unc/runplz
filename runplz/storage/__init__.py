@@ -119,6 +119,19 @@ __all__ = [
     "TransferPlan",
     "plan_transfers",
     "preflight_plan",
+    # Direct verified remote output publication & recovery
+    "MANIFEST_FILENAME",
+    "OutputDestination",
+    "PublishedFile",
+    "DestinationStatus",
+    "PublicationReceipt",
+    "detect_destination_overlaps",
+    "publish_outputs",
+    "resume_publication",
+    "resolve_published_artifact",
+    "collect_from_receipt",
+    "read_publication_receipt",
+    "write_publication_receipt",
 ]
 
 from pathlib import Path
@@ -184,6 +197,20 @@ from runplz.storage.planning import (
     TransferPolicy,
     plan_transfers,
     preflight_plan,
+)
+from runplz.storage.publication import (
+    MANIFEST_FILENAME,
+    DestinationStatus,
+    OutputDestination,
+    PublicationReceipt,
+    PublishedFile,
+    collect_from_receipt,
+    detect_destination_overlaps,
+    publish_outputs,
+    read_publication_receipt,
+    resolve_published_artifact,
+    resume_publication,
+    write_publication_receipt,
 )
 from runplz.storage.registry import (
     NativeVolumeProvider,
