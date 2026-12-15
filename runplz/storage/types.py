@@ -303,7 +303,14 @@ def _normalize_location(scheme: str, raw_location: str, kind: str) -> str:
     if "\x00" in raw_location:
         raise StorageConfigError("StorageRef.location must not contain NUL bytes.")
     loc = raw_location.strip()
-    if scheme in ("file", "local"):
+    if scheme in ("file", "local", "worker"):
+        if scheme == "worker":
+            raw_parts = [p for p in loc.replace("\\", "/").split("/") if p]
+            if any(p in (".", "..") for p in raw_parts):
+                raise StorageConfigError(
+                    "StorageRef.location must not contain '.' or '..' segments; "
+                    f"got {raw_location!r}."
+                )
         if kind == "prefix":
             norm = str(PurePosixPath(loc.replace("\\", "/")))
             return norm.rstrip("/") + "/"
@@ -362,8 +369,8 @@ class StorageRef:
 
     @property
     def uri(self) -> str:
-        if self.scheme == "file":
-            return f"file://{self.location}"
+        if self.scheme in ("file", "worker"):
+            return f"{self.scheme}://{self.location}"
         return f"{self.scheme}://{self.location}"
 
     def join(self, *parts: str, kind: Optional[str] = None) -> "StorageRef":
