@@ -112,6 +112,13 @@ __all__ = [
     "MirrorSet",
     "CacheResult",
     "InputCache",
+    # Offline transfer planning, preflight checks & policy enforcement
+    "TransferPolicy",
+    "PlannedTransfer",
+    "PreflightCheck",
+    "TransferPlan",
+    "plan_transfers",
+    "preflight_plan",
 ]
 
 from pathlib import Path
@@ -169,6 +176,14 @@ from runplz.storage.object_store import (
     r2_profile,
     s3_profile,
     sign_sigv4,
+)
+from runplz.storage.planning import (
+    PlannedTransfer,
+    PreflightCheck,
+    TransferPlan,
+    TransferPolicy,
+    plan_transfers,
+    preflight_plan,
 )
 from runplz.storage.registry import (
     NativeVolumeProvider,
