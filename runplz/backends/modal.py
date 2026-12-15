@@ -44,6 +44,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -164,6 +165,11 @@ def main():
 '''
 
 
+def _modal_cli_prefix() -> list[str]:
+    """Invoke Modal via the active Python interpreter instead of bare PATH lookup (#178)."""
+    return [sys.executable, "-m", "modal"]
+
+
 def list_jobs() -> list[JobRecord]:
     """Return Modal apps created by runplz.
 
@@ -185,7 +191,7 @@ def list_jobs() -> list[JobRecord]:
         ) from None
 
     r = subprocess.run(
-        ["modal", "app", "list", "--json"],
+        [*_modal_cli_prefix(), "app", "list", "--json"],
         capture_output=True,
         text=True,
     )
@@ -194,7 +200,7 @@ def list_jobs() -> list[JobRecord]:
 
     # Fallback: parse the plain-text table.
     r = subprocess.run(
-        ["modal", "app", "list"],
+        [*_modal_cli_prefix(), "app", "list"],
         capture_output=True,
         text=True,
     )
@@ -426,7 +432,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     entry_file.write(entrypoint_src)
     entry_file.close()
 
-    cmd = ["modal", "run", *(["--detach"] if detached else []), f"{entry_file.name}::main"]
+    cmd = [
+        *_modal_cli_prefix(),
+        "run",
+        *(["--detach"] if detached else []),
+        f"{entry_file.name}::main",
+    ]
     print("+ " + " ".join(cmd), flush=True)
     try:
         try:
@@ -545,7 +556,7 @@ def _download_volume(volume_name: str, host_out) -> None:
     os.makedirs(host_out, exist_ok=True)
     print(f"+ modal volume get {volume_name} / -> {host_out}", flush=True)
     r = subprocess.run(
-        ["modal", "volume", "get", "--force", volume_name, "/", str(host_out)],
+        [*_modal_cli_prefix(), "volume", "get", "--force", volume_name, "/", str(host_out)],
         capture_output=True,
         text=True,
     )
@@ -595,8 +606,28 @@ def _check_output_blob_size(blob_path: str) -> None:
         )
 
 
-_MODAL_GPU_VRAM_RE = re.compile(r"-\d+GB\b", re.IGNORECASE)
-_MODAL_GPU_COUNT_RE = re.compile(r":\d+$")
+_MODAL_GPU_VRAM_RE = re.compile(r"-(\d+)GB\b", re.IGNORECASE)
+_MODAL_GPU_COUNT_RE = re.compile(r":(\d+)$")
+
+# GPU families where Modal accepts an explicit "-<N>GB" VRAM suffix, mapped to
+# their supported VRAM tiers in ascending order (#179).
+_MODAL_SIZED_GPU_VRAM: dict[str, tuple[int, ...]] = {
+    "A100": (40, 80),
+}
+
+# Fixed-memory Modal GPU names and their VRAM (GB). Modal rejects "-<N>GB"
+# suffixes on these (e.g. "H100-80GB" fails with InvalidError). Exact-model
+# names like "H100!" map to the same VRAM as their base model (#179).
+_MODAL_FIXED_GPU_VRAM: dict[str, int] = {
+    "T4": 16,
+    "L4": 24,
+    "A10": 24,
+    "A10G": 24,
+    "L40S": 48,
+    "H100": 80,
+    "H200": 141,
+    "B200": 192,
+}
 
 # Cheapest Modal GPU model that satisfies a given VRAM minimum (GB). Used
 # when the user passes `min_gpu_memory=` without `gpu=` so the same script
@@ -608,33 +639,74 @@ _MODAL_VRAM_LADDER = (
     (40, "A100-40GB"),
     (80, "A100-80GB"),
     (141, "H200"),
+    (192, "B200"),
 )
 
 
-def _modal_gpu_string(gpu, min_gpu_memory, num_gpus: int = 1):
-    """Translate (gpu, min_gpu_memory, num_gpus) into Modal's gpu string.
+def _modal_single_gpu_string(gpu: str, min_gpu_memory, num_gpus: int = 1) -> str:
+    """Translate a single Modal GPU spec, applying VRAM suffixes only where Modal supports them."""
+    count_match = _MODAL_GPU_COUNT_RE.search(gpu)
+    if count_match:
+        base = gpu[: count_match.start()]
+        count_suffix = count_match.group(0)
+    else:
+        base = gpu
+        count_suffix = f":{int(num_gpus)}" if num_gpus > 1 else ""
 
-    Modal's gpu string encodes VRAM as a "-NGB" suffix ("A100-80GB") and
-    count as a ":N" suffix ("A100-80GB:4"). We build the string VRAM-first
-    then count-last; if the user already pinned either suffix we leave it
-    alone (explicit wins over our augmentation).
+    vram_match = _MODAL_GPU_VRAM_RE.search(base)
+    if vram_match:
+        if min_gpu_memory is not None and min_gpu_memory > int(vram_match.group(1)):
+            raise ValueError(
+                f"min_gpu_memory={min_gpu_memory!r} GB exceeds explicit VRAM "
+                f"({vram_match.group(1)} GB) of Modal GPU {base!r}."
+            )
+        return f"{base}{count_suffix}"
+
+    if min_gpu_memory is not None:
+        normalized = base.rstrip("!").upper()
+        if normalized in _MODAL_SIZED_GPU_VRAM:
+            tiers = _MODAL_SIZED_GPU_VRAM[normalized]
+            selected = next((tier for tier in tiers if min_gpu_memory <= tier), None)
+            if selected is None:
+                raise ValueError(
+                    f"min_gpu_memory={min_gpu_memory!r} GB exceeds the largest "
+                    f"Modal {normalized} VRAM tier ({tiers[-1]} GB)."
+                )
+            base = f"{base}-{selected}GB"
+        elif normalized in _MODAL_FIXED_GPU_VRAM:
+            fixed_vram = _MODAL_FIXED_GPU_VRAM[normalized]
+            if min_gpu_memory > fixed_vram:
+                raise ValueError(
+                    f"min_gpu_memory={min_gpu_memory!r} GB exceeds the fixed VRAM "
+                    f"({fixed_vram} GB) of Modal GPU {base!r}."
+                )
+            # Fixed-memory Modal GPU: preserve its accepted name without a -<N>GB suffix.
+
+    return f"{base}{count_suffix}"
+
+
+def _modal_gpu_string(gpu, min_gpu_memory, num_gpus: int = 1):
+    """Translate (gpu, min_gpu_memory, num_gpus) into Modal's gpu specification.
+
+    Modal accepts ``-<N>GB`` VRAM suffixes only for variable-memory families
+    such as ``A100`` (``A100-40GB``, ``A100-80GB``). Fixed-memory GPUs like
+    ``H100``, ``H100!``, ``L4``, ``T4``, and ``H200`` reject ``-<N>GB``
+    suffixes, so ``min_gpu_memory`` is validated against their known VRAM and
+    their accepted name is preserved (#179).
 
     When ``gpu`` is None and ``min_gpu_memory`` is set, we derive a default
     model from ``_MODAL_VRAM_LADDER`` so a function written as
     ``min_gpu_memory=24`` works on Modal the same way it works on Brev.
+    Fallback lists (``list``/``tuple`` of GPU strings) are translated
+    element-wise.
     """
     if gpu is None and min_gpu_memory is None:
         return None
+    if isinstance(gpu, (list, tuple)):
+        return [_modal_single_gpu_string(item, min_gpu_memory, num_gpus) for item in gpu]
     if gpu is None:
         gpu = _modal_default_gpu_for_vram(min_gpu_memory)
-    result = gpu
-    # VRAM check scans anywhere in the string so "A100-80GB:2" is recognized
-    # as already-sized even though the ":2" count suffix sits at the end.
-    if min_gpu_memory is not None and not _MODAL_GPU_VRAM_RE.search(result):
-        result = f"{result}-{int(min_gpu_memory)}GB"
-    if num_gpus > 1 and not _MODAL_GPU_COUNT_RE.search(result):
-        result = f"{result}:{int(num_gpus)}"
-    return result
+    return _modal_single_gpu_string(gpu, min_gpu_memory, num_gpus)
 
 
 def _modal_default_gpu_for_vram(min_gpu_memory) -> str:
