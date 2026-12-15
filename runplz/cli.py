@@ -651,6 +651,7 @@ def _collect_main(argv):
     import json
 
     from runplz.backends import cloudflare_runs, modal_runs
+    from runplz.storage.collection import COLLECTION_PROFILES
 
     p = argparse.ArgumentParser(
         prog="runplz collect",
@@ -660,9 +661,52 @@ def _collect_main(argv):
     p.add_argument(
         "--timeout", type=int, default=600, help="Download time limit in seconds (default: 600)."
     )
+    p.add_argument(
+        "--include",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Include only artifacts matching this glob (repeatable; e.g. '*.csv').",
+    )
+    p.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Exclude artifacts matching this glob (repeatable; e.g. '*.pkl').",
+    )
+    p.add_argument(
+        "--profile",
+        choices=sorted(COLLECTION_PROFILES),
+        default=None,
+        help="Named artifact selection profile (all, metadata, tabular, lightweight).",
+    )
+    p.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=None,
+        help="Require at least this many GiB of local disk space to remain free after download.",
+    )
+    p.add_argument(
+        "--max-mb",
+        type=float,
+        default=None,
+        help="Abort before downloading if selected artifacts exceed this many MiB.",
+    )
+    p.add_argument(
+        "--dry-run",
+        "--preflight",
+        dest="dry_run",
+        action="store_true",
+        help="Estimate selected file count, bytes, and disk headroom without downloading.",
+    )
     args = p.parse_args(argv)
     if args.timeout <= 0:
         p.error("--timeout must be positive")
+    if args.min_free_gb is not None and args.min_free_gb < 0:
+        p.error("--min-free-gb must be non-negative")
+    if args.max_mb is not None and args.max_mb < 0:
+        p.error("--max-mb must be non-negative")
     out_dir = Path(args.outputs_dir).resolve()
     backend_name = "modal"
     receipt_path = out_dir / ".runplz" / "run.json"
@@ -673,10 +717,23 @@ def _collect_main(argv):
                 backend_name = "cloudflare"
         except (OSError, ValueError):
             pass
+    collect_kwargs: dict = {"timeout": args.timeout}
+    if args.include:
+        collect_kwargs["include"] = tuple(args.include)
+    if args.exclude:
+        collect_kwargs["exclude"] = tuple(args.exclude)
+    if args.profile is not None:
+        collect_kwargs["profile"] = args.profile
+    if args.min_free_gb is not None:
+        collect_kwargs["min_free_bytes"] = int(args.min_free_gb * (1024**3))
+    if args.max_mb is not None:
+        collect_kwargs["max_bytes"] = int(args.max_mb * (1024**2))
+    if args.dry_run:
+        collect_kwargs["dry_run"] = True
     try:
         if backend_name == "cloudflare":
-            return cloudflare_runs.collect(out_dir, timeout=args.timeout)
-        return modal_runs.collect(out_dir, timeout=args.timeout)
+            return cloudflare_runs.collect(out_dir, **collect_kwargs)
+        return modal_runs.collect(out_dir, **collect_kwargs)
     except (OSError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

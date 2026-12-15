@@ -429,7 +429,9 @@ def test_download_scopes_outputs_preserves_metadata_and_is_repeatable(receipt, s
     ]
     sdk[1].read_file_into_fileobj.side_effect = lambda remote, f: f.write(b"weights")
     for _ in range(2):
-        assert modal_runs._download(data, path.parent.parent, staging_dir=staging) == {"files": 1}
+        dl = modal_runs._download(data, path.parent.parent, staging_dir=staging)
+        assert dl["files"] == 1
+        assert dl["complete"] is True
     assert (path.parent.parent / "checkpoints/best.bin").read_bytes() == b"weights"
     assert json.loads(path.read_text()) == data
     sdk[1].iterdir.assert_called_with(data["remote_path"].lstrip("/"), recursive=True)
@@ -620,7 +622,9 @@ def test_cli_collect(tmp_path, monkeypatch):
 def test_worker_dispatch(receipt, sdk, staging):
     out = receipt[0].parent.parent
     assert modal_runs._worker("probe", out)["state"] == "pending"
-    assert modal_runs._worker("download", out, staging) == {"files": 0}
+    dl = modal_runs._worker("download", out, staging)
+    assert dl["files"] == 0
+    assert dl["complete"] is True
     with pytest.raises(ValueError, match="parent-owned staging"):
         modal_runs._worker("download", out)
     with pytest.raises(ValueError, match="Unknown"):
@@ -869,7 +873,9 @@ def test_parent_cleans_partial_downloads_after_worker_death_and_retry(
         assert json.loads(path.read_text()) == data
     assert observed_failures == [failure, failure]
     monkeypatch.setenv("RUNPLZ_TEST_DOWNLOAD_MODE", "success")
-    assert modal_runs._bounded_worker("download", out, timeout=30) == {"files": 2}
+    dl = modal_runs._bounded_worker("download", out, timeout=30)
+    assert dl["files"] == 2
+    assert dl["complete"] is True
     assert weights.read_bytes() == b"complete output"
     assert set(out.rglob("*")) == original_paths
     assert (unrelated / "user-file").read_bytes() == b"keep me"

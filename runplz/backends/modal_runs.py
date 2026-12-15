@@ -18,6 +18,14 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from runplz.storage.collection import (
+    CollectionEntry,
+    CollectionFilter,
+    HashingWriter,
+    build_collection_filter,
+    preflight_collection,
+)
+
 __all__ = ["prepare_run", "record_launch", "status", "collect"]
 
 _PROBE_TIMEOUT = 20
@@ -197,13 +205,12 @@ def _probe(receipt):
     return _outcome(code)
 
 
-def _download(receipt, outputs_dir, *, staging_dir):
+def _scan_volume_entries(volume, receipt):
+    """Return validated ``(dirs, files)`` under ``receipt['remote_path']``."""
     FileEntryType = getattr(importlib.import_module("modal.volume"), "FileEntryType")
-
-    volume = _volume(receipt)
     root = PurePosixPath(receipt["remote_path"].lstrip("/"))
-    local_root = Path(outputs_dir).resolve()
-    count = 0
+    dirs = []
+    files = []
     for entry in volume.iterdir(str(root), recursive=True):
         remote = PurePosixPath(entry.path.lstrip("/"))
         if ".." in remote.parts:
@@ -214,36 +221,103 @@ def _download(receipt, outputs_dir, *, staging_dir):
             raise ValueError("Modal volume listing escaped the run's output directory.") from None
         if not relative.parts or relative.parts[0].casefold() == ".runplz":
             continue  # local control metadata belongs to the launcher, not the workload
+        if entry.type == FileEntryType.DIRECTORY:
+            dirs.append(relative)
+        elif entry.type == FileEntryType.FILE:
+            raw_size = getattr(entry, "size", None)
+            size = int(raw_size) if isinstance(raw_size, int) and raw_size >= 0 else None
+            files.append((entry.path, relative, size))
+        else:
+            raise ValueError(f"Unsupported Modal output file type: {entry.path}")
+    return dirs, files
+
+
+def _list_entries(receipt):
+    volume = _volume(receipt)
+    _, files = _scan_volume_entries(volume, receipt)
+    return {"entries": [{"path": rel.as_posix(), "size": size} for _, rel, size in files]}
+
+
+def _download(receipt, outputs_dir, *, staging_dir, options=None):
+    opts = options or {}
+    filt = CollectionFilter.from_dict(opts.get("filter"))
+    min_free_bytes = opts.get("min_free_bytes")
+    max_bytes = opts.get("max_bytes")
+
+    volume = _volume(receipt)
+    dirs, files = _scan_volume_entries(volume, receipt)
+    candidates = [CollectionEntry(path=rel.as_posix(), size=size) for _, rel, size in files]
+    preflight = preflight_collection(
+        candidates,
+        filt,
+        Path(outputs_dir),
+        min_free_bytes=min_free_bytes,
+        max_bytes=max_bytes,
+    )
+    if not preflight.ok:
+        raise ValueError(preflight.reason or "Collection preflight check failed.")
+
+    local_root = Path(outputs_dir).resolve()
+    if filt.is_unfiltered:
+        for relative in dirs:
+            destination = local_root.joinpath(*relative.parts)
+            if (
+                not destination.resolve().is_relative_to(local_root)
+                or destination.resolve() != destination
+            ):
+                raise ValueError(f"Refusing symlink destination: {destination}")
+            destination.mkdir(parents=True, exist_ok=True)
+
+    count = 0
+    total_bytes = 0
+    inventory = []
+    for remote_path, relative, _size in files:
+        rel_posix = relative.as_posix()
+        if not filt.matches(rel_posix):
+            continue
         destination = local_root.joinpath(*relative.parts)
         if (
             not destination.resolve().is_relative_to(local_root)
             or destination.resolve() != destination
         ):
             raise ValueError(f"Refusing symlink destination: {destination}")
-        if entry.type == FileEntryType.DIRECTORY:
-            destination.mkdir(parents=True, exist_ok=True)
-        elif entry.type == FileEntryType.FILE:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with _atomic_file(destination, staging_dir=staging_dir) as f:
-                volume.read_file_into_fileobj(entry.path, f)
-            count += 1
-        else:
-            raise ValueError(f"Unsupported Modal output file type: {entry.path}")
-    return {"files": count}
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with _atomic_file(destination, staging_dir=staging_dir) as f:
+            writer = HashingWriter(f)
+            volume.read_file_into_fileobj(remote_path, writer)
+        count += 1
+        total_bytes += writer.bytes_written
+        inventory.append(
+            {
+                "path": rel_posix,
+                "size": writer.bytes_written,
+                "sha256": writer.sha256,
+            }
+        )
+    return {
+        "files": count,
+        "bytes": total_bytes,
+        "skipped_files": preflight.skipped_files,
+        "skipped_bytes": preflight.skipped_bytes,
+        "complete": filt.is_unfiltered and preflight.skipped_files == 0,
+        "inventory": inventory,
+    }
 
 
-def _worker(operation, outputs_dir, staging_dir=None):
+def _worker(operation, outputs_dir, staging_dir=None, options=None):
     receipt = _read(outputs_dir)
     if operation == "probe":
         return _probe(receipt)
+    if operation == "list":
+        return _list_entries(receipt)
     if operation == "download":
         if staging_dir is None:
             raise ValueError("Download worker requires parent-owned staging.")
-        return _download(receipt, outputs_dir, staging_dir=staging_dir)
+        return _download(receipt, outputs_dir, staging_dir=staging_dir, options=options)
     raise ValueError("Unknown Modal worker operation.")
 
 
-def _bounded_worker(operation, outputs_dir, *, timeout):
+def _bounded_worker(operation, outputs_dir, *, timeout, options=None):
     try:
         with ExitStack() as cleanup:
             cmd = [sys.executable, "-m", "runplz.backends.modal_runs", operation, str(outputs_dir)]
@@ -258,6 +332,8 @@ def _bounded_worker(operation, outputs_dir, *, timeout):
                     tempfile.TemporaryDirectory(dir=meta, prefix="download-")
                 )
                 cmd.append(staging)
+                if options:
+                    cmd.append(json.dumps(options))
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
@@ -277,6 +353,9 @@ def _bounded_worker(operation, outputs_dir, *, timeout):
     if operation == "probe":
         if not isinstance(response.get("state"), str) or response["state"] not in _STATES:
             raise RuntimeError("Invalid Modal status response.")
+    elif operation == "list":
+        if not isinstance(response.get("entries"), list):
+            raise RuntimeError("Invalid Modal listing response.")
     elif type(response.get("files")) is not int or response["files"] < 0:
         raise RuntimeError("Invalid Modal download response.")
     return response
@@ -310,22 +389,70 @@ def status(outputs_dir):
     return 2 if result["state"] in {"expired", "unconfirmed"} else 0
 
 
-def collect(outputs_dir, *, timeout=600):
+def collect(
+    outputs_dir,
+    *,
+    timeout=600,
+    include=None,
+    exclude=None,
+    profile=None,
+    min_free_bytes=None,
+    max_bytes=None,
+    dry_run=False,
+):
     """Collect a finished run, or salvage an expired result without claiming success.
 
+    Supports selective artifact collection via ``include``/``exclude`` globs,
+    named ``profile``, disk headroom checks (``min_free_bytes``), transfer caps
+    (``max_bytes``), and listing-only ``dry_run`` preflight (#177).
+
     Returns 0 for successful collection of a successful job, 1 for a failed job,
-    2 for unknown outcome, and 3 for a job which is still pending.
+    2 for unknown outcome (or blocked preflight in dry-run mode), and 3 for a
+    job which is still pending.
     """
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("Collection timeout must be a positive integer.")
+    if min_free_bytes is not None and (type(min_free_bytes) is not int or min_free_bytes < 0):
+        raise ValueError("min_free_bytes must be a non-negative integer or None.")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("max_bytes must be a non-negative integer or None.")
+    filt = build_collection_filter(include=include, exclude=exclude, profile=profile)
     receipt = _read(outputs_dir)
     result = _bounded_worker("probe", outputs_dir, timeout=_PROBE_TIMEOUT)
     state = result["state"]
     if state in {"pending", "unconfirmed"}:
         print(f"Modal run is {state}; no outputs downloaded and no job relaunched.")
         return 3 if state == "pending" else 2
+    if dry_run:
+        listed = _bounded_worker("list", outputs_dir, timeout=timeout)
+        entries = [
+            CollectionEntry(path=item["path"], size=item.get("size"))
+            for item in listed["entries"]
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ]
+        preflight = preflight_collection(
+            entries,
+            filt,
+            Path(outputs_dir),
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+        )
+        print(f"Modal run {receipt['run_id']} ({state}) dry-run:")
+        print(preflight.format_summary())
+        return 0 if preflight.ok else 2
     print(f"Collecting Modal outputs; job {state}, download limit {timeout}s...", flush=True)
-    download = _bounded_worker("download", outputs_dir, timeout=timeout)
+    options = None
+    if not filt.is_unfiltered or min_free_bytes is not None or max_bytes is not None:
+        options = {
+            "filter": filt.to_dict(),
+            "min_free_bytes": min_free_bytes,
+            "max_bytes": max_bytes,
+        }
+    if options is not None:
+        download = _bounded_worker("download", outputs_dir, timeout=timeout, options=options)
+    else:
+        download = _bounded_worker("download", outputs_dir, timeout=timeout)
+    complete = bool(download.get("complete", filt.is_unfiltered))
     # Collection can race a fast job whose spawn acknowledgment is still
     # arriving. Never overwrite the launcher's receipt with an earlier copy.
     _write(
@@ -334,16 +461,27 @@ def collect(outputs_dir, *, timeout=600):
             "run_id": receipt["run_id"],
             "collected_at": datetime.now(timezone.utc).isoformat(),
             "outcome": result,
+            "complete": complete,
+            "selection": filt.to_dict(),
+            "stats": {
+                "collected_files": download.get("files", 0),
+                "collected_bytes": download.get("bytes", 0),
+                "skipped_files": download.get("skipped_files", 0),
+                "skipped_bytes": download.get("skipped_bytes", 0),
+            },
+            "files": download.get("inventory", []),
         },
     )
-    print(f"Collected {download.get('files', '?')} files into {outputs_dir}; job {state}.")
+    prefix = "Collected" if complete else "Partially collected"
+    print(f"{prefix} {download.get('files', '?')} files into {outputs_dir}; job {state}.")
     return {"succeeded": 0, "failed": 1, "expired": 2}[state]
 
 
 if __name__ == "__main__":
     try:
         staging = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-        print(json.dumps(_worker(sys.argv[1], Path(sys.argv[2]), staging)))
+        options = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None
+        print(json.dumps(_worker(sys.argv[1], Path(sys.argv[2]), staging, options)))
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         sys.exit(2)
