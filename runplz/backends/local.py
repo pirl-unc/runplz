@@ -18,12 +18,13 @@ __all__ = [
 ]
 
 
-import json
 import subprocess
+import uuid
 from pathlib import Path
 
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
+from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
 
 IMAGE_TAG_DEFAULT = "runplz-local"
 
@@ -54,7 +55,7 @@ def run(
 
     script_in_container = _container_path_for(function.module_file, repo)
 
-    raw_volumes = dict(getattr(function, "volumes", {}) or {})
+    raw_volumes = function_volumes(function)
     from runplz.storage.volumes import (
         publish_volumes_after_run,
         resolve_volumes,
@@ -64,6 +65,20 @@ def run(
     resolved_volumes = resolve_volumes("local", raw_volumes, fn_name=function.name)
     stage_ctx = stage_volumes_for_run(resolved_volumes) if resolved_volumes else None
     out_mounted_explicitly = any(rv.target == "/out" for rv in resolved_volumes)
+    outputs = function_outputs(function)
+    run_id = (
+        stage_ctx.run_id if stage_ctx is not None else (uuid.uuid4().hex[:12] if outputs else None)
+    )
+    container_env = build_bootstrap_env(
+        script_path=script_in_container,
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path="/out",
+        user_env=function.env,
+        run_id=run_id,
+        outputs=outputs,
+    )
 
     cmd = [
         "docker",
@@ -79,24 +94,11 @@ def run(
         for host_path, target_path, access in stage_ctx.bind_mounts:
             mode_flag = "ro" if access == "ro" else "rw"
             cmd += ["-v", f"{host_path}:{target_path}:{mode_flag}"]
-    cmd += [
-        "-w",
-        "/workspace",
-        "-e",
-        "RUNPLZ_OUT=/out",
-        "-e",
-        f"RUNPLZ_SCRIPT={script_in_container}",
-        "-e",
-        f"RUNPLZ_FUNCTION={function.name}",
-        "-e",
-        f"RUNPLZ_ARGS={json.dumps(args)}",
-        "-e",
-        f"RUNPLZ_KWARGS={json.dumps(kwargs)}",
-    ]
+    cmd += ["-w", "/workspace"]
+    for k, v in container_env.items():
+        cmd += ["-e", f"{k}={v}"]
     if _nvidia_available():
         cmd += ["--gpus", "all"]
-    for k, v in function.env.items():
-        cmd += ["-e", f"{k}={v}"]
     cmd += [image_tag, "python", "-m", "runplz._bootstrap"]
 
     _print_cmd(cmd)

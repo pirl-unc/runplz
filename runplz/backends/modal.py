@@ -148,7 +148,12 @@ def runner():
         return b""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        tar.add("/out", arcname=".")
+        if _CONTAINER_ENV.get("RUNPLZ_OUTPUTS"):
+            meta_dir = os.path.join("/out", ".runplz")
+            if os.path.isdir(meta_dir):
+                tar.add(meta_dir, arcname=".runplz")
+        else:
+            tar.add("/out", arcname=".")
     return buf.getvalue()
 
 
@@ -330,14 +335,6 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     host_out.mkdir(parents=True, exist_ok=True)
 
     rel_script = Path(function.module_file).resolve().relative_to(repo)
-    container_env = {
-        "RUNPLZ_OUT": "/out",
-        "RUNPLZ_SCRIPT": f"/workspace/{rel_script}",
-        "RUNPLZ_FUNCTION": function.name,
-        "RUNPLZ_ARGS": json.dumps(args),
-        "RUNPLZ_KWARGS": json.dumps(kwargs),
-        **function.env,
-    }
 
     image_src = _render_modal_image(
         function.image,
@@ -373,12 +370,24 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             f"maps to real capacity."
         )
 
-    volumes = dict(getattr(function, "volumes", {}) or {})
+    from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
+
+    volumes = function_volumes(function)
     modal_volumes_arg, staged_volumes, modal_out_volume_name, out_on_volume = (
         _prepare_modal_volumes(volumes, fn_name=function.name)
     )
-    if staged_volumes:
-        container_env["RUNPLZ_VOLUMES"] = json.dumps([rv.to_dict() for rv in staged_volumes])
+    outputs = function_outputs(function)
+
+    container_env = build_bootstrap_env(
+        script_path=f"/workspace/{rel_script}",
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path="/out",
+        user_env=function.env,
+        staged_volumes=staged_volumes,
+        outputs=outputs,
+    )
     detached = app.modal_config.detach if detach is None else detach
     if not isinstance(detached, bool):
         raise ValueError("detach must be a bool or None.")
@@ -403,6 +412,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         )
         run_id = receipt["run_id"]
         container_env["RUNPLZ_OUT"] = "/out" + receipt["remote_path"]
+        container_env["RUNPLZ_RUN_ID"] = run_id
 
     blob_path = ""
     if not detached:

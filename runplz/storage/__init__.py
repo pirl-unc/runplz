@@ -19,9 +19,11 @@ Example::
 """
 
 __all__ = [
-    # Primary entry points
+    # Primary entry points (4 core verbs: ref, volume, output, profile)
     "ref",
     "volume",
+    "output",
+    "profile",
     # Core types
     "StorageRef",
     "VolumeSpec",
@@ -121,6 +123,7 @@ __all__ = [
     "preflight_plan",
     # Direct verified remote output publication & recovery
     "MANIFEST_FILENAME",
+    "PUBLICATION_RECEIPT_RELPATH",
     "OutputDestination",
     "PublishedFile",
     "DestinationStatus",
@@ -132,10 +135,20 @@ __all__ = [
     "collect_from_receipt",
     "read_publication_receipt",
     "write_publication_receipt",
+    # Shared cross-backend runtime helpers
+    "ENV_STORAGE_PROFILES",
+    "ENV_VOLUMES",
+    "ENV_OUTPUTS",
+    "ENV_RUN_ID",
+    "normalize_outputs",
+    "validate_outputs",
+    "collect_runtime_profiles",
+    "rehydrate_runtime_profiles",
+    "build_bootstrap_env",
 ]
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 from runplz.storage.cluster import (
     SharedFilesystemProvider,
@@ -200,6 +213,7 @@ from runplz.storage.planning import (
 )
 from runplz.storage.publication import (
     MANIFEST_FILENAME,
+    PUBLICATION_RECEIPT_RELPATH,
     DestinationStatus,
     OutputDestination,
     PublicationReceipt,
@@ -223,6 +237,17 @@ from runplz.storage.registry import (
     resolve_provider,
     unregister_profile,
     unregister_provider,
+)
+from runplz.storage.runtime import (
+    ENV_OUTPUTS,
+    ENV_RUN_ID,
+    ENV_STORAGE_PROFILES,
+    ENV_VOLUMES,
+    build_bootstrap_env,
+    collect_runtime_profiles,
+    normalize_outputs,
+    rehydrate_runtime_profiles,
+    validate_outputs,
 )
 from runplz.storage.types import (
     VALID_ACCESS_MODES,
@@ -294,6 +319,79 @@ def volume(
         allow_fallback=allow_fallback,
         target_path=target_path,
     )
+
+
+def output(
+    target: Union[str, Path, StorageRef],
+    *,
+    name: str = "default",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    collection_profile: Optional[str] = None,
+    profile: Optional[str] = None,
+    required: bool = True,
+    retention: str = "retain",
+    conflict_policy: str = "fail",
+    isolate_runs: bool = True,
+    volume_id: Optional[str] = None,
+) -> OutputDestination:
+    """Create a validated, serializable :class:`OutputDestination` from a ref, path, or URI."""
+    resolved_ref = ref(target, profile=profile, kind="prefix")
+    return OutputDestination(
+        name=name,
+        target=resolved_ref,
+        include=tuple(include),
+        exclude=tuple(exclude),
+        collection_profile=collection_profile,
+        required=required,
+        retention=retention,
+        conflict_policy=conflict_policy,
+        isolate_runs=isolate_runs,
+        volume_id=volume_id,
+    )
+
+
+def profile(
+    name: str,
+    scheme: str,
+    *,
+    register: bool = False,
+    replace: bool = False,
+    **kwargs: Any,
+) -> StorageProfile:
+    """Unified builder for named non-secret :class:`StorageProfile` objects.
+
+    Supported schemes: ``"s3"``, ``"r2"``, ``"b2"``, ``"gs"`` (alias ``"gcs"``),
+    ``"shared"`` (alias ``"cluster"``), ``"ssh"`` (aliases ``"sftp"``, ``"rsync"``),
+    and ``"https"`` (alias ``"http"``). Set ``register=True`` to register the
+    profile immediately in the process registry.
+    """
+    if not isinstance(scheme, str) or not scheme.strip():
+        raise StorageConfigError("storage.profile() requires a non-empty scheme string.")
+    norm = scheme.strip().lower()
+    if norm == "s3":
+        prof = s3_profile(name, **kwargs)
+    elif norm == "r2":
+        prof = r2_profile(name, **kwargs)
+    elif norm == "b2":
+        prof = b2_profile(name, **kwargs)
+    elif norm in ("gs", "gcs"):
+        prof = gcs_profile(name, **kwargs)
+    elif norm in ("shared", "cluster"):
+        prof = shared_filesystem_profile(name, scheme=norm, **kwargs)
+    elif norm in ("ssh", "sftp", "rsync"):
+        prof = ssh_storage_profile(name, scheme=norm, **kwargs)
+    elif norm in ("https", "http"):
+        if norm == "http":
+            kwargs.setdefault("allow_http", True)
+        prof = https_profile(name, scheme=norm, **kwargs)
+    else:
+        raise StorageConfigError(
+            f"Unsupported profile scheme {scheme!r}. Supported: s3, r2, b2, gs, shared, ssh, https."
+        )
+    if register:
+        register_profile(prof, replace=replace)
+    return prof
 
 
 def _register_builtin_providers() -> None:

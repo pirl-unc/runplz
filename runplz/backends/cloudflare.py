@@ -157,7 +157,7 @@ export class RunplzRunner extends DurableObject<Env> {
       return this.handleLogs(offset);
     }
     if (request.method === "GET" && action === "outputs") {
-      return this.handleOutputs();
+      return this.handleOutputs(url);
     }
     if (request.method === "POST" && action === "kill") {
       return this.handleKill();
@@ -261,15 +261,19 @@ export class RunplzRunner extends DurableObject<Env> {
     });
   }
 
-  private async handleOutputs(): Promise<Response> {
+  private async handleOutputs(url: URL): Promise<Response> {
     const container = this.ctx.container;
     if (!container || !container.running) {
       return Response.json({ error: "Container is not running" }, { status: 409 });
     }
+    const metadataOnly = url.searchParams.get("metadata_only") === "1";
+    const tarCmd = metadataOnly
+      ? "mkdir -p /out/.runplz && tar -czf - -C /out .runplz"
+      : "mkdir -p /out && tar -czf - -C /out .";
     const proc = await container.exec([
       "sh",
       "-c",
-      "mkdir -p /out && tar -czf - -C /out .",
+      tarCmd,
     ]);
     const out = await proc.output();
     if (out.exitCode !== 0) {
@@ -925,8 +929,11 @@ def _download_outputs(
     worker: _DeployedWorker,
     run_id: str,
     host_out: Path,
+    *,
+    metadata_only: bool = False,
 ) -> None:
-    url = f"{worker.url}/runs/{run_id}/outputs"
+    suffix = "?metadata_only=1" if metadata_only else ""
+    url = f"{worker.url}/runs/{run_id}/outputs{suffix}"
     req = urllib.request.Request(
         url,
         headers={"Authorization": f"Bearer {worker.auth_token}"},
@@ -1123,16 +1130,20 @@ def run(
                 "Detached Cloudflare runs set RUNPLZ_OUT to their own run-specific path."
             )
 
-    container_env = {
-        "RUNPLZ_OUT": CONTAINER_OUT,
-        "RUNPLZ_SCRIPT": script_in_container,
-        "RUNPLZ_FUNCTION": function.name,
-        "RUNPLZ_ARGS": json.dumps(args),
-        "RUNPLZ_KWARGS": json.dumps(kwargs),
-        **{str(k): str(v) for k, v in function.env.items()},
-    }
-    if staged_volumes:
-        container_env["RUNPLZ_VOLUMES"] = json.dumps([rv.to_dict() for rv in staged_volumes])
+    from runplz.storage.runtime import build_bootstrap_env, function_outputs
+
+    outputs = function_outputs(function)
+
+    container_env = build_bootstrap_env(
+        script_path=script_in_container,
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path=CONTAINER_OUT,
+        user_env=function.env,
+        staged_volumes=staged_volumes,
+        outputs=outputs,
+    )
 
     if config.dry_run:
         dockerfile_text = render_dockerfile(function.image, repo, fuse_mounts=bool(fuse_mounts))
@@ -1292,7 +1303,7 @@ def run(
                     },
                 )
                 return
-            _download_outputs(worker, run_id, host_out)
+            _download_outputs(worker, run_id, host_out, metadata_only=bool(outputs))
 
         # Collect outputs on both success and failure so partial artifacts survive.
         if exit_code == 0:

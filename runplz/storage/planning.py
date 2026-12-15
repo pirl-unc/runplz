@@ -696,6 +696,7 @@ def plan_transfers(
     size_estimates: Optional[dict[str, Optional[int]]] = None,
     bounded_read_targets: Optional[set[str]] = None,
     copy_pairs: Optional[Sequence[tuple[StorageRef, StorageRef]]] = None,
+    outputs: Optional[Sequence[Any]] = None,
 ) -> TransferPlan:
     """Build an offline :class:`TransferPlan` with zero credentials or cloud calls."""
     if backend not in BACKEND_VOLUME_CAPABILITIES:
@@ -720,6 +721,22 @@ def plan_transfers(
             bounded_read_targets=bounded,
         )
         planned.append(entry)
+
+    for dest in outputs or ():
+        dest_target = f"/out#{dest.name}"
+        dest_spec = VolumeSpec(source=dest.target, access="rw", mode="publish")
+        planned.append(
+            _plan_single_volume(
+                dest_target,
+                dest_spec,
+                backend=backend,
+                compute_host=compute_host,
+                worker_id=worker_id,
+                policy=pol,
+                size_estimates=sizes,
+                bounded_read_targets=bounded,
+            )
+        )
 
     for src_ref, dst_ref in copy_pairs or ():
         planned.append(

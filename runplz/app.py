@@ -89,6 +89,7 @@ class Function:
         min_gpus: Optional[int] = None,
         preconditions: Optional[dict] = None,
         volumes: Optional[dict] = None,
+        outputs: Any = None,
     ):
         # min_gpus is the canonical name going forward (parallels min_cpu /
         # min_memory / min_gpu_memory). num_gpus is the legacy alias — kept
@@ -115,6 +116,7 @@ class Function:
         # Modal backend generates an entrypoint file and shells to `modal run`,
         # so nothing constructed in this process crosses into it.
         self.volumes = _validate_volumes(fn_name, volumes)
+        self.outputs = _validate_outputs(fn_name, outputs)
         # Resource requests — all minimums. Units: vCPUs (float OK), GB for
         # everything memory/disk-related. Each backend picks a matching
         # instance (Modal: direct; Brev: via `brev search`).
@@ -405,6 +407,7 @@ class App:
         env: Optional[dict] = None,
         preconditions: Optional[dict] = None,
         volumes: Optional[dict] = None,
+        outputs: Any = None,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -422,6 +425,7 @@ class App:
                 env=env or {},
                 preconditions=preconditions,
                 volumes=volumes,
+                outputs=outputs,
             )
             self.functions[f.name] = f
             return f
@@ -460,17 +464,17 @@ class App:
         """Attach a backend to this App from pure Python, no CLI needed.
 
         Args:
-          backend: one of `runplz.backends.registry.names()` — currently
-            local, brev, modal, ssh, gcp, aws.
-          instance: required for `backend="brev"`; rejected for others.
+          backend: one of `runplz.backends.registry.names()` — local, brev,
+            modal, ssh, gcp, aws, colab, cloudflare.
+          instance: optional for `backend="brev"` (omit for ephemeral); rejected for others.
           host: required for `backend="ssh"`; rejected for others. The
             ssh endpoint (hostname, user@host, or an ssh config alias).
-          outputs_dir: host dir to collect `/out` into. Applies to all backends.
+          outputs_dir: host dir to collect `/out` (or `.runplz/publication.json`
+            when `outputs=` is declared) into. Applies to all backends.
           build: local-only. `False` skips `docker build` and reuses the last
-            tagged image. Rejected for non-local backends (Brev rebuilds on
-            the remote; Modal manages its own layer cache).
-          detach: Modal-only override of ModalConfig.detach. Return after
-            submission; collect persistent outputs later with `runplz collect`.
+            tagged image. Rejected for non-local backends.
+          detach: override detach mode on backends that support it (modal,
+            cloudflare). Return after submission; collect later with `runplz collect`.
           repo_root: skip the git lookup and use this. The CLI knows the
             script being run, which is more authoritative than the module a
             function happens to be defined in — and it saves a second
@@ -523,11 +527,14 @@ class App:
                 f"(it skips `docker build`). On backend={backend!r} it would be "
                 f"silently ignored."
             )
+        from runplz.storage.runtime import validate_outputs
         from runplz.storage.volumes import resolve_volumes
 
         for fn in self.functions.values():
             if fn.volumes:
                 resolve_volumes(backend, fn.volumes, fn_name=fn.name)
+            if fn.outputs:
+                validate_outputs(fn.outputs, fn_name=fn.name)
         if not outputs_dir or not str(outputs_dir).strip():
             raise ValueError("outputs_dir must be a non-empty path string.")
         # Only needed to *infer* the repo root — with one handed in, or a
@@ -765,6 +772,13 @@ def _validate_volumes(fn_name: str, volumes) -> dict:
     from runplz.storage.volumes import validate_volume_map
 
     return validate_volume_map(fn_name, volumes)
+
+
+def _validate_outputs(fn_name: str, outputs) -> tuple:
+    """Normalize and check ``@app.function(outputs=...)`` destinations."""
+    from runplz.storage.runtime import normalize_outputs
+
+    return normalize_outputs(fn_name, outputs)
 
 
 def _validate_resources(
