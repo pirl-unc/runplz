@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# Run the runplz test suite with a memory- and CPU-aware pytest-xdist
-# worker count. See ~/code/trufflepig/test.sh for the rationale: running
-# several sibling repos' suites concurrently can fork-bomb the laptop,
-# so we cap workers at min(cpu_reserve, available_RAM / PER_WORKER_GB).
+# Run the runplz test suite with a memory-, CPU-, and host-load-aware
+# pytest-xdist worker count. See ~/code/trufflepig/test.sh for the rationale:
+# running several sibling repos' suites concurrently can fork-bomb the laptop
+# or starve real-subprocess tests (#174), so we cap workers at
+# min(cpu_reserve, available_RAM / PER_WORKER_GB, cpus - ceil(load1)).
 # xdist is optional — fall back to serial pytest when it isn't installed.
 #
 # Tunables (env vars):
-#   PER_WORKER_GB    per-worker memory budget in GB (default: 1.5)
-#   TEST_SH_MIN      floor on workers (default: 1)
-#   TEST_SH_MAX      hard ceiling on workers (default: unset)
+#   PER_WORKER_GB       per-worker memory budget in GB (default: 1.5)
+#   TEST_SH_MIN         floor on workers (default: 1)
+#   TEST_SH_MAX         hard ceiling on workers (default: unset)
+#   TEST_SH_IGNORE_LOAD set to 1 to skip host load-average throttling (default: 0)
 
 set -eo pipefail
 
 PER_WORKER_GB="${PER_WORKER_GB:-1.5}"
 TEST_SH_MIN="${TEST_SH_MIN:-1}"
 TEST_SH_MAX="${TEST_SH_MAX:-0}"
+TEST_SH_IGNORE_LOAD="${TEST_SH_IGNORE_LOAD:-0}"
 PYTHON_BIN="${PYTHON:-python}"
 
 log() { printf '[test.sh] %s\n' "$*" >&2; }
@@ -75,6 +78,22 @@ available_bytes() {
     esac
 }
 
+load_avg_1m() {
+    case "$OS" in
+        macos)
+            # Output format: "{ 2.15 1.98 1.75 }"
+            sysctl -n vm.loadavg 2>/dev/null | awk '{ gsub(/[{}]/, ""); print $1 }'
+            ;;
+        linux)
+            [[ -r /proc/loadavg ]] || return 1
+            awk '{ print $1 }' /proc/loadavg
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 CPUS=$(cpu_count)
 CPU_CAP=$(cpu_cap "$CPUS")
 
@@ -92,14 +111,31 @@ else
     mem_note="ram_free=? (probe unavailable) mem_cap=cpu_cap"
 fi
 
-if (( CPU_CAP < MEM_CAP )); then WORKERS=$CPU_CAP; else WORKERS=$MEM_CAP; fi
+load1=""
+if [[ "$TEST_SH_IGNORE_LOAD" != "1" ]] && load1=$(load_avg_1m 2>/dev/null) && [[ -n "$load1" ]]; then
+    LOAD_CAP=$(awk -v c="$CPUS" -v l="$load1" 'BEGIN {
+        busy = int(l)
+        if (l > busy) busy += 1
+        n = c - busy
+        if (n < 1) n = 1
+        print n
+    }')
+    load_note="load1=${load1} load_cap=${LOAD_CAP}"
+else
+    LOAD_CAP=$CPU_CAP
+    load_note="load1=? load_cap=cpu_cap"
+fi
+
+WORKERS=$CPU_CAP
+if (( MEM_CAP < WORKERS )); then WORKERS=$MEM_CAP; fi
+if (( LOAD_CAP < WORKERS )); then WORKERS=$LOAD_CAP; fi
 if (( TEST_SH_MAX > 0 && WORKERS > TEST_SH_MAX )); then WORKERS=$TEST_SH_MAX; fi
 if (( WORKERS < TEST_SH_MIN )); then WORKERS=$TEST_SH_MIN; fi
 
 XDIST_FLAGS=()
 if "$PYTHON_BIN" -c "import xdist" 2>/dev/null; then
     XDIST_FLAGS=(-n "$WORKERS")
-    log "platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} per_worker=${PER_WORKER_GB}GB"
+    log "platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} ${load_note} per_worker=${PER_WORKER_GB}GB"
     log "workers=${WORKERS} → exec ${PYTHON_BIN} -m pytest -n ${WORKERS} --cov=runplz --cov-report=term-missing tests $*"
 else
     log "platform=${OS} cpus=${CPUS} (pytest-xdist not installed; running serial)"

@@ -255,30 +255,31 @@ def test_guard_allows_offline_modal_object_construction():
 
 
 def test_guard_lets_unrelated_commands_through():
-    # `which` isn't in the billed set — should run (and normally succeed).
+    # `which` isn't in the billed set — should run and succeed (#180).
     r = brev.subprocess.run(["which", "true"], capture_output=True, text=True)
-    assert r.returncode in (0, 1)
+    assert r.returncode == 0
+    assert r.stdout.strip().endswith("true")
 
 
 def test_guard_lets_docker_commands_through():
     # docker is intentionally not guarded — the local backend uses it for
     # real builds on the developer's machine, and the hit is bounded
     # (local resource, not billed).
-    # We only verify the call reaches subprocess.run (it'll either succeed
-    # or fail on `docker` being missing; either outcome is fine for this
-    # test since the guard didn't trip).
+    # Use `docker --version` with a short timeout so a wedged local Docker
+    # daemon socket can never hang the test suite (#199).
     from conftest import _ORIGINAL_POPEN_INIT
 
     assert subprocess.Popen.__init__ is not _ORIGINAL_POPEN_INIT  # guard installed
     # This just needs to not raise our RuntimeError.
     try:
         brev.subprocess.run(
-            ["docker", "image", "inspect", "nonexistent:tag"],
+            ["docker", "--version"],
             capture_output=True,
             text=True,
+            timeout=5,
         )
-    except FileNotFoundError:
-        pass  # no docker on this host — still proves the guard didn't block it
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass  # missing or slow docker still proves the guard didn't block it
 
 
 @pytest.mark.live_brev
