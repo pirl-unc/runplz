@@ -24,7 +24,10 @@ import concurrent.futures
 import inspect
 import json
 import os
+import random
 import re
+import shutil
+import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -56,6 +59,7 @@ class ShardResult:
     outputs_dir: Path
     value: Any = None
     error: Optional[BaseException] = None
+    attempts: int = 1
 
     @property
     def ok(self) -> bool:
@@ -170,6 +174,10 @@ class Function:
         max_concurrency: Optional[int] = None,
         return_exceptions: bool = False,
         outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
+        retries: int = 0,
+        retry_delay: float = 2.0,
+        retry_backoff: float = 2.0,
+        retry_on: Optional[tuple[type[BaseException], ...]] = None,
     ) -> list[ShardResult]:
         """Fan out calls concurrently across the bound backend, Modal-style.
 
@@ -185,6 +193,10 @@ class Function:
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
             outputs_subdir_template=outputs_subdir_template,
+            retries=retries,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
+            retry_on=retry_on,
             method_name="map",
         )
 
@@ -195,6 +207,10 @@ class Function:
         max_concurrency: Optional[int] = None,
         return_exceptions: bool = False,
         outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
+        retries: int = 0,
+        retry_delay: float = 2.0,
+        retry_backoff: float = 2.0,
+        retry_on: Optional[tuple[type[BaseException], ...]] = None,
     ) -> list[ShardResult]:
         """Fan out calls where each element is an args tuple/list or a kwargs dict."""
         calls: list[tuple[tuple, dict]] = []
@@ -213,6 +229,10 @@ class Function:
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
             outputs_subdir_template=outputs_subdir_template,
+            retries=retries,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
+            retry_on=retry_on,
             method_name="starmap",
         )
 
@@ -223,6 +243,10 @@ class Function:
         max_concurrency: Optional[int],
         return_exceptions: bool,
         outputs_subdir_template: str,
+        retries: int,
+        retry_delay: float,
+        retry_backoff: float,
+        retry_on: Optional[tuple[type[BaseException], ...]],
         method_name: str,
     ) -> list[ShardResult]:
         if max_concurrency is not None and (
@@ -244,6 +268,48 @@ class Function:
                 f"{self.name}.{method_name}(outputs_subdir_template=...) must be a non-empty "
                 "format string."
             )
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError(
+                f"{self.name}.{method_name}(retries=...) must be a non-negative int; "
+                f"got {retries!r}."
+            )
+        if (
+            isinstance(retry_delay, bool)
+            or not isinstance(retry_delay, (int, float))
+            or retry_delay < 0
+        ):
+            raise ValueError(
+                f"{self.name}.{method_name}(retry_delay=...) must be a non-negative number; "
+                f"got {retry_delay!r}."
+            )
+        if (
+            isinstance(retry_backoff, bool)
+            or not isinstance(retry_backoff, (int, float))
+            or retry_backoff < 1.0
+        ):
+            raise ValueError(
+                f"{self.name}.{method_name}(retry_backoff=...) must be >= 1.0; "
+                f"got {retry_backoff!r}."
+            )
+        if retry_on is None:
+            from runplz.storage.errors import StorageTransientError
+
+            retry_types: tuple[type[BaseException], ...] = (
+                RuntimeError,
+                OSError,
+                StorageTransientError,
+            )
+        else:
+            if (
+                not isinstance(retry_on, tuple)
+                or not retry_on
+                or not all(isinstance(t, type) and issubclass(t, BaseException) for t in retry_on)
+            ):
+                raise ValueError(
+                    f"{self.name}.{method_name}(retry_on=...) must be a non-empty tuple of "
+                    f"exception classes; got {retry_on!r}."
+                )
+            retry_types = retry_on
 
         # Fail fast before dispatching a single shard: validate binding, repo
         # containment, JSON-serializability of every shard's arguments, and
@@ -286,28 +352,49 @@ class Function:
 
         def _run_one(spec: tuple[int, tuple, dict, str, Path]) -> ShardResult:
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
-            try:
-                val = self.app._dispatch(
-                    self,
-                    list(pos),
-                    dict(kw),
-                    outputs_dir_override=shard_out_rel,
-                )
-                return ShardResult(
-                    index=idx,
-                    args=pos,
-                    kwargs=dict(kw),
-                    outputs_dir=shard_out_abs,
-                    value=val,
-                )
-            except Exception as exc:
-                return ShardResult(
-                    index=idx,
-                    args=pos,
-                    kwargs=dict(kw),
-                    outputs_dir=shard_out_abs,
-                    error=exc,
-                )
+            last_exc: Optional[BaseException] = None
+            for attempt in range(1, retries + 2):
+                if attempt > 1:
+                    if shard_out_abs.exists():
+                        shutil.rmtree(shard_out_abs, ignore_errors=True)
+                    if retry_delay > 0:
+                        jitter = 0.75 + 0.5 * random.random()
+                        time.sleep(retry_delay * (retry_backoff ** (attempt - 2)) * jitter)
+                try:
+                    val = self.app._dispatch(
+                        self,
+                        list(pos),
+                        dict(kw),
+                        outputs_dir_override=shard_out_rel,
+                    )
+                    return ShardResult(
+                        index=idx,
+                        args=pos,
+                        kwargs=dict(kw),
+                        outputs_dir=shard_out_abs,
+                        value=val,
+                        attempts=attempt,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    if isinstance(exc, retry_types) and attempt <= retries:
+                        continue
+                    return ShardResult(
+                        index=idx,
+                        args=pos,
+                        kwargs=dict(kw),
+                        outputs_dir=shard_out_abs,
+                        error=exc,
+                        attempts=attempt,
+                    )
+            return ShardResult(
+                index=idx,
+                args=pos,
+                kwargs=dict(kw),
+                outputs_dir=shard_out_abs,
+                error=last_exc,
+                attempts=retries + 1,
+            )
 
         if workers == 1:
             results = [_run_one(spec) for spec in shard_specs]
