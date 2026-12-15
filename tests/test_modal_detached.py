@@ -636,7 +636,7 @@ def test_real_worker_process_rejects_invalid_receipt_without_network(
         [sys.executable, "-m", "runplz.backends.modal_runs", "probe", str(tmp_path)],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=30,
     )
     assert result.returncode == 2
     assert "Cannot read Modal launch receipt" in result.stderr
@@ -648,7 +648,7 @@ def test_real_worker_process_reports_prepared_receipt_without_network(
     # Offline by construction: a `prepared` receipt has no call id, so the
     # worker answers from disk and never constructs a client.
     modal_runs.prepare_run(tmp_path, "demo", "job", "outputs")
-    assert modal_runs._bounded_worker("probe", tmp_path, timeout=10) == {"state": "unconfirmed"}
+    assert modal_runs._bounded_worker("probe", tmp_path, timeout=30) == {"state": "unconfirmed"}
 
 
 def test_cli_status_routes_modal_receipt(receipt, monkeypatch):
@@ -823,12 +823,35 @@ def test_parent_cleans_partial_downloads_after_worker_death_and_retry(
         # subprocess, worker, file streaming, atomic writer, and parent cleanup.
         assert cmd[1:4] == ["-m", "runplz.backends.modal_runs", "download"]
         command = [cmd[0], "-c", _DOWNLOAD_WORKER_WITH_FAKE_VOLUME, *cmd[3:]]
-        try:
-            result = real_run(command, **kwargs)
-        except subprocess.TimeoutExpired as exc:
-            assert b"partial-written" in exc.stdout  # it really died mid-file
-            observed_failures.append(failure)
-            raise
+        if os.environ["RUNPLZ_TEST_DOWNLOAD_MODE"] == "timeout":
+            # Wait for the child to reach mid-file write before starting the
+            # short timeout clock so host scheduler contention during Python
+            # startup cannot flake the test (#174).
+            proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=kwargs.get("env"),
+            )
+            assert proc.stdout is not None
+            try:
+                ready = proc.stdout.readline()
+                assert b"partial-written" in ready
+                try:
+                    rest_out, err = proc.communicate(timeout=kwargs["timeout"])
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rest_out, err = proc.communicate()
+                    observed_failures.append(failure)
+                    raise subprocess.TimeoutExpired(
+                        command, kwargs["timeout"], output=ready + rest_out, stderr=err
+                    ) from None
+                raise AssertionError("timeout worker unexpectedly exited before deadline")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        result = real_run(command, **kwargs)
         if result.returncode:
             assert "partial-written" in result.stdout
             observed_failures.append(failure)
@@ -836,16 +859,17 @@ def test_parent_cleans_partial_downloads_after_worker_death_and_retry(
 
     monkeypatch.setattr(modal_runs.subprocess, "run", run)
     monkeypatch.setenv("RUNPLZ_TEST_DOWNLOAD_MODE", failure)
+    worker_timeout = 0.5 if failure == "timeout" else 30
     for _ in range(2):
         with pytest.raises(RuntimeError, match="retry without relaunching"):
-            modal_runs._bounded_worker("download", out, timeout=2)
+            modal_runs._bounded_worker("download", out, timeout=worker_timeout)
         assert weights.read_bytes() == b"previous complete output"
         assert first.read_bytes() == b"first file completed"
         assert set(out.rglob("*")) == original_paths
         assert json.loads(path.read_text()) == data
     assert observed_failures == [failure, failure]
     monkeypatch.setenv("RUNPLZ_TEST_DOWNLOAD_MODE", "success")
-    assert modal_runs._bounded_worker("download", out, timeout=10) == {"files": 2}
+    assert modal_runs._bounded_worker("download", out, timeout=30) == {"files": 2}
     assert weights.read_bytes() == b"complete output"
     assert set(out.rglob("*")) == original_paths
     assert (unrelated / "user-file").read_bytes() == b"keep me"
@@ -888,7 +912,7 @@ def test_worker_refuses_download_without_parent_owned_staging(receipt, real_chil
         ],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=30,
     )
     assert result.returncode == 2
     assert "requires parent-owned staging" in result.stderr
