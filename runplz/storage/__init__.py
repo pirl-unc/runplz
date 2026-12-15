@@ -61,10 +61,18 @@ __all__ = [
     "get_profile",
     "list_profiles",
     "resolve_provider",
-    # Built-in providers
+    # Built-in providers & profile helpers
     "LocalStorageProvider",
     "FakeStorageProvider",
     "NativeVolumeProvider",
+    "S3CompatibleProvider",
+    "GCSProvider",
+    "HttpResponse",
+    "sign_sigv4",
+    "s3_profile",
+    "r2_profile",
+    "b2_profile",
+    "gcs_profile",
 ]
 
 from pathlib import Path
@@ -82,6 +90,16 @@ from runplz.storage.errors import (
 )
 from runplz.storage.fake import FakeStorageProvider
 from runplz.storage.local import LocalStorageProvider
+from runplz.storage.object_store import (
+    GCSProvider,
+    HttpResponse,
+    S3CompatibleProvider,
+    b2_profile,
+    gcs_profile,
+    r2_profile,
+    s3_profile,
+    sign_sigv4,
+)
 from runplz.storage.registry import (
     NativeVolumeProvider,
     get_profile,
@@ -159,6 +177,10 @@ def _register_builtin_providers() -> None:
     register_provider(NativeVolumeProvider("volume", ("volume",)), replace=True)
     register_provider(NativeVolumeProvider("modal", ("modal",)), replace=True)
     register_provider(FakeStorageProvider(name="memory", schemes=("memory",)), replace=True)
+    register_provider(S3CompatibleProvider(name="s3", schemes=("s3",)), replace=True)
+    register_provider(S3CompatibleProvider(name="r2", schemes=("r2",)), replace=True)
+    register_provider(S3CompatibleProvider(name="b2", schemes=("b2",)), replace=True)
+    register_provider(GCSProvider(), replace=True)
 
 
 _register_builtin_providers()

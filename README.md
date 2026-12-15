@@ -365,7 +365,7 @@ internal that can move in a patch release.
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
-| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, and typed `StorageError` hierarchy). |
+| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, and typed `StorageError` hierarchy). |
 
 ### 4.0.0: `list_jobs` takes its scope, it no longer finds it
 
@@ -861,6 +861,18 @@ vol = storage.volume(src, access="ro", mode="stage")
 - **Backwards compatibility**: Existing `volumes={"/out": "name"}` strings,
   `$RUNPLZ_OUT`, and `.runplz/run.json` receipts remain unchanged and
   supported alongside typed `storage.volume(...)` specs.
+- **Object-store profiles (S3, GCS, Cloudflare R2, Backblaze B2)**:
+  Register named profiles via `storage.s3_profile(...)`,
+  `storage.r2_profile(name, account_id=...)`, `storage.b2_profile(name, region=...)`,
+  and `storage.gcs_profile(...)`. Multiple profiles with identical bucket/key
+  names stay isolated in one process via per-profile endpoints and
+  `credentials_env_prefix` without mutating global environment variables.
+  Public reads require explicit `anonymous=True` (private profiles never
+  silently downgrade to unsigned requests). Pure-stdlib SigV4 + HTTP means
+  zero extra third-party dependencies, so R2/S3/B2/GCS work from any compute
+  backend. To run a synthetic live round trip against your own bucket,
+  register a profile pointing at a scratch prefix, `put(b"ok")`, `stat()`,
+  `open("rb", offset=0, length=2)`, and verify the returned `sha256` digest.
 
 runplz doesn't serialize args/returns — you move data via files. The
 remote function sees your repo under `/workspace/` and writes results
