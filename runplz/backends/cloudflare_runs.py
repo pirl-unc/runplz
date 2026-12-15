@@ -44,6 +44,12 @@ from runplz.storage import (
     unregister_profile,
 )
 from runplz.storage import ref as storage_ref
+from runplz.storage.collection import (
+    CollectionEntry,
+    build_collection_filter,
+    preflight_collection,
+)
+from runplz.storage.types import compute_sha256_file
 
 _PROBE_TIMEOUT_S = 20
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
@@ -309,9 +315,29 @@ def _safe_rel_target(base_dir: Path, rel_posix: str) -> Path:
     return dest
 
 
-def collect(outputs_dir: Path, *, timeout: int = 600) -> int:
-    """Collect durable outputs of a detached Cloudflare run from R2 into ``outputs_dir``."""
+def collect(
+    outputs_dir: Path,
+    *,
+    timeout: int = 600,
+    include=None,
+    exclude=None,
+    profile=None,
+    min_free_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    dry_run: bool = False,
+) -> int:
+    """Collect durable outputs of a detached Cloudflare run from R2 into ``outputs_dir``.
+
+    Supports selective ``include``/``exclude`` globs, named ``profile``,
+    ``min_free_bytes`` disk headroom checks, ``max_bytes`` transfer caps, and
+    listing-only ``dry_run`` preflight (#177).
+    """
     del timeout  # bounded per-request timeouts apply on storage/worker transport
+    if min_free_bytes is not None and (type(min_free_bytes) is not int or min_free_bytes < 0):
+        raise ValueError("min_free_bytes must be a non-negative integer or None.")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("max_bytes must be a non-negative integer or None.")
+    filt = build_collection_filter(include=include, exclude=exclude, profile=profile)
     receipt = read_receipt(outputs_dir)
     dest_dir = Path(outputs_dir).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -319,7 +345,9 @@ def collect(outputs_dir: Path, *, timeout: int = 600) -> int:
     prefix_ref, tmp_profile = _r2_prefix_ref(receipt)
     prefix_loc = prefix_ref.location.rstrip("/") + "/"
     collected_files = 0
+    collected_bytes = 0
     remote_exit_code: Optional[int] = None
+    inventory: list[dict[str, Any]] = []
 
     try:
         try:
@@ -330,6 +358,8 @@ def collect(outputs_dir: Path, *, timeout: int = 600) -> int:
                 f"r2://{receipt['bucket_name']}{receipt['remote_path']}: {exc}"
             ) from exc
 
+        result_entry = None
+        payload_entries: list[tuple[str, Any]] = []
         for entry in entries:
             rel = entry.ref.location
             if rel.startswith(prefix_loc):
@@ -338,22 +368,80 @@ def collect(outputs_dir: Path, *, timeout: int = 600) -> int:
             if not rel:
                 continue
             if rel == ".runplz/cloudflare-result.json":
-                with entry.ref.open("rb") as f:
-                    res_data = json.loads(f.read().decode("utf-8"))
-                if isinstance(res_data, dict) and res_data.get("run_id") == receipt["run_id"]:
-                    raw_code = res_data.get("exit_code")
-                    if isinstance(raw_code, int):
-                        remote_exit_code = raw_code
+                result_entry = entry
+                continue
+            if PurePosixPath(rel).parts[0].casefold() == ".runplz":
+                continue
+            payload_entries.append((rel, entry))
+
+        candidates = [CollectionEntry(path=rel, size=e.size) for rel, e in payload_entries]
+        preflight = preflight_collection(
+            candidates,
+            filt,
+            dest_dir,
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+        )
+        if dry_run:
+            print(f"Cloudflare run {receipt['run_id']} dry-run:")
+            print(preflight.format_summary())
+            return 0 if preflight.ok else 2
+        if not preflight.ok:
+            raise ValueError(preflight.reason or "Collection preflight check failed.")
+
+        if result_entry is not None:
+            with result_entry.ref.open("rb") as f:
+                res_data = json.loads(f.read().decode("utf-8"))
+            if isinstance(res_data, dict) and res_data.get("run_id") == receipt["run_id"]:
+                raw_code = res_data.get("exit_code")
+                if isinstance(raw_code, int):
+                    remote_exit_code = raw_code
+
+        for rel, entry in payload_entries:
+            if not filt.matches(rel):
                 continue
             target = _safe_rel_target(dest_dir, rel)
             entry.ref.materialize(target, overwrite=True)
+            size = target.stat().st_size
+            digest = compute_sha256_file(target).removeprefix("sha256:")
             collected_files += 1
+            collected_bytes += size
+            inventory.append({"path": rel, "size": size, "sha256": digest})
     finally:
         if tmp_profile is not None:
             unregister_profile(tmp_profile)
 
+    complete = filt.is_unfiltered and preflight.skipped_files == 0
+    _write(
+        _receipt_path(outputs_dir).with_name("cloudflare-collection.json"),
+        {
+            "run_id": receipt["run_id"],
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "outcome": {
+                "state": (
+                    "succeeded"
+                    if remote_exit_code == 0
+                    else "failed"
+                    if remote_exit_code is not None
+                    else "unknown"
+                ),
+                **({"exit_code": remote_exit_code} if remote_exit_code is not None else {}),
+            },
+            "complete": complete,
+            "selection": filt.to_dict(),
+            "stats": {
+                "collected_files": collected_files,
+                "collected_bytes": collected_bytes,
+                "skipped_files": preflight.skipped_files,
+                "skipped_bytes": preflight.skipped_bytes,
+            },
+            "files": inventory,
+        },
+    )
+
+    verb = "Collected" if complete else "Partially collected"
     print(
-        f"Collected {collected_files} file(s) from "
+        f"{verb} {collected_files} file(s) from "
         f"r2://{receipt['bucket_name']}{receipt['remote_path']} into {dest_dir}."
     )
     if remote_exit_code is not None and remote_exit_code != 0:

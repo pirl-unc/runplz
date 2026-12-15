@@ -84,11 +84,30 @@ __all__ = [
     "stage_volumes_for_run",
     "publish_volumes_after_run",
     "stage_into_container_paths",
+    # Selective artifact collection & preflight
+    "COLLECTION_PROFILES",
+    "CollectionEntry",
+    "CollectionFilter",
+    "CollectionPreflight",
+    "HashingWriter",
+    "build_collection_filter",
+    "match_collection_glob",
+    "preflight_collection",
 ]
 
 from pathlib import Path
 from typing import Optional, Union
 
+from runplz.storage.collection import (
+    COLLECTION_PROFILES,
+    CollectionEntry,
+    CollectionFilter,
+    CollectionPreflight,
+    HashingWriter,
+    build_collection_filter,
+    match_collection_glob,
+    preflight_collection,
+)
 from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
