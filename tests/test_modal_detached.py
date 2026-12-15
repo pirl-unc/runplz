@@ -275,7 +275,7 @@ def test_bind_detach_override_and_reset(tmp_path):
 @pytest.mark.parametrize("detach", [False, True])
 def test_other_backends_reject_detach(tmp_path, backend_name, detach):
     app, _ = _app(tmp_path)
-    with pytest.raises(ValueError, match="only applies to the modal"):
+    with pytest.raises(ValueError, match="only applies to.*modal"):
         app.bind(backend_name, detach=detach)
 
 

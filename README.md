@@ -362,6 +362,7 @@ internal that can move in a patch release.
 | `runplz.backends.local`, `runplz.backends.ssh`, `runplz.backends.brev`, `runplz.backends.modal`, `runplz.backends.gcp`, `runplz.backends.aws`, `runplz.backends.colab`, `runplz.backends.cloudflare` | The backend drivers. Each exports `run` and — where the backend declares a `ListingSpec` — `list_jobs`, returning `JobRecord`s. The contract `registry.load()` calls. Normally reached through the CLI or `App.bind()`, not imported directly. |
 | `runplz.backends.docker` | Container labels and `docker ps` parsing, shared by the local and ssh backends. |
 | `runplz.backends.modal_runs` | Detached Modal receipts (`prepare_run`, `record_launch`), bounded `status`, and later artifact `collect`. |
+| `runplz.backends.cloudflare_runs` | Detached Cloudflare receipts (`prepare_run`, `record_launch`, `read_receipt`), `status`, `tail`, `kill`, and R2 `collect`. |
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
@@ -650,6 +651,35 @@ and destroys the container on exit. GPU requests and resource constraints
 above 4 vCPU / 12 GiB RAM / 20 GB disk fail eagerly before deploy. Use
 `runplz ps cloudflare` to inspect deployed `runplz-*` container apps and
 active instances.
+
+For outputs larger than 100 MB, detached runs (`CloudflareConfig(detach=True)`
+or `runplz cloudflare --detach`), or FUSE-mounted R2/S3 datasets, attach
+`volumes=`:
+
+```python
+from runplz import App, CloudflareConfig, Image, storage
+
+app = App("cf-r2", cloudflare_config=CloudflareConfig(detach=True))
+
+@app.function(
+    image=Image.from_registry("python:3.12-slim"),
+    volumes={
+        "/data": storage.volume("r2://datasets/corpus", profile="my-r2", access="ro", mode="mount"),
+        "/out": "my-outputs-bucket",
+    },
+)
+def run_shard():
+    ...
+```
+
+When only `/out` is backed by R2 (`r2_mount_mode="auto"` or `"worker"`),
+`runplz` adds an `OUT_BUCKET` R2 binding in `wrangler.jsonc` and flushes
+outputs durably to R2. When non-`/out` mounts (like `/data`) or
+`r2_mount_mode="fuse"` are requested, `runplz` injects `fuse3`/`s3fs` +
+`sandbox-shim` and exports `@cloudflare/sandbox`'s `S3Gateway` + `S3Mount`
+so R2 credentials stay in Worker secrets. Detached launches write a receipt
+at `<outputs-dir>/.runplz/run.json` and work with `runplz status`,
+`runplz tail`, `runplz kill`, and `runplz collect`.
 
 ### Why not one unified config?
 

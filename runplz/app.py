@@ -492,7 +492,11 @@ class App:
             if not isinstance(detach, bool):
                 raise ValueError("detach must be a bool or None.")
             if not spec.accepts_detach:
-                raise ValueError("--detach / --no-detach only applies to the modal backend.")
+                supported = ", ".join(n for n, s in registry.BACKENDS.items() if s.accepts_detach)
+                raise ValueError(
+                    f"--detach / --no-detach only applies to backends that support detached "
+                    f"runs ({supported}); got backend={backend!r}."
+                )
         if spec.required_config_attr and getattr(self, spec.required_config_attr) is None:
             raise ValueError(
                 f"backend={backend!r} needs App(..., {spec.required_config_attr}=...). "

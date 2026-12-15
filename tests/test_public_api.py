@@ -34,7 +34,7 @@ PUBLIC_MODULES = (
         "runplz.logcapture",
         "runplz.storage",
     )
-    + ("runplz.backends.listing", "runplz.backends.modal_runs")
+    + ("runplz.backends.listing", "runplz.backends.modal_runs", "runplz.backends.cloudflare_runs")
     + tuple(
         f"runplz.backends.{name}"
         for name in ("local", "ssh", "brev", "modal", "gcp", "aws", "colab", "cloudflare")
