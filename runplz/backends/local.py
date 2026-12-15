@@ -54,6 +54,17 @@ def run(
 
     script_in_container = _container_path_for(function.module_file, repo)
 
+    raw_volumes = dict(getattr(function, "volumes", {}) or {})
+    from runplz.storage.volumes import (
+        publish_volumes_after_run,
+        resolve_volumes,
+        stage_volumes_for_run,
+    )
+
+    resolved_volumes = resolve_volumes("local", raw_volumes, fn_name=function.name)
+    stage_ctx = stage_volumes_for_run(resolved_volumes) if resolved_volumes else None
+    out_mounted_explicitly = any(rv.target == "/out" for rv in resolved_volumes)
+
     cmd = [
         "docker",
         "run",
@@ -61,8 +72,14 @@ def run(
         "--name",
         f"runplz-{app.name}-{function.name}",
         *docker.label_args(app.name, function.name),
-        "-v",
-        f"{host_out}:/out",
+    ]
+    if not out_mounted_explicitly:
+        cmd += ["-v", f"{host_out}:/out"]
+    if stage_ctx is not None:
+        for host_path, target_path, access in stage_ctx.bind_mounts:
+            mode_flag = "ro" if access == "ro" else "rw"
+            cmd += ["-v", f"{host_path}:{target_path}:{mode_flag}"]
+    cmd += [
         "-w",
         "/workspace",
         "-e",
@@ -83,7 +100,13 @@ def run(
     cmd += [image_tag, "python", "-m", "runplz._bootstrap"]
 
     _print_cmd(cmd)
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+        if stage_ctx is not None and stage_ctx.publish_targets:
+            publish_volumes_after_run(stage_ctx)
+    finally:
+        if stage_ctx is not None:
+            stage_ctx.cleanup()
 
 
 def _build_image(image, repo: Path, tag: str):

@@ -86,12 +86,27 @@ _RUN_ID = {run_id!r}
 
 app = modal.App(_APP_NAME)
 
+def _build_modal_volume(spec):
+    if isinstance(spec, str):
+        name = spec
+        return modal.Volume.from_name(name, create_if_missing=True)
+    if spec["kind"] == "modal_volume":
+        return modal.Volume.from_name(
+            spec["name"], create_if_missing=bool(spec.get("create_if_missing", False))
+        )
+    if spec["kind"] == "cloud_bucket":
+        kw = {{"read_only": bool(spec.get("read_only", False))}}
+        if spec.get("endpoint"):
+            kw["bucket_endpoint_url"] = spec["endpoint"]
+        if spec.get("prefix"):
+            kw["key_prefix"] = spec["prefix"]
+        return modal.CloudBucketMount(spec["bucket"], **kw)
+    raise ValueError(f"Unsupported Modal volume spec: {{spec!r}}")
+
+
 # Built here rather than passed in: a Volume object cannot cross from the
 # process that generated this file into `modal run`.
-volumes = {{
-    path: modal.Volume.from_name(name, create_if_missing=True)
-    for path, name in _VOLUMES.items()
-}}
+volumes = {{path: _build_modal_volume(spec) for path, spec in _VOLUMES.items()}}
 
 
 # Modal accepts None for cpu/memory — picks a default. Exact GPU string
@@ -353,14 +368,22 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         )
 
     volumes = dict(getattr(function, "volumes", {}) or {})
-    out_on_volume = _outputs_are_volume_backed(volumes)
+    modal_volumes_arg, staged_volumes, modal_out_volume_name, out_on_volume = (
+        _prepare_modal_volumes(volumes, fn_name=function.name)
+    )
+    if staged_volumes:
+        container_env["RUNPLZ_VOLUMES"] = json.dumps([rv.to_dict() for rv in staged_volumes])
     detached = app.modal_config.detach if detach is None else detach
     if not isinstance(detached, bool):
         raise ValueError("detach must be a bool or None.")
     receipt_path = None
     run_id = None
     if detached:
-        if not out_on_volume or any(path.startswith("/out/") for path in volumes):
+        if (
+            not out_on_volume
+            or modal_out_volume_name is None
+            or any(path.startswith("/out/") for path in volumes)
+        ):
             raise ValueError(
                 "Detached Modal runs require volumes={'/out': 'volume-name'} "
                 "with no nested /out mounts; outputs must persist for later collection."
@@ -369,7 +392,9 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             raise ValueError("Detached Modal runs set RUNPLZ_OUT to their own run-specific path.")
         from runplz.backends.modal_runs import prepare_run
 
-        receipt_path, receipt = prepare_run(host_out, app.name, function.name, volumes["/out"])
+        receipt_path, receipt = prepare_run(
+            host_out, app.name, function.name, modal_out_volume_name
+        )
         run_id = receipt["run_id"]
         container_env["RUNPLZ_OUT"] = "/out" + receipt["remote_path"]
 
@@ -389,7 +414,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         out_blob=blob_path,
         container_env=container_env,
         image_construction=image_src,
-        volumes=volumes,
+        volumes=modal_volumes_arg,
         out_on_volume=out_on_volume,
         detached_receipt=str(receipt_path) if receipt_path else None,
         run_id=run_id,
@@ -430,7 +455,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             )
             return receipt
         if out_on_volume:
-            _download_volume(volumes[CONTAINER_OUT], host_out)
+            if modal_out_volume_name is not None:
+                _download_volume(modal_out_volume_name, host_out)
         else:
             _check_output_blob_size(blob_path)
             _extract_tar(blob_path, host_out)
@@ -457,6 +483,55 @@ def _outputs_are_volume_backed(volumes: dict) -> bool:
     have to come home through the return value.
     """
     return CONTAINER_OUT in volumes
+
+
+def _prepare_modal_volumes(volumes: dict, *, fn_name: str):
+    """Translate legacy bare strings and typed ``VolumeSpec``s for Modal."""
+    if not volumes:
+        return {}, [], None, False
+
+    from runplz.storage.registry import get_profile
+    from runplz.storage.volumes import resolve_volumes
+
+    resolved = resolve_volumes("modal", volumes, fn_name=fn_name)
+    modal_mounts: dict = {}
+    staged_or_published = []
+    modal_out_volume_name = None
+    out_on_volume = False
+
+    for rv in resolved:
+        if rv.target == CONTAINER_OUT:
+            out_on_volume = True
+        if rv.delivery == "mount":
+            if rv.is_legacy_shorthand and rv.shorthand_name is not None:
+                modal_mounts[rv.target] = rv.shorthand_name
+                if rv.target == CONTAINER_OUT:
+                    modal_out_volume_name = rv.shorthand_name
+            elif rv.source.scheme == "modal":
+                vol_name = rv.source.location.strip("/")
+                modal_mounts[rv.target] = {
+                    "kind": "modal_volume",
+                    "name": vol_name,
+                    "create_if_missing": rv.create_if_missing,
+                }
+                if rv.target == CONTAINER_OUT:
+                    modal_out_volume_name = vol_name
+            else:
+                bucket, _, prefix = rv.source.location.lstrip("/").partition("/")
+                endpoint = None
+                if rv.source.profile:
+                    endpoint = get_profile(rv.source.profile).endpoint
+                modal_mounts[rv.target] = {
+                    "kind": "cloud_bucket",
+                    "bucket": bucket,
+                    "prefix": prefix or None,
+                    "endpoint": endpoint,
+                    "read_only": rv.access == "ro",
+                }
+        else:
+            staged_or_published.append(rv)
+
+    return modal_mounts, staged_or_published, modal_out_volume_name, out_on_volume
 
 
 def _download_volume(volume_name: str, host_out) -> None:

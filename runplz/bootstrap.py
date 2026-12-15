@@ -107,11 +107,46 @@ def main():
     fn = getattr(module, function_name, None)
     if fn is None:
         raise RuntimeError(f"Function {function_name!r} not found in {script_path}")
+
+    raw_volumes = os.environ.get("RUNPLZ_VOLUMES")
+    stage_ctx = None
+    if raw_volumes:
+        from runplz.storage.volumes import (
+            ResolvedVolume,
+            StageContext,
+            publish_volumes_after_run,
+            stage_into_container_paths,
+        )
+
+        resolved = [ResolvedVolume.from_dict(item) for item in json.loads(raw_volumes)]
+        publish_targets = stage_into_container_paths(resolved)
+        stage_ctx = StageContext(
+            run_id=os.environ.get("RUNPLZ_RUN_ID", "bootstrap"),
+            publish_targets=publish_targets,
+        )
+
     # fn is a Function wrapper; call the underlying callable directly.
-    result = fn.local(*args, **kwargs)
-    if result is not None:
-        # Emit a sentinel for CLI consumers, but keep stdout human-readable.
-        print(f"[runplz] result: {result!r}")
+    user_exc: BaseException | None = None
+    try:
+        result = fn.local(*args, **kwargs)
+        if result is not None:
+            # Emit a sentinel for CLI consumers, but keep stdout human-readable.
+            print(f"[runplz] result: {result!r}")
+    except BaseException as exc:
+        user_exc = exc
+        raise
+    finally:
+        if stage_ctx is not None and stage_ctx.publish_targets:
+            try:
+                publish_volumes_after_run(stage_ctx)
+            except Exception as pub_exc:
+                if user_exc is None:
+                    raise
+                print(
+                    f"[runplz] volume publish also failed after job error: {pub_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":

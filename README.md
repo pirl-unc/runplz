@@ -365,7 +365,7 @@ internal that can move in a patch release.
 | `runplz.selector` | `pick_machine` / `pick_machines` — cost-tolerance shape selection with an availability tiebreak. |
 | `runplz.excludes` | `DEFAULT_TRANSFER_EXCLUDES`, the secret-shaped patterns kept off every host -> remote transfer. |
 | `runplz.logcapture` | Tees the driver's stdout/stderr to a log file (what `--log-file` drives). |
-| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, and typed `StorageError` hierarchy). |
+| `runplz.storage` | Unified storage API (`ref`, `volume`, `StorageRef`, `VolumeSpec`, `StorageProfile`, `ProviderCapabilities`, `LocalStorageProvider`, `FakeStorageProvider`, `S3CompatibleProvider`, `GCSProvider`, `s3_profile`, `r2_profile`, `b2_profile`, `gcs_profile`, `BACKEND_VOLUME_CAPABILITIES`, `resolve_volumes`, and typed `StorageError` hierarchy). |
 
 ### 4.0.0: `list_jobs` takes its scope, it no longer finds it
 
@@ -858,9 +858,18 @@ vol = storage.volume(src, access="ro", mode="stage")
   writes (`if_match` / `if_none_match`) are safe to retry on transient
   failures; unconditional `put` without digest/version guards should not be
   blindly retried across ambiguous network boundaries.
-- **Backwards compatibility**: Existing `volumes={"/out": "name"}` strings,
-  `$RUNPLZ_OUT`, and `.runplz/run.json` receipts remain unchanged and
-  supported alongside typed `storage.volume(...)` specs.
+- **Generalized `volumes=` across backends**: Pass typed
+  `storage.volume(ref, access="ro"|"rw", mode="auto"|"mount"|"stage"|"publish")`
+  entries in `@app.function(volumes={...})` alongside legacy Modal bare-string
+  shorthand. At `App.bind(...)` time, `resolve_volumes()` validates every
+  request against `BACKEND_VOLUME_CAPABILITIES`: native mounts (`local` host
+  bind mounts, Modal Volumes / `CloudBucketMount`, Cloudflare R2/S3) enforce
+  read-only semantics where declared, never silently fall back to extra copies
+  without `allow_fallback=True`, never create missing read-only inputs, and
+  support explicit `mode="stage"` / `mode="publish"` even on backends with no
+  native volume mount (`brev`, `ssh`, `gcp`, `aws`, `colab`). Write visibility
+  is explicit per delivery mode (`readonly`, `live`, `on_commit`,
+  `on_publish`), and publish failures always surface in the run outcome.
 - **Object-store profiles (S3, GCS, Cloudflare R2, Backblaze B2)**:
   Register named profiles via `storage.s3_profile(...)`,
   `storage.r2_profile(name, account_id=...)`, `storage.b2_profile(name, region=...)`,
