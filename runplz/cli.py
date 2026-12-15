@@ -96,7 +96,9 @@ def main(argv=None):
         "--detach",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="[modal] Return after submission; use runplz collect for persistent outputs.",
+        help=(
+            "[modal|cloudflare] Return after submission; use runplz collect for persistent outputs."
+        ),
     )
     p.add_argument(
         "--log-file",
@@ -646,10 +648,13 @@ def _status_main(argv):
 
 
 def _collect_main(argv):
-    from runplz.backends import modal_runs
+    import json
+
+    from runplz.backends import cloudflare_runs, modal_runs
 
     p = argparse.ArgumentParser(
-        prog="runplz collect", description="Collect outputs of a saved detached Modal run."
+        prog="runplz collect",
+        description="Collect outputs of a saved detached run (Modal or Cloudflare).",
     )
     p.add_argument("--outputs-dir", default="out", help="Directory containing the launch receipt.")
     p.add_argument(
@@ -658,8 +663,20 @@ def _collect_main(argv):
     args = p.parse_args(argv)
     if args.timeout <= 0:
         p.error("--timeout must be positive")
+    out_dir = Path(args.outputs_dir).resolve()
+    backend_name = "modal"
+    receipt_path = out_dir / ".runplz" / "run.json"
+    if receipt_path.is_file():
+        try:
+            saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("backend") == "cloudflare":
+                backend_name = "cloudflare"
+        except (OSError, ValueError):
+            pass
     try:
-        return modal_runs.collect(Path(args.outputs_dir).resolve(), timeout=args.timeout)
+        if backend_name == "cloudflare":
+            return cloudflare_runs.collect(out_dir, timeout=args.timeout)
+        return modal_runs.collect(out_dir, timeout=args.timeout)
     except (OSError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

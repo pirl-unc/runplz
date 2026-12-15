@@ -468,6 +468,7 @@ _VALID_CLOUDFLARE_INSTANCES = (
     "standard-4",
 )
 _VALID_CLOUDFLARE_ON_FINISH = ("destroy", "sleep")
+_VALID_CLOUDFLARE_R2_MODES = ("auto", "worker", "fuse")
 _CLOUDFLARE_WORKER_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -488,6 +489,8 @@ class CloudflareConfig:
     on_finish: str = "destroy"
     keep_worker: bool = True
     max_runtime_seconds: Optional[int] = None
+    detach: bool = False
+    r2_mount_mode: str = "auto"
     exclude: tuple = ()
     dry_run: bool = False
 
@@ -527,6 +530,13 @@ class CloudflareConfig:
             raise ValueError(
                 f"CloudflareConfig.max_runtime_seconds must be a positive int (or None); "
                 f"got {self.max_runtime_seconds!r}."
+            )
+        if not isinstance(self.detach, bool):
+            raise ValueError("CloudflareConfig.detach must be a bool.")
+        if self.r2_mount_mode not in _VALID_CLOUDFLARE_R2_MODES:
+            raise ValueError(
+                f"CloudflareConfig.r2_mount_mode must be one of {_VALID_CLOUDFLARE_R2_MODES}; "
+                f"got {self.r2_mount_mode!r}."
             )
         if not isinstance(self.exclude, tuple):
             raise ValueError(

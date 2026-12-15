@@ -405,20 +405,32 @@ def select_instance_type(function: Any, config: Any) -> str:
     )
 
 
-def render_dockerfile(image: Any, repo: Path) -> str:
+def render_dockerfile(image: Any, repo: Path, *, fuse_mounts: bool = False) -> str:
     """Render a Cloudflare-compatible Dockerfile for ``image``.
 
     Ensures ``/workspace`` contains the staged repo, ``/out`` exists,
     ``RUNPLZ_OUT=/out`` is set, and the container stays alive with
     ``CMD ["sleep", "infinity"]`` so the Durable Object can invoke the
-    runplz bootstrap via ``ctx.container.exec()``.
+    runplz bootstrap via ``ctx.container.exec()``. When ``fuse_mounts=True``,
+    installs ``fuse3`` / ``s3fs`` and copies ``sandbox-shim`` for
+    ``@cloudflare/sandbox`` ``S3Mount`` support.
     """
+    fuse_lines: list[str] = []
+    if fuse_mounts:
+        fuse_lines = [
+            "RUN apt-get update && apt-get install -y --no-install-recommends "
+            "ca-certificates fuse3 s3fs && rm -rf /var/lib/apt/lists/*",
+            "COPY --from=docker.io/cloudflare/sandbox:1.0.1 "
+            "/usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim",
+        ]
+
     if image.dockerfile is not None:
         df_path, _ = image.resolve(repo)
         base_text = df_path.read_text(encoding="utf-8").rstrip()
         footer = [
             "",
             "# Added by runplz for Cloudflare Containers",
+            *fuse_lines,
             f"ENV RUNPLZ_OUT={CONTAINER_OUT}",
             f"RUN mkdir -p {CONTAINER_OUT}",
             'CMD ["sleep", "infinity"]',
@@ -429,6 +441,7 @@ def render_dockerfile(image: Any, repo: Path) -> str:
     base_text = image.render_dockerfile().rstrip()
     has_local_copy = any(op.kind == "pip_install_local_dir" for op in image.ops)
     extra = ["", "# Added by runplz for Cloudflare Containers"]
+    extra.extend(fuse_lines)
     if not has_local_copy:
         extra.append("COPY . /workspace")
     extra.extend(
@@ -443,14 +456,125 @@ def render_dockerfile(image: Any, repo: Path) -> str:
     return base_text + "\n" + "\n".join(extra)
 
 
-def render_worker_source() -> str:
+def render_worker_source(
+    *, enable_r2_binding: bool = False, enable_fuse_mounts: bool = False
+) -> str:
     """Return the TypeScript Worker + Durable Object source for Cloudflare Containers."""
-    return _WORKER_TEMPLATE
+    src = _WORKER_TEMPLATE
+    if enable_r2_binding:
+        src = src.replace(
+            "  RUNPLZ_AUTH_TOKEN: string;\n}",
+            "  RUNPLZ_AUTH_TOKEN: string;\n  OUT_BUCKET?: R2Bucket;\n}",
+            1,
+        )
+        src = src.replace(
+            '    if (request.method === "POST" && action === "destroy") {\n'
+            "      return this.handleDestroy();\n    }",
+            '    if (request.method === "POST" && action === "flush-r2") {\n'
+            "      return this.handleFlushR2(request);\n"
+            "    }\n"
+            '    if (request.method === "POST" && action === "destroy") {\n'
+            "      return this.handleDestroy();\n    }",
+            1,
+        )
+        flush_method = """
+  private async handleFlushR2(request: Request): Promise<Response> {
+    if (!this.env.OUT_BUCKET) {
+      return Response.json({ error: "OUT_BUCKET R2 binding not configured" }, { status: 400 });
+    }
+    const container = this.ctx.container;
+    if (!container || !container.running) {
+      return Response.json({ error: "Container is not running" }, { status: 409 });
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      prefix?: string;
+      runId?: string;
+      exitCode?: number | null;
+    };
+    const prefix = (body.prefix || "").replace(/^\\/+|\\/+$/g, "");
+    const proc = await container.exec([
+      "python3",
+      "-c",
+      "import base64, json, os\\n" +
+        "root = os.environ.get('RUNPLZ_OUT', '/out')\\n" +
+        "items = []\\n" +
+        "for dp, _, fns in os.walk(root):\\n" +
+        "    for fn in sorted(fns):\\n" +
+        "        p = os.path.join(dp, fn)\\n" +
+        "        if os.path.isfile(p) and not os.path.islink(p):\\n" +
+        "            rel = os.path.relpath(p, root).replace(os.sep, '/')\\n" +
+        "            b64 = base64.b64encode(open(p, 'rb').read()).decode('ascii')\\n" +
+        "            items.append((rel, b64))\\n" +
+        "print(json.dumps(items))\\n",
+    ]);
+    const out = await proc.output();
+    if (out.exitCode !== 0) {
+      return Response.json({ error: "Failed reading /out for R2 flush" }, { status: 500 });
+    }
+    const entries = JSON.parse(new TextDecoder().decode(out.stdout)) as [string, string][];
+    for (const [rel, b64] of entries) {
+      const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const key = prefix ? `${prefix}/${rel}` : rel;
+      await this.env.OUT_BUCKET.put(key, raw);
+    }
+    if (body.runId) {
+      const resKey = prefix
+        ? `${prefix}/.runplz/cloudflare-result.json`
+        : ".runplz/cloudflare-result.json";
+      await this.env.OUT_BUCKET.put(
+        resKey,
+        JSON.stringify({ run_id: body.runId, exit_code: body.exitCode ?? 0 }),
+      );
+    }
+    return Response.json({ flushed: entries.length });
+  }
+"""
+        src = src.replace(
+            "  private async handleDestroy()", flush_method + "\n  private async handleDestroy()", 1
+        )
+
+    if enable_fuse_mounts:
+        fuse_header = (
+            'import { S3Mount } from "@cloudflare/sandbox";\n'
+            'export { S3Gateway } from "@cloudflare/sandbox";\n'
+        )
+        src = fuse_header + src
+        mount_comment = (
+            "    // S3Mount routes bucket reads/writes through S3Gateway so R2/S3 credentials\n"
+            "    // stay inside Worker secrets rather than entering container env.\n"
+            "    const fuseMounts = (payload as Record<string, unknown>).fuseMounts as\n"
+            "      | Array<{\n"
+            "          target: string; bucket: string; endpoint: string;\n"
+            "          prefix?: string; readOnly?: boolean;\n"
+            "        }>\n"
+            "      | undefined;\n"
+            "    if (fuseMounts && fuseMounts.length > 0) {\n"
+            "      const mounter = new S3Mount(container);\n"
+            "      for (const m of fuseMounts) {\n"
+            "        await mounter.mount(m.bucket, m.target, {\n"
+            "          endpoint: m.endpoint,\n"
+            "          prefix: m.prefix,\n"
+            "          readOnly: Boolean(m.readOnly),\n"
+            "        });\n"
+            "      }\n"
+            "    }\n"
+        )
+        src = src.replace(
+            "    // Processes started by ctx.container.exec()",
+            mount_comment + "    // Processes started by ctx.container.exec()",
+            1,
+        )
+    return src
 
 
-def render_wrangler_config(worker_name: str, *, dockerfile_path: str = "./Dockerfile") -> str:
+def render_wrangler_config(
+    worker_name: str,
+    *,
+    dockerfile_path: str = "./Dockerfile",
+    r2_buckets: tuple[str, ...] = (),
+) -> str:
     """Render ``wrangler.jsonc`` configuring a ``durable_object`` container app."""
-    cfg = {
+    cfg: dict[str, Any] = {
         "name": worker_name,
         "main": "src/index.ts",
         "compatibility_date": _WRANGLER_COMPAT_DATE,
@@ -481,6 +605,14 @@ def render_wrangler_config(worker_name: str, *, dockerfile_path: str = "./Docker
             }
         ],
     }
+    if r2_buckets:
+        cfg["r2_buckets"] = [
+            {
+                "binding": "OUT_BUCKET" if idx == 0 else f"R2_BUCKET_{idx}",
+                "bucket_name": bname,
+            }
+            for idx, bname in enumerate(r2_buckets)
+        ]
     return json.dumps(cfg, indent=2) + "\n"
 
 
@@ -643,9 +775,13 @@ def _ensure_deployed(
     config: Any,
     account_id: Optional[str],
     outputs_dir: str = "out",
+    r2_buckets: tuple[str, ...] = (),
+    enable_fuse_mounts: bool = False,
 ) -> _DeployedWorker:
-    dockerfile_text = render_dockerfile(image, repo)
-    worker_source = render_worker_source()
+    dockerfile_text = render_dockerfile(image, repo, fuse_mounts=enable_fuse_mounts)
+    worker_source = render_worker_source(
+        enable_r2_binding=bool(r2_buckets), enable_fuse_mounts=enable_fuse_mounts
+    )
 
     source_root = repo
     if image.dockerfile is not None:
@@ -671,8 +807,11 @@ def _ensure_deployed(
             exclude=tuple(effective_exclude),
             keep_rel=script_rel if source_root == repo else None,
         )
+        buckets_key = ",".join(r2_buckets)
         content_hash = hashlib.sha256(
-            (dockerfile_text + "\x00" + worker_source + "\x00" + tree_hash).encode("utf-8")
+            (
+                dockerfile_text + "\x00" + worker_source + "\x00" + buckets_key + "\x00" + tree_hash
+            ).encode("utf-8")
         ).hexdigest()
         worker_name = _derive_worker_name(app_name, content_hash, config.worker_name)
         cache_key = (worker_name, content_hash)
@@ -689,7 +828,9 @@ def _ensure_deployed(
                 if cached is not None:
                     return cached
 
-            wrangler_cfg = render_wrangler_config(worker_name, dockerfile_path="./Dockerfile")
+            wrangler_cfg = render_wrangler_config(
+                worker_name, dockerfile_path="./Dockerfile", r2_buckets=r2_buckets
+            )
             (build_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
             (build_dir / "wrangler.jsonc").write_text(wrangler_cfg, encoding="utf-8")
             src_dir = build_dir / "src"
@@ -884,11 +1025,78 @@ def _best_effort_post(worker: _DeployedWorker, path: str) -> None:
         print(f"[runplz] warning: cleanup request {path} failed: {exc}", file=sys.stderr)
 
 
-def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str = "out") -> None:
+def _prepare_cloudflare_volumes(
+    volumes: dict, *, fn_name: str, config: Any, account_id: Optional[str]
+):
+    """Resolve ``function.volumes`` into R2 bindings, FUSE mounts, and staged volumes."""
+    if not volumes:
+        return (), [], [], None, None
+
+    from runplz.storage.registry import get_profile
+    from runplz.storage.volumes import resolve_volumes
+
+    resolved = resolve_volumes("cloudflare", volumes, fn_name=fn_name)
+    r2_out_bucket: Optional[str] = None
+    r2_out_profile: Optional[str] = None
+    r2_buckets: list[str] = []
+    fuse_mounts: list[dict[str, Any]] = []
+    staged_volumes = []
+
+    has_non_out_native = any(
+        rv.delivery == "mount" and rv.target != CONTAINER_OUT for rv in resolved
+    )
+    use_fuse = config.r2_mount_mode == "fuse" or (
+        config.r2_mount_mode == "auto" and has_non_out_native
+    )
+
+    for rv in resolved:
+        if rv.delivery != "mount":
+            staged_volumes.append(rv)
+            continue
+        bucket, _, prefix = rv.source.location.lstrip("/").partition("/")
+        if rv.target == CONTAINER_OUT and rv.source.scheme == "r2":
+            r2_out_bucket = bucket
+            r2_out_profile = rv.source.profile
+            if bucket not in r2_buckets:
+                r2_buckets.insert(0, bucket)
+        if use_fuse or rv.target != CONTAINER_OUT:
+            endpoint = None
+            if rv.source.profile:
+                endpoint = get_profile(rv.source.profile).endpoint
+            elif rv.source.scheme == "r2" and account_id:
+                endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+            fuse_mounts.append(
+                {
+                    "target": rv.target,
+                    "bucket": bucket,
+                    "prefix": prefix or None,
+                    "endpoint": endpoint or "",
+                    "readOnly": rv.access == "ro",
+                }
+            )
+        elif bucket not in r2_buckets:
+            r2_buckets.append(bucket)
+
+    return tuple(r2_buckets), fuse_mounts, staged_volumes, r2_out_bucket, r2_out_profile
+
+
+def run(
+    app: Any,
+    function: Any,
+    args: list,
+    kwargs: dict,
+    *,
+    outputs_dir: str = "out",
+    detach: Optional[bool] = None,
+) -> Any:
     """Dispatch ``function(*args, **kwargs)`` to a Cloudflare Container."""
     repo = app.require_repo_root(context="cloudflare.run()")
     config = app.cloudflare_config
     instance_type = select_instance_type(function, config)
+
+    detached = config.detach if detach is None else detach
+    if not isinstance(detached, bool):
+        raise ValueError("detach must be a bool or None.")
 
     script_rel = Path(function.module_file).resolve().relative_to(repo)
     script_in_container = str(Path("/workspace") / script_rel)
@@ -896,6 +1104,24 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
     effective_timeout = (
         config.max_runtime_seconds if config.max_runtime_seconds is not None else function.timeout
     )
+
+    raw_volumes = dict(getattr(function, "volumes", {}) or {})
+    r2_buckets, fuse_mounts, staged_volumes, r2_out_bucket, r2_out_profile = (
+        _prepare_cloudflare_volumes(
+            raw_volumes, fn_name=function.name, config=config, account_id=account_id
+        )
+    )
+    if detached:
+        if r2_out_bucket is None or any(path.startswith("/out/") for path in raw_volumes):
+            raise ValueError(
+                "Detached Cloudflare runs require an R2 bucket mounted at '/out' "
+                "(e.g. volumes={'/out': 'my-r2-bucket'} or storage.volume('r2://my-r2-bucket', "
+                "access='rw')) with no nested /out mounts."
+            )
+        if "RUNPLZ_OUT" in function.env:
+            raise ValueError(
+                "Detached Cloudflare runs set RUNPLZ_OUT to their own run-specific path."
+            )
 
     container_env = {
         "RUNPLZ_OUT": CONTAINER_OUT,
@@ -905,20 +1131,26 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
         "RUNPLZ_KWARGS": json.dumps(kwargs),
         **{str(k): str(v) for k, v in function.env.items()},
     }
+    if staged_volumes:
+        container_env["RUNPLZ_VOLUMES"] = json.dumps([rv.to_dict() for rv in staged_volumes])
 
     if config.dry_run:
-        dockerfile_text = render_dockerfile(function.image, repo)
+        dockerfile_text = render_dockerfile(function.image, repo, fuse_mounts=bool(fuse_mounts))
+        worker_src = render_worker_source(
+            enable_r2_binding=bool(r2_buckets), enable_fuse_mounts=bool(fuse_mounts)
+        )
         content_hash = hashlib.sha256(
-            (dockerfile_text + "\x00" + render_worker_source()).encode("utf-8")
+            (dockerfile_text + "\x00" + worker_src).encode("utf-8")
         ).hexdigest()
         worker_name = _derive_worker_name(app.name, content_hash, config.worker_name)
         print(
             f"[dry-run] cloudflare: worker={worker_name} instance={instance_type} "
             f"function={function.name} timeout={effective_timeout}s "
+            f"detach={detached} r2_buckets={r2_buckets} fuse_mounts={len(fuse_mounts)} "
             f"on_finish={config.on_finish}",
             flush=True,
         )
-        return
+        return None
 
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
@@ -931,9 +1163,56 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
         config=config,
         account_id=account_id,
         outputs_dir=outputs_dir,
+        r2_buckets=r2_buckets,
+        enable_fuse_mounts=bool(fuse_mounts),
     )
 
-    run_id = uuid.uuid4().hex[:16]
+    run_id = uuid.uuid4().hex if detached else uuid.uuid4().hex[:16]
+    container_env["RUNPLZ_RUN_ID"] = run_id
+
+    if detached:
+        assert r2_out_bucket is not None
+        from runplz.backends import cloudflare_runs
+
+        receipt_path, receipt = cloudflare_runs.prepare_run(
+            host_out,
+            app_name=app.name,
+            function_name=function.name,
+            bucket_name=r2_out_bucket,
+            worker_name=worker.worker_name,
+            worker_url=worker.url,
+            token_path=_token_store_path(repo, worker.worker_name),
+            account_id=account_id,
+            profile=r2_out_profile,
+            run_id=run_id,
+        )
+        container_env["RUNPLZ_OUT"] = CONTAINER_OUT + receipt["remote_path"]
+        start_body: dict[str, Any] = {
+            "instance": instance_type,
+            "enableInternet": config.enable_internet,
+            "timeoutMs": effective_timeout * 1000,
+            "env": container_env,
+            "detached": True,
+            "r2Prefix": receipt["remote_path"].lstrip("/"),
+        }
+        if fuse_mounts:
+            start_body["fuseMounts"] = fuse_mounts
+        _http_request(
+            "POST",
+            f"{worker.url}/runs/{run_id}/start",
+            auth_token=worker.auth_token,
+            json_body=start_body,
+        )
+        receipt = cloudflare_runs.record_launch(receipt_path, launch_state="submitted")
+        print(
+            f"Cloudflare detached run submitted: {run_id} (worker {worker.worker_name}).\n"
+            f"Receipt: {receipt_path}\n"
+            f"Inspect: runplz status --outputs-dir {host_out}\n"
+            f"Collect: runplz collect --outputs-dir {host_out}",
+            flush=True,
+        )
+        return receipt
+
     print(
         f"+ cloudflare run {run_id} on {worker.worker_name} (instance={instance_type})",
         flush=True,
@@ -941,16 +1220,19 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
 
     started = False
     try:
+        start_payload: dict[str, Any] = {
+            "instance": instance_type,
+            "enableInternet": config.enable_internet,
+            "timeoutMs": effective_timeout * 1000,
+            "env": container_env,
+        }
+        if fuse_mounts:
+            start_payload["fuseMounts"] = fuse_mounts
         _http_request(
             "POST",
             f"{worker.url}/runs/{run_id}/start",
             auth_token=worker.auth_token,
-            json_body={
-                "instance": instance_type,
-                "enableInternet": config.enable_internet,
-                "timeoutMs": effective_timeout * 1000,
-                "env": container_env,
-            },
+            json_body=start_payload,
         )
         started = True
 
@@ -997,12 +1279,27 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
                 )
             time.sleep(poll_interval)
 
+        def _collect_attached() -> None:
+            if r2_out_bucket is not None:
+                _http_request(
+                    "POST",
+                    f"{worker.url}/runs/{run_id}/flush-r2",
+                    auth_token=worker.auth_token,
+                    json_body={
+                        "prefix": f"runplz/{run_id}",
+                        "runId": run_id,
+                        "exitCode": exit_code,
+                    },
+                )
+                return
+            _download_outputs(worker, run_id, host_out)
+
         # Collect outputs on both success and failure so partial artifacts survive.
         if exit_code == 0:
-            _download_outputs(worker, run_id, host_out)
+            _collect_attached()
         else:
             try:
-                _download_outputs(worker, run_id, host_out)
+                _collect_attached()
             except Exception as salvage_exc:
                 print(
                     f"[runplz] warning: failed to salvage outputs after error: {salvage_exc}",
@@ -1023,6 +1320,7 @@ def run(app: Any, function: Any, args: list, kwargs: dict, *, outputs_dir: str =
                     f"[runplz] warning: failed to delete worker {worker.worker_name}: {exc}",
                     file=sys.stderr,
                 )
+    return None
 
 
 def _split_worker_name(name: str) -> tuple[str, str]:

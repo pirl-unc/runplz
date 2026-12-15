@@ -204,6 +204,8 @@ BACKENDS = {
                     ),
                 ),
             ),
+            accepts_volumes=True,
+            accepts_detach=True,
         ),
     )
 }

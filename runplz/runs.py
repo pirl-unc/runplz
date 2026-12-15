@@ -156,6 +156,11 @@ def tail(
     ssh_overrides: Optional[dict] = None,
 ) -> int:
     """Stream the remote ``last.log`` to stdout. Returns ssh's exit code."""
+    if not host_override and not run_id_override and not ssh_overrides:
+        if read_manifest(outputs_dir).get("backend") == "cloudflare":
+            from runplz.backends import cloudflare_runs
+
+            return cloudflare_runs.tail(outputs_dir, lines=lines, follow=follow)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
@@ -182,10 +187,15 @@ def status(
 ) -> int:
     """Print a one-screen summary of the most recent run's state."""
     if not host_override and not run_id_override and not ssh_overrides:
-        if read_manifest(outputs_dir).get("backend") == "modal":
+        manifest_backend = read_manifest(outputs_dir).get("backend")
+        if manifest_backend == "modal":
             from runplz.backends import modal_runs
 
             return modal_runs.status(outputs_dir)
+        if manifest_backend == "cloudflare":
+            from runplz.backends import cloudflare_runs
+
+            return cloudflare_runs.status(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
@@ -373,6 +383,11 @@ def kill(
     normal outcome of "make sure nothing is still burning GPU hours", not an
     error, so an already-dead run prints its state and returns 0.
     """
+    if not host_override and not run_id_override and not ssh_overrides:
+        if read_manifest(outputs_dir).get("backend") == "cloudflare":
+            from runplz.backends import cloudflare_runs
+
+            return cloudflare_runs.kill(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
