@@ -103,6 +103,15 @@ __all__ = [
     "classify_location_scope",
     "build_container_bind",
     "resolve_transfer_route",
+    # Bounded HTTPS reads, verified mirrors & resumable input caching
+    "HttpStreamResponse",
+    "HttpsStorageProvider",
+    "https_profile",
+    "MirrorAttempt",
+    "MirrorFetchResult",
+    "MirrorSet",
+    "CacheResult",
+    "InputCache",
 ]
 
 from pathlib import Path
@@ -140,6 +149,16 @@ from runplz.storage.errors import (
     StorageUnsupportedError,
 )
 from runplz.storage.fake import FakeStorageProvider
+from runplz.storage.https import (
+    CacheResult,
+    HttpsStorageProvider,
+    HttpStreamResponse,
+    InputCache,
+    MirrorAttempt,
+    MirrorFetchResult,
+    MirrorSet,
+    https_profile,
+)
 from runplz.storage.local import LocalStorageProvider
 from runplz.storage.object_store import (
     GCSProvider,
@@ -247,6 +266,7 @@ def _register_builtin_providers() -> None:
     register_provider(WorkerPathProvider(), replace=True)
     register_provider(SharedFilesystemProvider(), replace=True)
     register_provider(SshStorageProvider(), replace=True)
+    register_provider(HttpsStorageProvider(), replace=True)
 
 
 _register_builtin_providers()
