@@ -15,6 +15,9 @@ __all__ = [
     "ENV_VOLUMES",
     "ENV_OUTPUTS",
     "ENV_RUN_ID",
+    "RPC_TYPE_KEY",
+    "encode_rpc_value",
+    "decode_rpc_value",
     "normalize_outputs",
     "validate_outputs",
     "function_outputs",
@@ -28,10 +31,10 @@ __all__ = [
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from runplz.storage.errors import StorageConfigError
-from runplz.storage.publication import OutputDestination
+from runplz.storage.publication import OutputDestination, PublicationReceipt
 from runplz.storage.registry import (
     get_profile,
     list_profiles,
@@ -39,13 +42,78 @@ from runplz.storage.registry import (
     register_profile,
     resolve_provider,
 )
-from runplz.storage.types import StorageProfile, StorageRef
+from runplz.storage.types import StorageProfile, StorageRef, VolumeSpec
 from runplz.storage.volumes import ResolvedVolume
 
 ENV_STORAGE_PROFILES = "RUNPLZ_STORAGE_PROFILES"
 ENV_VOLUMES = "RUNPLZ_VOLUMES"
 ENV_OUTPUTS = "RUNPLZ_OUTPUTS"
 ENV_RUN_ID = "RUNPLZ_RUN_ID"
+RPC_TYPE_KEY = "__runplz_type__"
+
+_RPC_DECODERS: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "StorageRef": StorageRef.from_dict,
+    "VolumeSpec": VolumeSpec.from_dict,
+    "OutputDestination": OutputDestination.from_dict,
+    "PublicationReceipt": PublicationReceipt.from_dict,
+}
+
+
+def encode_rpc_value(value: Any) -> Any:
+    """Recursively convert supported ``runplz.storage`` descriptors into tagged JSON dicts.
+
+    Plain JSON primitives, lists, and dicts pass through untouched so existing
+    ``RUNPLZ_ARGS`` / ``RUNPLZ_KWARGS`` payloads stay byte-for-byte identical.
+    """
+    if isinstance(value, (StorageRef, VolumeSpec, OutputDestination, PublicationReceipt)):
+        return {RPC_TYPE_KEY: type(value).__name__, "data": value.to_dict()}
+    if isinstance(value, dict):
+        if RPC_TYPE_KEY in value:
+            raise ValueError(f"Reserved key {RPC_TYPE_KEY!r} cannot appear in user dict arguments.")
+        return {k: encode_rpc_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [encode_rpc_value(v) for v in value]
+    return value
+
+
+def decode_rpc_value(value: Any) -> Any:
+    """Recursively restore tagged ``runplz.storage`` descriptors decoded from JSON."""
+    if isinstance(value, dict):
+        if RPC_TYPE_KEY in value and set(value.keys()) == {RPC_TYPE_KEY, "data"}:
+            tag = value[RPC_TYPE_KEY]
+            decoder = _RPC_DECODERS.get(tag)
+            if decoder is None:
+                raise StorageConfigError(f"Unknown tagged RPC type {tag!r}.")
+            return decoder(value["data"])
+        return {k: decode_rpc_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [decode_rpc_value(v) for v in value]
+    return value
+
+
+def _collect_rpc_profile_names(value: Any, out: set[str]) -> None:
+    if isinstance(value, StorageRef):
+        if value.profile:
+            out.add(value.profile)
+    elif isinstance(value, VolumeSpec):
+        if value.source.profile:
+            out.add(value.source.profile)
+    elif isinstance(value, OutputDestination):
+        if value.target.profile:
+            out.add(value.target.profile)
+    elif isinstance(value, PublicationReceipt):
+        for d in value.destinations:
+            if d.target_profile:
+                out.add(d.target_profile)
+            for pf in d.files:
+                if pf.profile:
+                    out.add(pf.profile)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_rpc_profile_names(v, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_rpc_profile_names(item, out)
 
 
 def _coerce_destination(
@@ -153,6 +221,7 @@ def validate_outputs(
 def collect_runtime_profiles(
     resolved_volumes: Sequence[ResolvedVolume] = (),
     outputs: Sequence[OutputDestination] = (),
+    rpc_values: Sequence[Any] = (),
 ) -> list[StorageProfile]:
     """Collect all registered non-secret :class:`StorageProfile`s for worker rehydration.
 
@@ -168,6 +237,8 @@ def collect_runtime_profiles(
     for dest in outputs:
         if dest.target.profile:
             names.add(dest.target.profile)
+    for val in rpc_values:
+        _collect_rpc_profile_names(val, names)
     profiles: list[StorageProfile] = []
     for name in sorted(names):
         profiles.append(get_profile(name))
@@ -207,15 +278,15 @@ def build_bootstrap_env(
         "RUNPLZ_OUT": out_path,
         "RUNPLZ_SCRIPT": script_path,
         "RUNPLZ_FUNCTION": function_name,
-        "RUNPLZ_ARGS": json.dumps(list(args)),
-        "RUNPLZ_KWARGS": json.dumps(dict(kwargs)),
+        "RUNPLZ_ARGS": json.dumps(encode_rpc_value(list(args))),
+        "RUNPLZ_KWARGS": json.dumps(encode_rpc_value(dict(kwargs))),
     }
     if user_env:
         for k, v in user_env.items():
             env[str(k)] = str(v)
     if run_id:
         env[ENV_RUN_ID] = run_id
-    profiles = collect_runtime_profiles(staged_volumes, outputs)
+    profiles = collect_runtime_profiles(staged_volumes, outputs, rpc_values=(args, kwargs))
     if profiles:
         env[ENV_STORAGE_PROFILES] = json.dumps([p.to_dict() for p in profiles])
     if staged_volumes:

@@ -631,3 +631,110 @@ def test_plan_transfers_includes_declarative_outputs(clean_profiles):
     assert plan.transfers[0].source_uri == "r2://b/published/"
     assert validate_outputs((dest,)) is None
     _ = io.BytesIO()
+
+
+def test_typed_rpc_args_roundtrip_and_bootstrap_rehydration(tmp_path, monkeypatch, clean_profiles):
+    clean_profiles(storage.profile("rpc-r2", "r2", account_id="acct77", register=True))
+    ref = storage.ref("r2://bucket/in.parquet", profile="rpc-r2")
+    vol = storage.volume(ref, access="ro", mode="stage")
+    dest = storage.output("r2://bucket/out", name="res", profile="rpc-r2")
+    receipt = storage.PublicationReceipt(
+        run_id="r1",
+        attempt_id="a1",
+        compute_status="succeeded",
+        compute_exit_code=0,
+        destinations=(
+            storage.DestinationStatus(
+                name="res",
+                status="published",
+                required=True,
+                retention="retain",
+                target_uri="r2://bucket/out/",
+                target_profile="rpc-r2",
+                files=(
+                    storage.PublishedFile(
+                        path="m.json",
+                        size=2,
+                        sha256="sha256:" + "0" * 64,
+                        uri="r2://bucket/out/m.json",
+                        profile="rpc-r2",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    # Plain JSON values are unchanged byte-for-byte
+    plain = [1, "a", {"k": [True, None, 3.5]}]
+    assert storage.encode_rpc_value(plain) == plain
+    assert storage.decode_rpc_value(plain) == plain
+
+    # Nested storage descriptors round-trip faithfully
+    nested = {"ref": ref, "vol": vol, "dest": dest, "receipt": receipt, "pair": (ref, [dest])}
+    encoded = json.dumps(storage.encode_rpc_value(nested))
+    decoded = storage.decode_rpc_value(json.loads(encoded))
+    assert decoded["ref"] == ref
+    assert decoded["vol"] == vol
+    assert decoded["dest"] == dest
+    assert decoded["receipt"] == receipt
+    assert decoded["pair"] == [ref, [dest]]
+
+    # Security / error guards
+    with pytest.raises(ValueError, match="Reserved key"):
+        storage.encode_rpc_value({"__runplz_type__": "StorageRef", "data": {}})
+    with pytest.raises(StorageConfigError, match="Unknown tagged RPC type"):
+        storage.decode_rpc_value({"__runplz_type__": "Bogus", "data": {}})
+
+    # App._dispatch / _ensure_json_safe accepts typed refs and still rejects closures
+    app = App("rpc-app")
+    img = Image.from_registry("python:3.12-slim")
+
+    @app.function(image=img)
+    def stage2(inp, prev=None):
+        return (inp, prev)
+
+    app.bind("local", repo_root=tmp_path)
+    with pytest.raises(TypeError, match="JSON-serializable"):
+        stage2.remote(lambda x: x)
+
+    # build_remote_run_manifest stays JSON-serializable with StorageRef args
+    rctx = ssh_common.make_remote_run_context(backend="ssh", target="box", function_name="stage2")
+    manifest = ssh_common.build_remote_run_manifest(
+        remote_run=rctx,
+        repo=tmp_path,
+        outputs_dir="out",
+        args=[ref],
+        kwargs={"prev": receipt},
+        env={},
+    )
+    assert json.loads(json.dumps(manifest))["args"][0]["__runplz_type__"] == "StorageRef"
+
+    # End-to-end bootstrap.main() delivers real StorageRef + PublicationReceipt instances
+    script = tmp_path / "rpc_job.py"
+    script.write_text(
+        "from runplz import App, Image, storage\n"
+        "app = App('rpc')\n"
+        "@app.function(image=Image.from_registry('python:3.12-slim'))\n"
+        "def consume(inp, *, prev):\n"
+        "    assert isinstance(inp, storage.StorageRef)\n"
+        "    assert inp.uri == 'r2://bucket/in.parquet'\n"
+        "    assert isinstance(prev, storage.PublicationReceipt)\n"
+        "    assert prev.run_id == 'r1'\n"
+        "    assert storage.get_profile('rpc-r2').account_id == 'acct77'\n"
+        "    return inp.uri\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_rpc"
+    out_dir.mkdir()
+    env = build_bootstrap_env(
+        script_path=str(script),
+        function_name="consume",
+        args=[ref],
+        kwargs={"prev": receipt},
+        out_path=str(out_dir),
+    )
+    assert "RUNPLZ_STORAGE_PROFILES" in env
+    unregister_profile("rpc-r2")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    bootstrap.main()
