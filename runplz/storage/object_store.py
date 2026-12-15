@@ -1,0 +1,1183 @@
+"""Object-store profiles and stdlib drivers for S3, Cloudflare R2, Backblaze B2, and GCS.
+
+Implements:
+- Profile builders (:func:`s3_profile`, :func:`r2_profile`, :func:`b2_profile`,
+  :func:`gcs_profile`) with isolated per-profile endpoints, signing regions,
+  addressing modes, and host-resolved credentials (never mutating global env).
+- Pure-stdlib AWS Signature Version 4 (:func:`sign_sigv4`) and
+  :class:`S3CompatibleProvider` shared across Amazon S3, Cloudflare R2,
+  Backblaze B2, and custom S3-compatible endpoints — zero mandatory third-party
+  dependencies.
+- :class:`GCSProvider` targeting the Google Cloud Storage JSON API with
+  explicit anonymous access, generations, conditional writes, bounded reads,
+  and native server-side copy.
+- Explicit anonymous reads: private profiles never silently downgrade to
+  unsigned requests, and secrets are never included in specs, logs, or errors.
+"""
+
+__all__ = [
+    "HttpResponse",
+    "urllib_transport",
+    "sign_sigv4",
+    "s3_profile",
+    "r2_profile",
+    "b2_profile",
+    "gcs_profile",
+    "S3CompatibleProvider",
+    "GCSProvider",
+]
+
+import base64
+import hashlib
+import hmac
+import http.client
+import io
+import json
+import os
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import BinaryIO, Callable, Optional, Union
+
+from runplz.storage.errors import (
+    StorageConfigError,
+    StorageConflictError,
+    StorageIntegrityError,
+    StorageNotFoundError,
+    StoragePermissionError,
+    StorageTransientError,
+    StorageUnsupportedError,
+)
+from runplz.storage.types import (
+    ListPage,
+    MaterializeResult,
+    ObjectInfo,
+    ProviderCapabilities,
+    StorageProfile,
+    StorageProvider,
+    StorageRef,
+    compute_sha256_bytes,
+    compute_sha256_file,
+    read_payload_bytes,
+    redact_uri,
+    verify_digest_value,
+)
+
+_HTTP_TIMEOUT_S = 60
+_TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_VALID_ADDRESSING_STYLES = ("virtual", "path")
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    """Minimal HTTP response returned by a pluggable transport."""
+
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def header(self, name: str) -> Optional[str]:
+        target = name.lower()
+        for k, v in self.headers.items():
+            if k.lower() == target:
+                return v
+        return None
+
+
+TransportFn = Callable[[str, str, dict[str, str], Optional[bytes], int], HttpResponse]
+
+
+def urllib_transport(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: Optional[bytes],
+    timeout: int = _HTTP_TIMEOUT_S,
+) -> HttpResponse:
+    """Default stdlib HTTP transport used when no fake transport is injected."""
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return HttpResponse(status=int(resp.status), headers=resp_headers, body=resp.read())
+    except urllib.error.HTTPError as exc:
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        return HttpResponse(status=int(exc.code), headers=resp_headers, body=exc.read())
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise StorageTransientError(
+            f"HTTP {method} {redact_uri(url)} transport failure: {exc}"
+        ) from exc
+
+
+def _raise_for_http_status(resp: HttpResponse, *, method: str, url: str) -> None:
+    if 200 <= resp.status < 300:
+        return
+    safe_url = redact_uri(url)
+    snippet = resp.body.decode("utf-8", errors="replace").strip()[:200]
+    if resp.status == 404:
+        raise StorageNotFoundError(f"Object not found ({method} {safe_url}): HTTP 404")
+    if resp.status in (401, 403):
+        raise StoragePermissionError(f"Access denied ({method} {safe_url}): HTTP {resp.status}")
+    if resp.status in (409, 412):
+        raise StorageConflictError(
+            f"Precondition or version conflict ({method} {safe_url}): HTTP {resp.status}"
+        )
+    if resp.status == 416:
+        raise StorageConfigError(
+            f"Requested byte range not satisfiable ({method} {safe_url}): HTTP 416"
+        )
+    if resp.status == 501:
+        raise StorageUnsupportedError(
+            f"Operation not supported by remote store ({method} {safe_url}): HTTP 501"
+        )
+    if resp.status in _TRANSIENT_STATUSES:
+        raise StorageTransientError(
+            f"Transient store error ({method} {safe_url}): HTTP {resp.status}"
+        )
+    raise StorageConfigError(
+        f"Unexpected store error ({method} {safe_url}): HTTP {resp.status} {snippet}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# AWS Signature Version 4 (pure stdlib)
+# ---------------------------------------------------------------------------
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def sign_sigv4(
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    payload_sha256: str,
+    access_key: str,
+    secret_key: str,
+    region: str,
+    service: str = "s3",
+    session_token: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, str]:
+    """Return a new header dict signed with AWS Signature Version 4."""
+    ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    amz_date = ts.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = ts.strftime("%Y%m%d")
+
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc
+    canonical_uri = urllib.parse.quote(urllib.parse.unquote(parsed.path or "/"), safe="/-_.~")
+    query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    query_pairs.sort()
+    canonical_query = "&".join(
+        f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+        for k, v in query_pairs
+    )
+
+    signed_in = {k.lower(): v.strip() for k, v in headers.items()}
+    signed_in["host"] = host
+    signed_in["x-amz-date"] = amz_date
+    signed_in["x-amz-content-sha256"] = payload_sha256
+    if session_token:
+        signed_in["x-amz-security-token"] = session_token
+
+    sorted_keys = sorted(signed_in)
+    canonical_headers = "".join(f"{k}:{signed_in[k]}\n" for k in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+    canonical_request = "\n".join(
+        [
+            method.upper(),
+            canonical_uri,
+            canonical_query,
+            canonical_headers,
+            signed_headers,
+            payload_sha256,
+        ]
+    )
+
+    scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    k_date = _hmac_sha256(f"AWS4{secret_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, service)
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    out = dict(headers)
+    out["Host"] = host
+    out["x-amz-date"] = amz_date
+    out["x-amz-content-sha256"] = payload_sha256
+    if session_token:
+        out["x-amz-security-token"] = session_token
+    out["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Profile builder helpers
+# ---------------------------------------------------------------------------
+
+
+def s3_profile(
+    name: str,
+    *,
+    region: str = "us-east-1",
+    endpoint: Optional[str] = None,
+    anonymous: bool = False,
+    addressing_style: str = "virtual",
+    credentials_env_prefix: Optional[str] = None,
+) -> StorageProfile:
+    """Create an Amazon S3 or custom S3-compatible :class:`StorageProfile`."""
+    if addressing_style not in _VALID_ADDRESSING_STYLES:
+        raise StorageConfigError(
+            f"addressing_style must be one of {_VALID_ADDRESSING_STYLES}; got {addressing_style!r}."
+        )
+    return StorageProfile(
+        name=name,
+        provider="s3",
+        scheme="s3",
+        endpoint=endpoint.rstrip("/") if endpoint else None,
+        region=region,
+        anonymous=anonymous,
+        addressing_style=addressing_style,
+        credentials_env_prefix=credentials_env_prefix,
+    )
+
+
+def r2_profile(
+    name: str,
+    *,
+    account_id: str,
+    endpoint: Optional[str] = None,
+    anonymous: bool = False,
+    credentials_env_prefix: str = "R2_",
+) -> StorageProfile:
+    """Create a Cloudflare R2 :class:`StorageProfile` (S3-compatible, zero egress)."""
+    acct = account_id.strip() if isinstance(account_id, str) else ""
+    if not acct:
+        raise StorageConfigError("r2_profile() requires a non-empty account_id.")
+    resolved_endpoint = (
+        endpoint.rstrip("/") if endpoint else f"https://{acct}.r2.cloudflarestorage.com"
+    )
+    return StorageProfile(
+        name=name,
+        provider="r2",
+        scheme="r2",
+        endpoint=resolved_endpoint,
+        account_id=acct,
+        region="auto",
+        anonymous=anonymous,
+        addressing_style="path",
+        credentials_env_prefix=credentials_env_prefix,
+    )
+
+
+def b2_profile(
+    name: str,
+    *,
+    region: str,
+    endpoint: Optional[str] = None,
+    anonymous: bool = False,
+    credentials_env_prefix: str = "B2_",
+) -> StorageProfile:
+    """Create a Backblaze B2 S3-compatible :class:`StorageProfile`."""
+    reg = region.strip() if isinstance(region, str) else ""
+    if not reg:
+        raise StorageConfigError("b2_profile() requires a non-empty region (e.g. 'us-west-004').")
+    resolved_endpoint = endpoint.rstrip("/") if endpoint else f"https://s3.{reg}.backblazeb2.com"
+    return StorageProfile(
+        name=name,
+        provider="b2",
+        scheme="b2",
+        endpoint=resolved_endpoint,
+        region=reg,
+        anonymous=anonymous,
+        addressing_style="path",
+        credentials_env_prefix=credentials_env_prefix,
+    )
+
+
+def gcs_profile(
+    name: str,
+    *,
+    project: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    anonymous: bool = False,
+    credentials_env_prefix: Optional[str] = None,
+) -> StorageProfile:
+    """Create a Google Cloud Storage :class:`StorageProfile`."""
+    return StorageProfile(
+        name=name,
+        provider="gcs",
+        scheme="gs",
+        endpoint=endpoint.rstrip("/") if endpoint else "https://storage.googleapis.com",
+        project=project,
+        anonymous=anonymous,
+        credentials_env_prefix=credentials_env_prefix,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared S3-compatible driver (S3, Cloudflare R2, Backblaze B2)
+# ---------------------------------------------------------------------------
+
+
+def _split_bucket_key(ref: StorageRef) -> tuple[str, str]:
+    loc = ref.location.lstrip("/")
+    bucket, _, key = loc.partition("/")
+    if not bucket:
+        raise StorageConfigError(f"StorageRef {ref.uri} is missing a bucket name.")
+    return bucket, key
+
+
+def _atomic_write_file(dest: Path, payload: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".runplz-obj-", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_s3_credentials(
+    scheme: str, profile: Optional[StorageProfile]
+) -> Optional[tuple[str, str, Optional[str]]]:
+    """Resolve host credentials without mutating ambient env.
+
+    Returns ``None`` ONLY when ``profile.anonymous`` is explicitly True.
+    Private profiles with missing credentials raise :class:`StoragePermissionError`
+    so private requests never silently downgrade to anonymous.
+    """
+    if profile is not None and profile.anonymous:
+        return None
+
+    prefixes: list[str] = []
+    if profile is not None and profile.credentials_env_prefix:
+        prefixes.append(profile.credentials_env_prefix)
+    elif scheme == "r2":
+        prefixes.extend(["R2_", "AWS_"])
+    elif scheme == "b2":
+        prefixes.extend(["B2_", "AWS_"])
+    else:
+        prefixes.append("AWS_")
+
+    for prefix in prefixes:
+        ak = os.environ.get(f"{prefix}ACCESS_KEY_ID", "").strip()
+        sk = os.environ.get(f"{prefix}SECRET_ACCESS_KEY", "").strip()
+        tok = os.environ.get(f"{prefix}SESSION_TOKEN", "").strip() or None
+        if ak and sk:
+            return ak, sk, tok
+
+    hint = ", ".join(f"{p}ACCESS_KEY_ID/{p}SECRET_ACCESS_KEY" for p in prefixes)
+    label = f"profile {profile.name!r}" if profile else f"scheme {scheme!r}"
+    raise StoragePermissionError(
+        f"No credentials found for private {label} (checked {hint}). "
+        "Private profiles never silently retry anonymously; set credentials on the executing "
+        "host or register an explicit anonymous=True profile for public objects."
+    )
+
+
+def _extract_sha256_from_headers(resp: HttpResponse) -> Optional[str]:
+    meta_sha = resp.header("x-amz-meta-runplz-sha256")
+    if meta_sha:
+        return meta_sha if meta_sha.startswith("sha256:") else f"sha256:{meta_sha}"
+    cs = resp.header("x-amz-checksum-sha256")
+    if cs:
+        try:
+            raw = base64.b64decode(cs)
+            if len(raw) == 32:
+                return f"sha256:{raw.hex()}"
+        except Exception:
+            pass
+    return None
+
+
+def _validate_range_response(
+    resp: HttpResponse, *, offset: int, length: Optional[int], url: str
+) -> bytes:
+    if resp.status == 200:
+        raise StorageUnsupportedError(
+            f"Remote store ignored byte Range request and returned HTTP 200 for {redact_uri(url)}."
+        )
+    if resp.status != 206:
+        _raise_for_http_status(resp, method="GET", url=url)
+    content_range = resp.header("content-range")
+    if content_range:
+        # Format: "bytes start-end/total"
+        parts = content_range.split()
+        if len(parts) == 2 and parts[0].lower() == "bytes":
+            span = parts[1].split("/", 1)[0]
+            if "-" in span:
+                start_s, end_s = span.split("-", 1)
+                if start_s.isdigit() and end_s.isdigit():
+                    start_v, end_v = int(start_s), int(end_s)
+                    if start_v != offset:
+                        raise StorageIntegrityError(
+                            f"Range response started at byte {start_v}, expected {offset}."
+                        )
+                    expected_len = end_v - start_v + 1
+                    if len(resp.body) != expected_len:
+                        raise StorageIntegrityError(
+                            f"Range response length {len(resp.body)} did not match "
+                            f"Content-Range span ({expected_len})."
+                        )
+    if length is not None and len(resp.body) > length:
+        raise StorageIntegrityError(
+            f"Range response returned {len(resp.body)} bytes, exceeding requested length {length}."
+        )
+    return resp.body
+
+
+class S3CompatibleProvider(StorageProvider):
+    """Shared S3-compatible provider serving Amazon S3, Cloudflare R2, and Backblaze B2."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "s3",
+        schemes: tuple[str, ...] = ("s3",),
+        transport: Optional[TransportFn] = None,
+        capabilities: Optional[ProviderCapabilities] = None,
+    ):
+        self.name = name
+        self.schemes = schemes
+        self._transport = transport or urllib_transport
+        self._caps = capabilities or self._default_caps(name)
+
+    @staticmethod
+    def _default_caps(name: str) -> ProviderCapabilities:
+        if name == "r2":
+            return ProviderCapabilities(
+                read=True,
+                write=True,
+                stat=True,
+                list=True,
+                range_read=True,
+                mount=True,
+                remote_copy=True,
+                conditional_write=True,
+                resume=False,
+                versioning=False,
+                checksums=("sha256", "md5"),
+            )
+        if name == "b2":
+            return ProviderCapabilities(
+                read=True,
+                write=True,
+                stat=True,
+                list=True,
+                range_read=True,
+                mount=False,
+                remote_copy=True,
+                conditional_write=False,
+                resume=False,
+                versioning=True,
+                checksums=("sha256", "md5"),
+            )
+        return ProviderCapabilities(
+            read=True,
+            write=True,
+            stat=True,
+            list=True,
+            range_read=True,
+            mount=True,
+            remote_copy=True,
+            conditional_write=True,
+            resume=False,
+            versioning=True,
+            checksums=("sha256", "md5"),
+        )
+
+    def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
+        return self._caps
+
+    def _endpoint_and_region(
+        self, ref: StorageRef, profile: Optional[StorageProfile]
+    ) -> tuple[str, str, str]:
+        scheme = ref.scheme
+        if profile is not None:
+            region = profile.region or ("auto" if scheme == "r2" else "us-east-1")
+            style = profile.addressing_style or ("path" if profile.endpoint else "virtual")
+            if profile.endpoint:
+                return profile.endpoint.rstrip("/"), region, style
+            return f"https://s3.{region}.amazonaws.com", region, style
+
+        if scheme == "r2":
+            acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if not acct:
+                raise StorageConfigError(
+                    "r2:// requires either a named r2_profile(account_id=...) or "
+                    "CLOUDFLARE_ACCOUNT_ID in the environment."
+                )
+            return f"https://{acct}.r2.cloudflarestorage.com", "auto", "path"
+
+        if scheme == "b2":
+            reg = os.environ.get("B2_REGION", "").strip()
+            if not reg:
+                raise StorageConfigError(
+                    "b2:// requires either a named b2_profile(region=...) or B2_REGION."
+                )
+            return f"https://s3.{reg}.backblazeb2.com", reg, "path"
+
+        region = (
+            os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
+        ).strip()
+        return f"https://s3.{region}.amazonaws.com", region, "virtual"
+
+    def _object_url(
+        self,
+        ref: StorageRef,
+        profile: Optional[StorageProfile],
+        *,
+        query: Optional[dict[str, str]] = None,
+        bucket_only: bool = False,
+    ) -> tuple[str, str]:
+        bucket, key = _split_bucket_key(ref)
+        endpoint, region, style = self._endpoint_and_region(ref, profile)
+        parsed = urllib.parse.urlsplit(endpoint)
+        encoded_key = urllib.parse.quote(key, safe="/-_.~")
+        if style == "virtual" and not parsed.path.strip("/"):
+            host = f"{bucket}.{parsed.netloc}"
+            path = "/" if bucket_only else f"/{encoded_key}"
+        else:
+            host = parsed.netloc
+            base_path = parsed.path.rstrip("/")
+            path = f"{base_path}/{bucket}" if bucket_only else f"{base_path}/{bucket}/{encoded_key}"
+        qstr = urllib.parse.urlencode(sorted(query.items())) if query else ""
+        url = urllib.parse.urlunsplit((parsed.scheme, host, path, qstr, ""))
+        return url, region
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        scheme: str,
+        region: str,
+        profile: Optional[StorageProfile],
+        headers: Optional[dict[str, str]] = None,
+        body: Optional[bytes] = None,
+    ) -> HttpResponse:
+        req_headers = dict(headers or {})
+        creds = _resolve_s3_credentials(scheme, profile)
+        if creds is not None:
+            ak, sk, tok = creds
+            payload_hash = hashlib.sha256(body or b"").hexdigest()
+            req_headers = sign_sigv4(
+                method=method,
+                url=url,
+                headers=req_headers,
+                payload_sha256=payload_hash,
+                access_key=ak,
+                secret_key=sk,
+                region=region,
+                service="s3",
+                session_token=tok,
+            )
+        return self._transport(method, url, req_headers, body, _HTTP_TIMEOUT_S)
+
+    def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
+        query = {"versionId": ref.version} if ref.version else None
+        url, region = self._object_url(ref, profile, query=query)
+        resp = self._request("HEAD", url, scheme=ref.scheme, region=region, profile=profile)
+        _raise_for_http_status(resp, method="HEAD", url=url)
+        size_raw = resp.header("content-length")
+        size = int(size_raw) if size_raw and size_raw.isdigit() else None
+        version = resp.header("x-amz-version-id")
+        etag = (resp.header("etag") or "").strip('"') or None
+        digest = _extract_sha256_from_headers(resp)
+        if ref.version is not None and version is not None and version != ref.version:
+            raise StorageConflictError(
+                f"Version mismatch for {ref.uri}: expected {ref.version!r}, got {version!r}."
+            )
+        if ref.digest is not None and digest is not None:
+            verify_digest_value(ref.digest, digest, label=ref.uri)
+        return ObjectInfo(
+            ref=StorageRef(
+                scheme=ref.scheme,
+                location=ref.location,
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+                version=version or ref.version,
+                digest=digest,
+            ),
+            size=size,
+            is_dir=False,
+            version=version,
+            digest=digest,
+            etag=etag,
+            modified_at=resp.header("last-modified"),
+            content_type=resp.header("content-type"),
+        )
+
+    def list(
+        self,
+        ref: StorageRef,
+        *,
+        page_size: Optional[int] = None,
+        token: Optional[str] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> ListPage:
+        bucket, prefix = _split_bucket_key(ref)
+        query: dict[str, str] = {"list-type": "2"}
+        if prefix:
+            query["prefix"] = prefix
+        if page_size is not None:
+            query["max-keys"] = str(page_size)
+        if token is not None:
+            query["continuation-token"] = token
+        url, region = self._object_url(ref, profile, query=query, bucket_only=True)
+        resp = self._request("GET", url, scheme=ref.scheme, region=region, profile=profile)
+        _raise_for_http_status(resp, method="GET", url=url)
+
+        root = ET.fromstring(resp.body)
+        ns = ""
+        if root.tag.startswith("{"):
+            ns = root.tag.split("}", 1)[0] + "}"
+
+        entries: list[ObjectInfo] = []
+        for item in root.findall(f"{ns}Contents"):
+            key_el = item.find(f"{ns}Key")
+            if key_el is None or not key_el.text:
+                continue
+            size_el = item.find(f"{ns}Size")
+            etag_el = item.find(f"{ns}ETag")
+            mod_el = item.find(f"{ns}LastModified")
+            child_ref = StorageRef(
+                scheme=ref.scheme,
+                location=f"{bucket}/{key_el.text}",
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+            )
+            entries.append(
+                ObjectInfo(
+                    ref=child_ref,
+                    size=int(size_el.text) if size_el is not None and size_el.text else None,
+                    is_dir=False,
+                    etag=etag_el.text.strip('"') if etag_el is not None and etag_el.text else None,
+                    modified_at=mod_el.text if mod_el is not None else None,
+                )
+            )
+        trunc_el = root.find(f"{ns}IsTruncated")
+        truncated = trunc_el is not None and (trunc_el.text or "").lower() == "true"
+        next_el = root.find(f"{ns}NextContinuationToken")
+        next_tok = next_el.text if (truncated and next_el is not None and next_el.text) else None
+        return ListPage(entries=tuple(entries), next_token=next_tok, truncated=truncated)
+
+    def open_read(
+        self,
+        ref: StorageRef,
+        *,
+        offset: int = 0,
+        length: Optional[int] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> BinaryIO:
+        if length == 0:
+            return io.BytesIO(b"")
+        query = {"versionId": ref.version} if ref.version else None
+        url, region = self._object_url(ref, profile, query=query)
+        headers: dict[str, str] = {}
+        is_range = offset > 0 or length is not None
+        if is_range:
+            if length is not None:
+                headers["Range"] = f"bytes={offset}-{offset + length - 1}"
+            else:
+                headers["Range"] = f"bytes={offset}-"
+        resp = self._request(
+            "GET", url, scheme=ref.scheme, region=region, profile=profile, headers=headers
+        )
+        if is_range:
+            data = _validate_range_response(resp, offset=offset, length=length, url=url)
+        else:
+            _raise_for_http_status(resp, method="GET", url=url)
+            data = resp.body
+        return io.BytesIO(data)
+
+    def materialize(
+        self,
+        ref: StorageRef,
+        dest: Path,
+        *,
+        overwrite: bool = False,
+        verify_digest: bool = True,
+        profile: Optional[StorageProfile] = None,
+    ) -> MaterializeResult:
+        dest_resolved = dest.expanduser().resolve()
+        if dest_resolved.exists() and not overwrite:
+            if verify_digest and ref.digest is not None:
+                existing = compute_sha256_file(dest_resolved)
+                if existing == ref.digest:
+                    return MaterializeResult(
+                        ref=ref,
+                        local_path=dest_resolved,
+                        bytes_written=dest_resolved.stat().st_size,
+                        digest=existing,
+                        version=ref.version,
+                        skipped=True,
+                    )
+            raise StorageConflictError(
+                f"Destination {dest_resolved} already exists and overwrite=False."
+            )
+        with self.open_read(ref, profile=profile) as reader:
+            payload = reader.read()
+        actual = compute_sha256_bytes(payload)
+        if verify_digest and ref.digest is not None:
+            verify_digest_value(ref.digest, actual, label=ref.uri)
+        _atomic_write_file(dest_resolved, payload)
+        return MaterializeResult(
+            ref=ref,
+            local_path=dest_resolved,
+            bytes_written=len(payload),
+            digest=actual,
+            version=ref.version,
+            skipped=False,
+        )
+
+    def put(
+        self,
+        ref: StorageRef,
+        data: Union[bytes, bytearray, Path, BinaryIO],
+        *,
+        overwrite: bool = True,
+        if_match: Optional[str] = None,
+        if_none_match: bool = False,
+        expected_digest: Optional[str] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> ObjectInfo:
+        payload = read_payload_bytes(data)
+        actual_digest = compute_sha256_bytes(payload)
+        if expected_digest is not None:
+            verify_digest_value(expected_digest, actual_digest, label=ref.uri)
+        url, region = self._object_url(ref, profile)
+        headers: dict[str, str] = {
+            "Content-Length": str(len(payload)),
+            "x-amz-meta-runplz-sha256": actual_digest,
+        }
+        if if_none_match or not overwrite:
+            headers["If-None-Match"] = "*"
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        resp = self._request(
+            "PUT",
+            url,
+            scheme=ref.scheme,
+            region=region,
+            profile=profile,
+            headers=headers,
+            body=payload,
+        )
+        _raise_for_http_status(resp, method="PUT", url=url)
+        version = resp.header("x-amz-version-id")
+        etag = (resp.header("etag") or "").strip('"') or None
+        return ObjectInfo(
+            ref=StorageRef(
+                scheme=ref.scheme,
+                location=ref.location,
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+                version=version,
+                digest=actual_digest,
+            ),
+            size=len(payload),
+            is_dir=False,
+            version=version,
+            digest=actual_digest,
+            etag=etag,
+        )
+
+    def copy(
+        self,
+        src: StorageRef,
+        dest: StorageRef,
+        *,
+        overwrite: bool = False,
+        if_match: Optional[str] = None,
+        if_none_match: bool = False,
+        src_profile: Optional[StorageProfile] = None,
+        dst_profile: Optional[StorageProfile] = None,
+    ) -> ObjectInfo:
+        src_ep = self._endpoint_and_region(src, src_profile)
+        dst_ep = self._endpoint_and_region(dest, dst_profile)
+        if src_ep != dst_ep or src.profile != dest.profile:
+            # Distinct endpoints/profiles cannot server-side copy — stream instead.
+            with self.open_read(src, profile=src_profile) as reader:
+                payload = reader.read()
+            return self.put(
+                dest,
+                payload,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                expected_digest=src.digest,
+                profile=dst_profile,
+            )
+        src_bucket, src_key = _split_bucket_key(src)
+        copy_source = f"/{src_bucket}/{urllib.parse.quote(src_key, safe='/-_.~')}"
+        if src.version:
+            copy_source += f"?versionId={urllib.parse.quote(src.version, safe='')}"
+        url, region = self._object_url(dest, dst_profile)
+        headers: dict[str, str] = {"x-amz-copy-source": copy_source}
+        if if_none_match or not overwrite:
+            headers["If-None-Match"] = "*"
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        resp = self._request(
+            "PUT",
+            url,
+            scheme=dest.scheme,
+            region=region,
+            profile=dst_profile,
+            headers=headers,
+            body=b"",
+        )
+        _raise_for_http_status(resp, method="PUT", url=url)
+        return self.stat(dest, profile=dst_profile)
+
+
+# ---------------------------------------------------------------------------
+# Google Cloud Storage JSON API provider (gs://)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_gcs_token(profile: Optional[StorageProfile]) -> Optional[str]:
+    if profile is not None and profile.anonymous:
+        return None
+    env_names: list[str] = []
+    if profile is not None and profile.credentials_env_prefix:
+        env_names.append(f"{profile.credentials_env_prefix}ACCESS_TOKEN")
+    env_names.extend(["GCS_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"])
+    for var in env_names:
+        tok = os.environ.get(var, "").strip()
+        if tok:
+            return tok
+    label = f"profile {profile.name!r}" if profile else "gs://"
+    raise StoragePermissionError(
+        f"No bearer token found for private GCS {label} (checked {', '.join(env_names)}). "
+        "Private profiles never silently retry anonymously."
+    )
+
+
+class GCSProvider(StorageProvider):
+    """Google Cloud Storage provider over the GCS JSON API (``gs://``)."""
+
+    name = "gcs"
+    schemes = ("gs",)
+
+    def __init__(self, *, transport: Optional[TransportFn] = None):
+        self._transport = transport or urllib_transport
+
+    def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            read=True,
+            write=True,
+            stat=True,
+            list=True,
+            range_read=True,
+            mount=True,
+            remote_copy=True,
+            conditional_write=True,
+            resume=True,
+            versioning=True,
+            checksums=("sha256", "md5", "crc32c"),
+        )
+
+    def _endpoint(self, profile: Optional[StorageProfile]) -> str:
+        if profile is not None and profile.endpoint:
+            return profile.endpoint.rstrip("/")
+        return "https://storage.googleapis.com"
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        profile: Optional[StorageProfile],
+        headers: Optional[dict[str, str]] = None,
+        body: Optional[bytes] = None,
+    ) -> HttpResponse:
+        req_headers = dict(headers or {})
+        token = _resolve_gcs_token(profile)
+        if token is not None:
+            req_headers["Authorization"] = f"Bearer {token}"
+        return self._transport(method, url, req_headers, body, _HTTP_TIMEOUT_S)
+
+    def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
+        bucket, key = _split_bucket_key(ref)
+        encoded_key = urllib.parse.quote(key, safe="")
+        query = f"?generation={urllib.parse.quote(ref.version, safe='')}" if ref.version else ""
+        url = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}{query}"
+        resp = self._request("GET", url, profile=profile)
+        _raise_for_http_status(resp, method="GET", url=url)
+        data = json.loads(resp.body.decode("utf-8"))
+        gen = str(data.get("generation") or "") or None
+        meta = data.get("metadata") or {}
+        digest = meta.get("runplz-sha256")
+        if ref.version is not None and gen is not None and gen != ref.version:
+            raise StorageConflictError(
+                f"Generation mismatch for {ref.uri}: expected {ref.version!r}, got {gen!r}."
+            )
+        if ref.digest is not None and digest is not None:
+            verify_digest_value(ref.digest, digest, label=ref.uri)
+        size_raw = data.get("size")
+        return ObjectInfo(
+            ref=StorageRef(
+                scheme="gs",
+                location=ref.location,
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+                version=gen,
+                digest=digest,
+            ),
+            size=int(size_raw) if size_raw is not None else None,
+            is_dir=False,
+            version=gen,
+            digest=digest,
+            etag=data.get("etag"),
+            modified_at=data.get("updated"),
+            content_type=data.get("contentType"),
+        )
+
+    def list(
+        self,
+        ref: StorageRef,
+        *,
+        page_size: Optional[int] = None,
+        token: Optional[str] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> ListPage:
+        bucket, prefix = _split_bucket_key(ref)
+        params: dict[str, str] = {}
+        if prefix:
+            params["prefix"] = prefix
+        if page_size is not None:
+            params["maxResults"] = str(page_size)
+        if token is not None:
+            params["pageToken"] = token
+        qstr = f"?{urllib.parse.urlencode(sorted(params.items()))}" if params else ""
+        url = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o{qstr}"
+        resp = self._request("GET", url, profile=profile)
+        _raise_for_http_status(resp, method="GET", url=url)
+        data = json.loads(resp.body.decode("utf-8"))
+        entries: list[ObjectInfo] = []
+        for item in data.get("items") or []:
+            name = item.get("name")
+            if not name:
+                continue
+            gen = str(item.get("generation") or "") or None
+            meta = item.get("metadata") or {}
+            entries.append(
+                ObjectInfo(
+                    ref=StorageRef(
+                        scheme="gs",
+                        location=f"{bucket}/{name}",
+                        provider=self.name,
+                        profile=ref.profile,
+                        kind="file",
+                        version=gen,
+                        digest=meta.get("runplz-sha256"),
+                    ),
+                    size=int(item["size"]) if item.get("size") is not None else None,
+                    is_dir=False,
+                    version=gen,
+                    digest=meta.get("runplz-sha256"),
+                    etag=item.get("etag"),
+                    modified_at=item.get("updated"),
+                )
+            )
+        next_tok = data.get("nextPageToken") or None
+        return ListPage(entries=tuple(entries), next_token=next_tok, truncated=bool(next_tok))
+
+    def open_read(
+        self,
+        ref: StorageRef,
+        *,
+        offset: int = 0,
+        length: Optional[int] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> BinaryIO:
+        if length == 0:
+            return io.BytesIO(b"")
+        bucket, key = _split_bucket_key(ref)
+        encoded_key = urllib.parse.quote(key, safe="")
+        params = {"alt": "media"}
+        if ref.version:
+            params["generation"] = ref.version
+        qstr = urllib.parse.urlencode(sorted(params.items()))
+        url = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}?{qstr}"
+        headers: dict[str, str] = {}
+        is_range = offset > 0 or length is not None
+        if is_range:
+            headers["Range"] = (
+                f"bytes={offset}-{offset + length - 1}"
+                if length is not None
+                else f"bytes={offset}-"
+            )
+        resp = self._request("GET", url, profile=profile, headers=headers)
+        if is_range:
+            data = _validate_range_response(resp, offset=offset, length=length, url=url)
+        else:
+            _raise_for_http_status(resp, method="GET", url=url)
+            data = resp.body
+        return io.BytesIO(data)
+
+    def materialize(
+        self,
+        ref: StorageRef,
+        dest: Path,
+        *,
+        overwrite: bool = False,
+        verify_digest: bool = True,
+        profile: Optional[StorageProfile] = None,
+    ) -> MaterializeResult:
+        dest_resolved = dest.expanduser().resolve()
+        if dest_resolved.exists() and not overwrite:
+            if verify_digest and ref.digest is not None:
+                existing = compute_sha256_file(dest_resolved)
+                if existing == ref.digest:
+                    return MaterializeResult(
+                        ref=ref,
+                        local_path=dest_resolved,
+                        bytes_written=dest_resolved.stat().st_size,
+                        digest=existing,
+                        version=ref.version,
+                        skipped=True,
+                    )
+            raise StorageConflictError(
+                f"Destination {dest_resolved} already exists and overwrite=False."
+            )
+        with self.open_read(ref, profile=profile) as reader:
+            payload = reader.read()
+        actual = compute_sha256_bytes(payload)
+        if verify_digest and ref.digest is not None:
+            verify_digest_value(ref.digest, actual, label=ref.uri)
+        _atomic_write_file(dest_resolved, payload)
+        return MaterializeResult(
+            ref=ref,
+            local_path=dest_resolved,
+            bytes_written=len(payload),
+            digest=actual,
+            version=ref.version,
+            skipped=False,
+        )
+
+    def put(
+        self,
+        ref: StorageRef,
+        data: Union[bytes, bytearray, Path, BinaryIO],
+        *,
+        overwrite: bool = True,
+        if_match: Optional[str] = None,
+        if_none_match: bool = False,
+        expected_digest: Optional[str] = None,
+        profile: Optional[StorageProfile] = None,
+    ) -> ObjectInfo:
+        payload = read_payload_bytes(data)
+        actual_digest = compute_sha256_bytes(payload)
+        if expected_digest is not None:
+            verify_digest_value(expected_digest, actual_digest, label=ref.uri)
+        bucket, key = _split_bucket_key(ref)
+        params: dict[str, str] = {"uploadType": "media", "name": key}
+        if if_none_match or not overwrite:
+            params["ifGenerationMatch"] = "0"
+        elif if_match is not None:
+            params["ifGenerationMatch"] = if_match
+        qstr = urllib.parse.urlencode(sorted(params.items()))
+        url = f"{self._endpoint(profile)}/upload/storage/v1/b/{bucket}/o?{qstr}"
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(payload)),
+            "x-goog-meta-runplz-sha256": actual_digest,
+        }
+        resp = self._request("POST", url, profile=profile, headers=headers, body=payload)
+        _raise_for_http_status(resp, method="POST", url=url)
+        obj = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+        gen = str(obj.get("generation") or "") or None
+        return ObjectInfo(
+            ref=StorageRef(
+                scheme="gs",
+                location=ref.location,
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+                version=gen,
+                digest=actual_digest,
+            ),
+            size=len(payload),
+            is_dir=False,
+            version=gen,
+            digest=actual_digest,
+            etag=obj.get("etag"),
+        )
+
+    def copy(
+        self,
+        src: StorageRef,
+        dest: StorageRef,
+        *,
+        overwrite: bool = False,
+        if_match: Optional[str] = None,
+        if_none_match: bool = False,
+        src_profile: Optional[StorageProfile] = None,
+        dst_profile: Optional[StorageProfile] = None,
+    ) -> ObjectInfo:
+        if (
+            self._endpoint(src_profile) != self._endpoint(dst_profile)
+            or src.profile != dest.profile
+        ):
+            with self.open_read(src, profile=src_profile) as reader:
+                payload = reader.read()
+            return self.put(
+                dest,
+                payload,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                expected_digest=src.digest,
+                profile=dst_profile,
+            )
+        sb, sk = _split_bucket_key(src)
+        db, dk = _split_bucket_key(dest)
+        params: dict[str, str] = {}
+        if src.version:
+            params["sourceGeneration"] = src.version
+        if if_none_match or not overwrite:
+            params["ifGenerationMatch"] = "0"
+        elif if_match is not None:
+            params["ifGenerationMatch"] = if_match
+        qstr = f"?{urllib.parse.urlencode(sorted(params.items()))}" if params else ""
+        url = (
+            f"{self._endpoint(dst_profile)}/storage/v1/b/{sb}/o/"
+            f"{urllib.parse.quote(sk, safe='')}/rewriteTo/b/{db}/o/"
+            f"{urllib.parse.quote(dk, safe='')}{qstr}"
+        )
+        resp = self._request("POST", url, profile=dst_profile, body=b"")
+        _raise_for_http_status(resp, method="POST", url=url)
+        return self.stat(dest, profile=dst_profile)
