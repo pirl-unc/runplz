@@ -90,6 +90,12 @@ def _add_script_dir_to_path(script_path: str) -> None:
 
 
 def main():
+    raw_profiles = os.environ.get("RUNPLZ_STORAGE_PROFILES")
+    if raw_profiles:
+        from runplz.storage.runtime import rehydrate_runtime_profiles
+
+        rehydrate_runtime_profiles(raw_profiles)
+
     script_path = os.environ["RUNPLZ_SCRIPT"]
     function_name = os.environ["RUNPLZ_FUNCTION"]
     args = json.loads(os.environ.get("RUNPLZ_ARGS", "[]"))
@@ -125,6 +131,13 @@ def main():
             publish_targets=publish_targets,
         )
 
+    raw_outputs = os.environ.get("RUNPLZ_OUTPUTS")
+    output_dests = None
+    if raw_outputs:
+        from runplz.storage.publication import OutputDestination
+
+        output_dests = [OutputDestination.from_dict(item) for item in json.loads(raw_outputs)]
+
     # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None
     try:
@@ -136,17 +149,61 @@ def main():
         user_exc = exc
         raise
     finally:
+        delivery_exc: Exception | None = None
         if stage_ctx is not None and stage_ctx.publish_targets:
             try:
                 publish_volumes_after_run(stage_ctx)
             except Exception as pub_exc:
                 if user_exc is None:
-                    raise
-                print(
-                    f"[runplz] volume publish also failed after job error: {pub_exc}",
-                    file=sys.stderr,
-                    flush=True,
+                    delivery_exc = pub_exc
+                else:
+                    print(
+                        f"[runplz] volume publish also failed after job error: {pub_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        if output_dests:
+            from runplz.storage.publication import (
+                PUBLICATION_RECEIPT_RELPATH,
+                publish_outputs,
+                write_publication_receipt,
+            )
+
+            out_dir = Path(os.environ.get("RUNPLZ_OUT", "/out"))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            receipt_path = out_dir / PUBLICATION_RECEIPT_RELPATH
+            try:
+                receipt = publish_outputs(
+                    out_dir,
+                    output_dests,
+                    run_id=os.environ.get("RUNPLZ_RUN_ID") or None,
+                    compute_status="succeeded" if user_exc is None else "failed",
+                    compute_exit_code=0 if user_exc is None else 1,
                 )
+                write_publication_receipt(receipt_path, receipt)
+                if user_exc is None and not receipt.delivery_ok:
+                    failed = [
+                        f"{d.name} ({d.status}: {d.error or 'failed'})"
+                        for d in receipt.destinations
+                        if d.required and d.status != "published"
+                    ]
+                    if delivery_exc is None:
+                        delivery_exc = RuntimeError(
+                            "Direct output publication failed for required destination(s): "
+                            + "; ".join(failed)
+                        )
+            except Exception as out_exc:
+                if user_exc is None:
+                    if delivery_exc is None:
+                        delivery_exc = out_exc
+                else:
+                    print(
+                        f"[runplz] output publication also failed after job error: {out_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        if delivery_exc is not None and user_exc is None:
+            raise delivery_exc
 
 
 if __name__ == "__main__":

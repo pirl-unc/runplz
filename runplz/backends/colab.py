@@ -168,7 +168,16 @@ def _pack_out_dir(out_dir: str, out_tar_tmp: str) -> None:
                 tar.add(entry.path, arcname=rel, recursive=False)
 
     with tarfile.open(out_tar_tmp, "w:gz", dereference=True) as tar:
-        _walk(tar, out_dir, ".")
+        if _CONTAINER_ENV.get("RUNPLZ_OUTPUTS"):
+            meta_dir = os.path.join(out_dir, ".runplz")
+            if os.path.isdir(meta_dir):
+                tar.add(meta_dir, arcname=".runplz", recursive=False)
+                _walk(tar, meta_dir, ".runplz")
+            job_log_copy = os.path.join(out_dir, "runplz-job.log")
+            if os.path.isfile(job_log_copy):
+                tar.add(job_log_copy, arcname="runplz-job.log", recursive=False)
+        else:
+            _walk(tar, out_dir, ".")
 
 
 def _safe_extract(tar_path: str, dest: str) -> None:
@@ -967,14 +976,23 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     host_out.mkdir(parents=True, exist_ok=True)
 
     rel_script = Path(function.module_file).resolve().relative_to(repo)
-    container_env = {
-        "RUNPLZ_OUT": REMOTE_OUT,
-        "RUNPLZ_SCRIPT": f"{REMOTE_WORKSPACE}/{rel_script.as_posix()}",
-        "RUNPLZ_FUNCTION": function.name,
-        "RUNPLZ_ARGS": json.dumps(args),
-        "RUNPLZ_KWARGS": json.dumps(kwargs),
-        **function.env,
-    }
+    from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
+    from runplz.storage.volumes import resolve_volumes
+
+    raw_volumes = function_volumes(function)
+    resolved_volumes = resolve_volumes("colab", raw_volumes, fn_name=function.name)
+    staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
+    outputs = function_outputs(function)
+    container_env = build_bootstrap_env(
+        script_path=f"{REMOTE_WORKSPACE}/{rel_script.as_posix()}",
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path=REMOTE_OUT,
+        user_env=function.env,
+        staged_volumes=staged_volumes,
+        outputs=outputs,
+    )
     image_ops = [
         {"kind": op.kind, "args": list(op.args), "kwargs": op.kwargs_dict()}
         for op in function.image.ops

@@ -11,3 +11,6 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#213](https://github.com/pirl-unc/runplz/issues/213): Bounded HTTPS reads, verified mirrors, and resumable input caching.
 - [x] [#214](https://github.com/pirl-unc/runplz/issues/214): Offline transfer planning, preflight checks, and policy enforcement.
 - [x] [#215](https://github.com/pirl-unc/runplz/issues/215): Direct remote output publication, integrity verification, and recovery.
+- [x] [#230](https://github.com/pirl-unc/runplz/issues/230): Streamline storage API and wire `volumes=`/`outputs=`/profiles across all 8 backends.
+- [ ] [#231](https://github.com/pirl-unc/runplz/issues/231): Unify `runplz collect` and run-lifecycle dispatch across all backends.
+- [ ] [#232](https://github.com/pirl-unc/runplz/issues/232): Cloud IAM metadata-server authentication for S3 and GCS storage providers.

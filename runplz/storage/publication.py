@@ -23,6 +23,7 @@ from __future__ import annotations
 
 __all__ = [
     "MANIFEST_FILENAME",
+    "PUBLICATION_RECEIPT_RELPATH",
     "OutputDestination",
     "PublishedFile",
     "DestinationStatus",
@@ -67,6 +68,7 @@ from runplz.storage.types import (
 )
 
 MANIFEST_FILENAME = ".runplz-manifest.json"
+PUBLICATION_RECEIPT_RELPATH = ".runplz/publication.json"
 _VALID_RETENTIONS = ("retain", "ephemeral")
 _VALID_CONFLICTS = ("fail", "overwrite", "skip_verified")
 
@@ -128,6 +130,21 @@ class OutputDestination:
             "isolate_runs": self.isolate_runs,
             "volume_id": self.volume_id,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OutputDestination":
+        return cls(
+            name=str(data["name"]),
+            target=StorageRef.from_dict(data["target"]),
+            include=tuple(str(p) for p in (data.get("include") or ())),
+            exclude=tuple(str(p) for p in (data.get("exclude") or ())),
+            collection_profile=data.get("collection_profile"),
+            required=bool(data.get("required", True)),
+            retention=str(data.get("retention", "retain")),
+            conflict_policy=str(data.get("conflict_policy", "fail")),
+            isolate_runs=bool(data.get("isolate_runs", True)),
+            volume_id=data.get("volume_id"),
+        )
 
 
 @dataclass(frozen=True)

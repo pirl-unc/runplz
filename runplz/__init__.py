@@ -1,6 +1,6 @@
 """runplz — tiny Modal-shaped job harness.
 
-One Python decoration, six backends (local Docker, Brev, SSH, GCP, AWS, Modal).
+One Python decoration, eight backends (local Docker, Brev, SSH, GCP, AWS, Modal, Colab, Cloudflare).
 Smallest working script — a single `@app.function` is enough; runplz
 auto-runs it as the entrypoint when there's exactly one:
 

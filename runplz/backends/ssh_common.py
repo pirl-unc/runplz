@@ -1249,9 +1249,12 @@ def rsync_down(
     remote_run: Optional[RemoteRunContext] = None,
     ssh_opts: Optional[SshOptions] = None,
     timeout_s: Optional[float] = None,
+    metadata_only: bool = False,
 ):
     _record_remote_event(target, remote_run, "rsync_down_start", ssh_opts=ssh_opts)
     cmd = ["rsync", "-az", f"--timeout={_RSYNC_IDLE_TIMEOUT_S}", *rsync_transport_flags(ssh_opts)]
+    if metadata_only:
+        cmd.extend(["--include=.runplz/", "--include=.runplz/***", "--exclude=*"])
     cmd.extend([_remote_out_rsync(target, remote_run), f"{local_out}/"])
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
 
@@ -1575,6 +1578,40 @@ def _environment_setup_events(target, remote_run, ssh_opts):
     _record_remote_event(target, remote_run, "environment_setup_done", ssh_opts=ssh_opts)
 
 
+def _shell_bootstrap_exports(
+    *,
+    function,
+    args,
+    kwargs,
+    remote_run: Optional[RemoteRunContext],
+    staged_volumes=(),
+) -> str:
+    """Render shell ``export KEY=...`` statements for shared runtime + user env.
+
+    ``RUNPLZ_OUT`` and ``RUNPLZ_SCRIPT`` are exported separately with double
+    quotes so ``$HOME`` expands on the remote host.
+    """
+    from runplz.storage.runtime import build_bootstrap_env, function_outputs
+
+    env = build_bootstrap_env(
+        script_path="",
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path="",
+        user_env=function.env,
+        run_id=remote_run.run_id if remote_run is not None else None,
+        staged_volumes=staged_volumes,
+        outputs=function_outputs(function),
+    )
+    parts: list[str] = []
+    for key, val in env.items():
+        if key in ("RUNPLZ_OUT", "RUNPLZ_SCRIPT"):
+            continue
+        parts.append(f"export {key}={shlex.quote(str(val))};")
+    return " ".join(parts)
+
+
 def run_container_mode(
     *,
     target,
@@ -1587,6 +1624,7 @@ def run_container_mode(
     max_inactivity_seconds=None,
     inactivity_action="diagnose",
     ssh_opts=None,
+    staged_volumes=(),
 ):
     """Container-mode dispatch: the box IS the user's image. Apply Image
     DSL ops inline over ssh, then invoke the bootstrap. No docker-in-
@@ -1606,18 +1644,19 @@ def run_container_mode(
                 label=f"apply image ops on {target}",
             )
 
-    user_env_exports = " ".join(
-        f"export {k}={shlex.quote(str(v))};" for k, v in function.env.items()
+    runtime_exports = _shell_bootstrap_exports(
+        function=function,
+        args=args,
+        kwargs=kwargs,
+        remote_run=remote_run,
+        staged_volumes=staged_volumes,
     )
     inner = (
         "set -euo pipefail; "
         "export PATH=/opt/conda/bin:$PATH; "
         f'export RUNPLZ_OUT="{_remote_out_shell(remote_run)}"; '
         f'export RUNPLZ_SCRIPT="{_remote_repo_shell(remote_run)}/{rel_script}"; '
-        f"export RUNPLZ_FUNCTION={shlex.quote(function.name)}; "
-        f"export RUNPLZ_ARGS={shlex.quote(json.dumps(args))}; "
-        f"export RUNPLZ_KWARGS={shlex.quote(json.dumps(kwargs))}; "
-        f"{user_env_exports} "
+        f"{runtime_exports} "
         'mkdir -p "$RUNPLZ_OUT"; '
         f'cd "{_remote_repo_shell(remote_run)}"; '
         # Direct file redirect — no ``tee`` + no pipe. The previous
@@ -1654,6 +1693,7 @@ def run_native(
     max_inactivity_seconds=None,
     inactivity_action="diagnose",
     ssh_opts=None,
+    staged_volumes=(),
 ):
     """Native dispatch: install python+torch+user code in a venv on the
     remote and run the bootstrap directly (no docker)."""
@@ -1682,8 +1722,12 @@ def run_native(
             label=f"prepare native environment on {target}",
         )
 
-    user_env_exports = " ".join(
-        f"export {k}={shlex.quote(str(v))};" for k, v in function.env.items()
+    runtime_exports = _shell_bootstrap_exports(
+        function=function,
+        args=args,
+        kwargs=kwargs,
+        remote_run=remote_run,
+        staged_volumes=staged_volumes,
     )
     # Launch detached and stream with reconnect tolerance — same pattern
     # as ``run_container_mode``. See that function's docstring for the
@@ -1693,10 +1737,7 @@ def run_native(
         f'source "$HOME/runplz-venv/bin/activate"; '
         f'export RUNPLZ_OUT="{_remote_out_shell(remote_run)}"; '
         f'export RUNPLZ_SCRIPT="{_remote_repo_shell(remote_run)}/{rel_script}"; '
-        f"export RUNPLZ_FUNCTION={shlex.quote(function.name)}; "
-        f"export RUNPLZ_ARGS={shlex.quote(json.dumps(args))}; "
-        f"export RUNPLZ_KWARGS={shlex.quote(json.dumps(kwargs))}; "
-        f"{user_env_exports} "
+        f"{runtime_exports} "
         'mkdir -p "$RUNPLZ_OUT"; '
         f'cd "{_remote_repo_shell(remote_run)}"; '
         f'python -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
@@ -1781,16 +1822,25 @@ def run_container_detached(
     app_name: Optional[str] = None,
     remote_run: Optional[RemoteRunContext] = None,
     ssh_opts=None,
+    staged_volumes=(),
+    bind_mounts=(),
 ):
-    env_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in function.env.items())
-    label_flags = docker.label_flags(app_name, function.name)
-    runner_env = (
-        f"-e RUNPLZ_OUT=/out "
-        f"-e RUNPLZ_SCRIPT={shlex.quote('/workspace/' + rel_script)} "
-        f"-e RUNPLZ_FUNCTION={shlex.quote(function.name)} "
-        f"-e RUNPLZ_ARGS={shlex.quote(json.dumps(args))} "
-        f"-e RUNPLZ_KWARGS={shlex.quote(json.dumps(kwargs))}"
+    from runplz.storage.runtime import build_bootstrap_env, function_outputs
+
+    runtime_env = build_bootstrap_env(
+        script_path="/workspace/" + rel_script,
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path="/out",
+        user_env=function.env,
+        run_id=remote_run.run_id if remote_run is not None else None,
+        staged_volumes=staged_volumes,
+        outputs=function_outputs(function),
     )
+    env_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in runtime_env.items())
+    bind_flags = " ".join(f"-v {shlex.quote(spec)}" for spec in bind_mounts)
+    label_flags = docker.label_flags(app_name, function.name)
     out_dir = _remote_out_shell(remote_run)
     monitor = ""
     if remote_run is not None:
@@ -1827,7 +1877,8 @@ def run_container_detached(
         f"sudo docker run -d --name {container_name} {label_flags} "
         f"--network=host {gpu_flag} "
         f'-v "{out_dir}:/out" '
-        f"{runner_env} {env_flags} "
+        f"{bind_flags + ' ' if bind_flags else ''}"
+        f"{env_flags} "
         f"{REMOTE_IMAGE_TAG} python -m runplz._bootstrap >/dev/null; "
         f"{monitor}"
     )
@@ -3643,6 +3694,9 @@ def dispatch_to_target(
     failure_tail = ""
     synced = False
     cancellation = None
+    from runplz.storage.runtime import function_outputs, function_volumes
+
+    outputs = function_outputs(function)
     try:
         # Probe declared preconditions (issue #56) before bootstrap, so a
         # misprovisioned box fails fast instead of burning paid GPU minutes.
@@ -3665,6 +3719,24 @@ def dispatch_to_target(
         if mode not in ("docker", "native", "container"):
             raise ValueError(f"mode must be 'docker', 'native' or 'container'; got {mode!r}")
 
+        from runplz.storage.runtime import resolve_host_bind_mount
+        from runplz.storage.volumes import resolve_volumes
+
+        resolved_volumes = resolve_volumes(
+            backend, function_volumes(function), fn_name=function.name
+        )
+        mount_volumes = [rv for rv in resolved_volumes if rv.delivery == "mount"]
+        staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
+        bind_mounts: list[str] = []
+        if mount_volumes:
+            if mode != "docker":
+                raise ValueError(
+                    f"{function.name}: native shared/worker mounts on backend={backend!r} "
+                    "require Docker mode (use_docker=True) or volume mode='stage'."
+                )
+            for rv in mount_volumes:
+                bind_mounts.append(resolve_host_bind_mount(rv, worker_id=target))
+
         if mode == "container":
             exit_code = run_container_mode(
                 target=target,
@@ -3677,6 +3749,7 @@ def dispatch_to_target(
                 max_inactivity_seconds=max_inactivity_seconds,
                 inactivity_action=inactivity_action,
                 ssh_opts=ssh_opts,
+                staged_volumes=staged_volumes,
             )
         elif mode == "docker":
             ensure_docker(target, ssh_opts=ssh_opts)
@@ -3694,6 +3767,8 @@ def dispatch_to_target(
                 app_name=app.name,
                 remote_run=remote_run,
                 ssh_opts=ssh_opts,
+                staged_volumes=staged_volumes,
+                bind_mounts=bind_mounts,
             )
             exit_code = stream_and_wait(
                 target,
@@ -3717,10 +3792,18 @@ def dispatch_to_target(
                 max_inactivity_seconds=max_inactivity_seconds,
                 inactivity_action=inactivity_action,
                 ssh_opts=ssh_opts,
+                staged_volumes=staged_volumes,
             )
         # On the success path a failed sync is a real error: the run produced
-        # results and we could not collect them.
-        rsync_down(target, host_out, remote_run=remote_run, ssh_opts=ssh_opts)
+        # results and we could not collect them. When declarative outputs= are
+        # configured, only pull .runplz/ metadata (including publication.json).
+        rsync_down(
+            target,
+            host_out,
+            remote_run=remote_run,
+            ssh_opts=ssh_opts,
+            metadata_only=bool(outputs),
+        )
         synced = True
     except OrchestratorKilled as exc:
         cancellation = exc
@@ -3767,6 +3850,7 @@ def dispatch_to_target(
                         remote_run=remote_run,
                         ssh_opts=ssh_opts,
                         timeout_s=_SALVAGE_TIMEOUT_S,
+                        metadata_only=bool(outputs),
                     )
             if failure_tail:
                 print(

@@ -807,6 +807,7 @@ def _plan_main(argv):
         compute_host=args.host,
         worker_id=args.worker_id,
         policy=policy,
+        outputs=getattr(fn, "outputs", ()),
     )
     if args.preflight:
         plan = preflight_plan(plan, write_probe=args.write_probe)
