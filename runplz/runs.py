@@ -11,10 +11,11 @@ remember run IDs or reconstruct ssh commands by hand (issue #57).
 """
 
 __all__ = [
-    # the three CLI verbs this module implements
+    # the four CLI verbs this module implements
     "tail",
     "status",
     "kill",
+    "collect",
     # reading the run manifest rsync_down leaves in the local outputs dir
     "find_local_manifest",
     "read_manifest",
@@ -26,13 +27,14 @@ __all__ = [
 
 
 import dataclasses
+import importlib
 import json
 import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from runplz.backends.ssh_common import (
     DEFAULT_KILL_TIMEOUT_S,
@@ -46,10 +48,37 @@ from runplz.backends.ssh_common import (
     parse_probe_sections,
     read_local_ssh_options,
     remote_shell_path,
+    rsync_transport_flags,
     ssh_cmd_opts,
 )
 
 META_FILENAME = "run.json"
+
+# Backends that own dedicated detached-run lifecycle drivers instead of SSH.
+_DETACHED_BACKEND_MODULES: dict[str, str] = {
+    "modal": "runplz.backends.modal_runs",
+    "cloudflare": "runplz.backends.cloudflare_runs",
+}
+
+
+def _detached_backend_module(backend: Optional[str]) -> Optional[Any]:
+    module_name = _DETACHED_BACKEND_MODULES.get(backend or "")
+    if not module_name:
+        return None
+    return importlib.import_module(module_name)
+
+
+def _manifest_backend(outputs_dir: Path) -> Optional[str]:
+    manifest_path = outputs_dir / REMOTE_META_DIRNAME / META_FILENAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    backend = data.get("backend") if isinstance(data, dict) else None
+    return backend if isinstance(backend, str) else None
+
 
 # `kill` exit code for "signalled, but something is still alive" - distinct
 # from 0 (stopped) and from ssh / protocol failures.
@@ -157,10 +186,9 @@ def tail(
 ) -> int:
     """Stream the remote ``last.log`` to stdout. Returns ssh's exit code."""
     if not host_override and not run_id_override and not ssh_overrides:
-        if read_manifest(outputs_dir).get("backend") == "cloudflare":
-            from runplz.backends import cloudflare_runs
-
-            return cloudflare_runs.tail(outputs_dir, lines=lines, follow=follow)
+        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        if mod is not None and hasattr(mod, "tail"):
+            return mod.tail(outputs_dir, lines=lines, follow=follow)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
@@ -187,15 +215,9 @@ def status(
 ) -> int:
     """Print a one-screen summary of the most recent run's state."""
     if not host_override and not run_id_override and not ssh_overrides:
-        manifest_backend = read_manifest(outputs_dir).get("backend")
-        if manifest_backend == "modal":
-            from runplz.backends import modal_runs
-
-            return modal_runs.status(outputs_dir)
-        if manifest_backend == "cloudflare":
-            from runplz.backends import cloudflare_runs
-
-            return cloudflare_runs.status(outputs_dir)
+        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        if mod is not None and hasattr(mod, "status"):
+            return mod.status(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
@@ -384,10 +406,9 @@ def kill(
     error, so an already-dead run prints its state and returns 0.
     """
     if not host_override and not run_id_override and not ssh_overrides:
-        if read_manifest(outputs_dir).get("backend") == "cloudflare":
-            from runplz.backends import cloudflare_runs
-
-            return cloudflare_runs.kill(outputs_dir)
+        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        if mod is not None and hasattr(mod, "kill"):
+            return mod.kill(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
         outputs_dir=outputs_dir,
         host_override=host_override,
@@ -617,3 +638,279 @@ def _age_str(iso: str) -> str:
     if secs < 3600:
         return f" ({secs // 60}m {secs % 60}s ago)"
     return f" ({secs // 3600}h {(secs % 3600) // 60}m ago)"
+
+
+def _collect_from_publication(
+    outputs_dir: Path,
+    *,
+    destination: Optional[str],
+    include: Optional[tuple[str, ...]],
+    exclude: Optional[tuple[str, ...]],
+    profile: Optional[str],
+    min_free_bytes: Optional[int],
+    max_bytes: Optional[int],
+    dry_run: bool,
+) -> int:
+    from runplz.storage.collection import (
+        CollectionEntry,
+        build_collection_filter,
+        preflight_collection,
+    )
+    from runplz.storage.publication import (
+        PUBLICATION_RECEIPT_RELPATH,
+        collect_from_receipt,
+        read_publication_receipt,
+        write_publication_receipt,
+    )
+
+    receipt_path = outputs_dir / PUBLICATION_RECEIPT_RELPATH
+    if not receipt_path.is_file():
+        raise ManifestNotFound(
+            f"No publication receipt at {receipt_path}. Pass --outputs-dir pointing to a run "
+            "that declared outputs=."
+        )
+    receipt = read_publication_receipt(receipt_path)
+    published_dests = [d for d in receipt.destinations if d.status == "published"]
+    if destination is None:
+        if len(published_dests) == 1:
+            dest_name = published_dests[0].name
+        elif any(d.name == "default" for d in published_dests):
+            dest_name = "default"
+        elif not published_dests:
+            raise ValueError(
+                f"Publication receipt {receipt_path} has no published destinations to collect."
+            )
+        else:
+            names = ", ".join(d.name for d in published_dests)
+            raise ValueError(
+                f"Multiple published destinations available ({names}); pass --destination <name>."
+            )
+    else:
+        dest_name = destination
+
+    dest_status = receipt.destination(dest_name)
+    filt = build_collection_filter(include=include, exclude=exclude, profile=profile)
+    entries = [CollectionEntry(path=f.path, size=f.size) for f in dest_status.files]
+    preflight = preflight_collection(
+        entries,
+        filt,
+        outputs_dir,
+        min_free_bytes=min_free_bytes,
+        max_bytes=max_bytes,
+    )
+    if not preflight.ok:
+        print(preflight.reason or "Selective collection preflight failed.", file=sys.stderr)
+        return 2
+    if dry_run:
+        print(
+            f"preflight ({dest_name}): {preflight.selected_files} file(s), "
+            f"{preflight.selected_bytes} bytes selected ({preflight.skipped_files} skipped)"
+        )
+        return 0
+
+    updated = collect_from_receipt(
+        receipt,
+        dest_name,
+        outputs_dir,
+        include=include,
+        exclude=exclude,
+        profile=profile,
+        min_free_bytes=min_free_bytes,
+        max_bytes=max_bytes,
+        dry_run=False,
+    )
+    write_publication_receipt(receipt_path, updated)
+    print(
+        f"collected {preflight.selected_files} file(s) ({preflight.selected_bytes} bytes) "
+        f"from published destination {dest_name!r} into {outputs_dir}"
+    )
+    return 0
+
+
+def _list_remote_out_entries(
+    target: str,
+    remote_out: str,
+    *,
+    ssh_opts: SshOptions,
+    timeout: int,
+) -> list:
+    from runplz.storage.collection import CollectionEntry
+
+    out_shell = remote_shell_path(remote_out)
+    py_code = (
+        "import os, sys; root = sys.argv[1]\n"
+        "if not os.path.isdir(root): sys.exit(0)\n"
+        "for dp, dirs, fns in os.walk(root):\n"
+        "    dirs[:] = sorted(d for d in dirs if d != '.runplz')\n"
+        "    for fn in sorted(fns):\n"
+        "        p = os.path.join(dp, fn)\n"
+        "        if os.path.isfile(p) and not os.path.islink(p):\n"
+        "            rel = os.path.relpath(p, root).replace(os.sep, '/')\n"
+        "            print(f'{os.path.getsize(p)}\\t{rel}')\n"
+    )
+    remote_cmd = f'python3 -c {json.dumps(py_code)} "{out_shell}"'
+    cmd = ["ssh", *ssh_cmd_opts(ssh_opts), target, remote_cmd]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=min(timeout, 120))
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"ssh listing of {target}:{remote_out} failed (rc={r.returncode}): "
+            f"{(r.stderr or '').strip()[:300]}"
+        )
+    entries: list[CollectionEntry] = []
+    for line in r.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        size_s, rel = line.split("\t", 1)
+        rel = rel.strip().lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            continue
+        size = int(size_s) if size_s.isdigit() else None
+        entries.append(CollectionEntry(path=rel, size=size))
+    return entries
+
+
+def _collect_ssh(
+    outputs_dir: Path,
+    *,
+    timeout: int,
+    include: Optional[tuple[str, ...]],
+    exclude: Optional[tuple[str, ...]],
+    profile: Optional[str],
+    min_free_bytes: Optional[int],
+    max_bytes: Optional[int],
+    dry_run: bool,
+    host_override: Optional[str],
+    run_id_override: Optional[str],
+    ssh_overrides: Optional[dict],
+) -> int:
+    from runplz.storage.collection import build_collection_filter, preflight_collection
+
+    target, meta, manifest = resolve_target_and_meta(
+        outputs_dir=outputs_dir,
+        host_override=host_override,
+        run_id_override=run_id_override,
+    )
+    remote_out = (manifest.get("remote_paths") or {}).get("out")
+    if not remote_out:
+        suffix = f"/{REMOTE_META_DIRNAME}"
+        remote_out = meta[: -len(suffix)] if meta.endswith(suffix) else meta
+    ssh_opts = _effective_ssh_opts(outputs_dir, ssh_overrides)
+    entries = _list_remote_out_entries(target, remote_out, ssh_opts=ssh_opts, timeout=timeout)
+    filt = build_collection_filter(include=include, exclude=exclude, profile=profile)
+    preflight = preflight_collection(
+        entries,
+        filt,
+        outputs_dir,
+        min_free_bytes=min_free_bytes,
+        max_bytes=max_bytes,
+    )
+    if not preflight.ok:
+        print(preflight.reason or "Selective collection preflight failed.", file=sys.stderr)
+        return 2
+    if dry_run:
+        print(
+            f"preflight ({target}): {preflight.selected_files} file(s), "
+            f"{preflight.selected_bytes} bytes selected ({preflight.skipped_files} skipped)"
+        )
+        return 0
+    if not preflight.selected_paths:
+        print(f"no remote files matched selection on {target}:{remote_out}")
+        return 0
+
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    remote_src = f"{target}:{remote_out.rstrip('/')}/"
+    cmd = [
+        "rsync",
+        "-az",
+        "--files-from=-",
+        "--from0",
+        *rsync_transport_flags(ssh_opts),
+        remote_src,
+        f"{outputs_dir}/",
+    ]
+    payload = b"\0".join(p.encode("utf-8") for p in preflight.selected_paths)
+    r = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout)
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()[:300]
+        raise RuntimeError(f"selective rsync from {target} failed (rc={r.returncode}): {err}")
+    print(
+        f"collected {preflight.selected_files} file(s) ({preflight.selected_bytes} bytes) "
+        f"from {target}:{remote_out} into {outputs_dir}"
+    )
+    return 0
+
+
+def collect(
+    outputs_dir: Path,
+    *,
+    timeout: int = 600,
+    include: Optional[tuple[str, ...]] = None,
+    exclude: Optional[tuple[str, ...]] = None,
+    profile: Optional[str] = None,
+    min_free_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    dry_run: bool = False,
+    destination: Optional[str] = None,
+    host_override: Optional[str] = None,
+    run_id_override: Optional[str] = None,
+    ssh_overrides: Optional[dict] = None,
+) -> int:
+    """Selectively collect outputs across any backend or published output receipt (#231)."""
+    from runplz.storage.publication import PUBLICATION_RECEIPT_RELPATH
+
+    out_dir = Path(outputs_dir).resolve()
+    manifest_backend = _manifest_backend(out_dir)
+    pub_path = out_dir / PUBLICATION_RECEIPT_RELPATH
+
+    if destination is not None or (
+        pub_path.is_file()
+        and not host_override
+        and not run_id_override
+        and manifest_backend not in _DETACHED_BACKEND_MODULES
+    ):
+        return _collect_from_publication(
+            out_dir,
+            destination=destination,
+            include=include,
+            exclude=exclude,
+            profile=profile,
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+            dry_run=dry_run,
+        )
+
+    if (
+        host_override
+        or run_id_override
+        or (manifest_backend is not None and manifest_backend not in _DETACHED_BACKEND_MODULES)
+    ):
+        return _collect_ssh(
+            out_dir,
+            timeout=timeout,
+            include=include,
+            exclude=exclude,
+            profile=profile,
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+            dry_run=dry_run,
+            host_override=host_override,
+            run_id_override=run_id_override,
+            ssh_overrides=ssh_overrides,
+        )
+
+    mod = _detached_backend_module(manifest_backend or "modal")
+    assert mod is not None
+    collect_kwargs: dict[str, Any] = {"timeout": timeout}
+    if include:
+        collect_kwargs["include"] = include
+    if exclude:
+        collect_kwargs["exclude"] = exclude
+    if profile is not None:
+        collect_kwargs["profile"] = profile
+    if min_free_bytes is not None:
+        collect_kwargs["min_free_bytes"] = min_free_bytes
+    if max_bytes is not None:
+        collect_kwargs["max_bytes"] = max_bytes
+    if dry_run:
+        collect_kwargs["dry_run"] = True
+    return mod.collect(out_dir, **collect_kwargs)

@@ -650,16 +650,22 @@ def _status_main(argv):
 
 
 def _collect_main(argv):
-    import json
-
-    from runplz.backends import cloudflare_runs, modal_runs
+    from runplz import runs
     from runplz.storage.collection import COLLECTION_PROFILES
 
     p = argparse.ArgumentParser(
         prog="runplz collect",
-        description="Collect outputs of a saved detached run (Modal or Cloudflare).",
+        description=(
+            "Selectively collect outputs from a saved run (Modal, Cloudflare, "
+            "SSH/Brev/AWS/GCP, or a published outputs= receipt)."
+        ),
     )
-    p.add_argument("--outputs-dir", default="out", help="Directory containing the launch receipt.")
+    _add_run_lookup_args(p)
+    p.add_argument(
+        "--destination",
+        default=None,
+        help="Named output destination to collect from .runplz/publication.json.",
+    )
     p.add_argument(
         "--timeout", type=int, default=600, help="Download time limit in seconds (default: 600)."
     )
@@ -710,32 +716,23 @@ def _collect_main(argv):
     if args.max_mb is not None and args.max_mb < 0:
         p.error("--max-mb must be non-negative")
     out_dir = Path(args.outputs_dir).resolve()
-    backend_name = "modal"
-    receipt_path = out_dir / ".runplz" / "run.json"
-    if receipt_path.is_file():
-        try:
-            saved = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("backend") == "cloudflare":
-                backend_name = "cloudflare"
-        except (OSError, ValueError):
-            pass
-    collect_kwargs: dict = {"timeout": args.timeout}
-    if args.include:
-        collect_kwargs["include"] = tuple(args.include)
-    if args.exclude:
-        collect_kwargs["exclude"] = tuple(args.exclude)
-    if args.profile is not None:
-        collect_kwargs["profile"] = args.profile
-    if args.min_free_gb is not None:
-        collect_kwargs["min_free_bytes"] = int(args.min_free_gb * (1024**3))
-    if args.max_mb is not None:
-        collect_kwargs["max_bytes"] = int(args.max_mb * (1024**2))
-    if args.dry_run:
-        collect_kwargs["dry_run"] = True
     try:
-        if backend_name == "cloudflare":
-            return cloudflare_runs.collect(out_dir, **collect_kwargs)
-        return modal_runs.collect(out_dir, **collect_kwargs)
+        return runs.collect(
+            out_dir,
+            timeout=args.timeout,
+            include=tuple(args.include) if args.include else None,
+            exclude=tuple(args.exclude) if args.exclude else None,
+            profile=args.profile,
+            min_free_bytes=(
+                int(args.min_free_gb * (1024**3)) if args.min_free_gb is not None else None
+            ),
+            max_bytes=int(args.max_mb * (1024**2)) if args.max_mb is not None else None,
+            dry_run=bool(args.dry_run),
+            destination=args.destination,
+            host_override=args.host,
+            run_id_override=args.run_id,
+            ssh_overrides=_ssh_overrides_from_args(args, p.error) or None,
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
