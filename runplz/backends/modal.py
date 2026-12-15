@@ -80,6 +80,7 @@ _VOLUMES = {volumes!r}
 _OUT_ON_VOLUME = {out_on_volume!r}
 _DETACHED_RECEIPT = {detached_receipt!r}
 _RUN_ID = {run_id!r}
+_SECRET_NAMES = ()
 
 
 {image_construction}
@@ -108,12 +109,23 @@ def _build_modal_volume(spec):
 # Built here rather than passed in: a Volume object cannot cross from the
 # process that generated this file into `modal run`.
 volumes = {{path: _build_modal_volume(spec) for path, spec in _VOLUMES.items()}}
+secrets = (
+    [modal.Secret.from_dict({{k: os.environ[k] for k in _SECRET_NAMES}})]
+    if _SECRET_NAMES
+    else []
+)
 
 
 # Modal accepts None for cpu/memory — picks a default. Exact GPU string
 # passed through.
 @app.function(
-    image=image, gpu=_GPU, cpu=_CPU, memory=_MEMORY, timeout=_TIMEOUT, volumes=volumes
+    image=image,
+    gpu=_GPU,
+    cpu=_CPU,
+    memory=_MEMORY,
+    timeout=_TIMEOUT,
+    volumes=volumes,
+    secrets=secrets,
 )
 def runner():
     if _DETACHED_RECEIPT:
@@ -370,8 +382,16 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             f"maps to real capacity."
         )
 
-    from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
+    from runplz.storage.runtime import (
+        build_bootstrap_env,
+        function_outputs,
+        function_secrets,
+        function_volumes,
+        resolve_runtime_secrets,
+    )
 
+    secret_names = function_secrets(function)
+    resolve_runtime_secrets(secret_names, fn_name=function.name)
     volumes = function_volumes(function)
     modal_volumes_arg, staged_volumes, modal_out_volume_name, out_on_volume = (
         _prepare_modal_volumes(volumes, fn_name=function.name)
@@ -435,6 +455,10 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         detached_receipt=str(receipt_path) if receipt_path else None,
         run_id=run_id,
     )
+    if secret_names:
+        entrypoint_src = entrypoint_src.replace(
+            "_SECRET_NAMES = ()", f"_SECRET_NAMES = {secret_names!r}", 1
+        )
 
     entry_file = tempfile.NamedTemporaryFile(
         suffix="_modal_entry.py", prefix="runplz-", delete=False, mode="w"

@@ -16,5 +16,5 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#232](https://github.com/pirl-unc/runplz/issues/232): Cloud IAM metadata-server authentication for S3 and GCS storage providers.
 - [x] [#238](https://github.com/pirl-unc/runplz/issues/238): Transparent `StorageRef` / `PublicationReceipt` serialization in `.remote()` / `.map()`.
 - [x] [#239](https://github.com/pirl-unc/runplz/issues/239): Per-shard retries on `Function.map` / `starmap` and opt-in live cloud smoke suite.
-- [ ] [#237](https://github.com/pirl-unc/runplz/issues/237): Safe runtime secret forwarding across all backends (`@app.function(secrets=...)`).
+- [x] [#237](https://github.com/pirl-unc/runplz/issues/237): Safe runtime secret forwarding across all backends (`@app.function(secrets=...)`).
 - [ ] [#236](https://github.com/pirl-unc/runplz/issues/236): Streaming downloads and multipart/resumable uploads in `object_store.py`.

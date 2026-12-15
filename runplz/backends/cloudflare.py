@@ -122,6 +122,7 @@ interface StartPayload {
   enableInternet?: boolean;
   timeoutMs?: number;
   env?: Record<string, string>;
+  secrets?: Record<string, string>;
 }
 
 const LOG_PATH = "/tmp/runplz/run.log";
@@ -177,7 +178,7 @@ export class RunplzRunner extends DurableObject<Env> {
     const instance = payload.instance || "standard-1";
     const enableInternet = payload.enableInternet ?? true;
     const timeoutMs = Math.max(60_000, payload.timeoutMs || 3_600_000);
-    const envVars = payload.env || {};
+    const envVars = { ...(payload.env || {}), ...(payload.secrets || {}) };
 
     if (!container.running) {
       await container.start({
@@ -1130,8 +1131,17 @@ def run(
                 "Detached Cloudflare runs set RUNPLZ_OUT to their own run-specific path."
             )
 
-    from runplz.storage.runtime import build_bootstrap_env, function_outputs
+    from runplz.storage.runtime import (
+        build_bootstrap_env,
+        function_outputs,
+        function_secrets,
+        resolve_runtime_secrets,
+    )
 
+    secret_names = function_secrets(function)
+    secret_env = (
+        {} if config.dry_run else resolve_runtime_secrets(secret_names, fn_name=function.name)
+    )
     outputs = function_outputs(function)
 
     container_env = build_bootstrap_env(
@@ -1206,6 +1216,8 @@ def run(
             "detached": True,
             "r2Prefix": receipt["remote_path"].lstrip("/"),
         }
+        if secret_env:
+            start_body["secrets"] = secret_env
         if fuse_mounts:
             start_body["fuseMounts"] = fuse_mounts
         _http_request(
@@ -1237,6 +1249,8 @@ def run(
             "timeoutMs": effective_timeout * 1000,
             "env": container_env,
         }
+        if secret_env:
+            start_payload["secrets"] = secret_env
         if fuse_mounts:
             start_payload["fuseMounts"] = fuse_mounts
         _http_request(

@@ -1614,6 +1614,35 @@ def _shell_bootstrap_exports(
     return " ".join(parts)
 
 
+def _stage_remote_secrets_file(
+    target: str,
+    remote_secret_shell: str,
+    secret_env: dict[str, str],
+    *,
+    docker_format: bool,
+    ssh_opts: Optional[SshOptions] = None,
+) -> None:
+    """Write a ``0600`` ephemeral remote secrets file over SSH stdin (never in argv or run.json)."""
+    lines: list[str] = []
+    for k, v in secret_env.items():
+        if docker_format:
+            if "\n" in v or "\r" in v:
+                raise ValueError(
+                    f"Secret {k!r} contains a newline, which Docker --env-file cannot encode."
+                )
+            lines.append(f"{k}={v}")
+        else:
+            lines.append(f"export {k}={shlex.quote(v)}")
+    payload = "\n".join(lines) + "\n"
+    remote_cmd = (
+        f'umask 077; mkdir -p "$(dirname "{remote_secret_shell}")"; cat > "{remote_secret_shell}"'
+    )
+    cmd = ["ssh", *ssh_cmd_opts(ssh_opts), target, remote_cmd]
+    r = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"Failed to stage runtime secrets file on {target} (rc={r.returncode}).")
+
+
 def run_container_mode(
     *,
     target,
@@ -1627,6 +1656,7 @@ def run_container_mode(
     inactivity_action="diagnose",
     ssh_opts=None,
     staged_volumes=(),
+    secrets_file_shell: Optional[str] = None,
 ):
     """Container-mode dispatch: the box IS the user's image. Apply Image
     DSL ops inline over ssh, then invoke the bootstrap. No docker-in-
@@ -1653,12 +1683,16 @@ def run_container_mode(
         remote_run=remote_run,
         staged_volumes=staged_volumes,
     )
+    secret_source = (
+        f'. "{secrets_file_shell}"; rm -f "{secrets_file_shell}"; ' if secrets_file_shell else ""
+    )
     inner = (
         "set -euo pipefail; "
         "export PATH=/opt/conda/bin:$PATH; "
         f'export RUNPLZ_OUT="{_remote_out_shell(remote_run)}"; '
         f'export RUNPLZ_SCRIPT="{_remote_repo_shell(remote_run)}/{rel_script}"; '
         f"{runtime_exports} "
+        f"{secret_source}"
         'mkdir -p "$RUNPLZ_OUT"; '
         f'cd "{_remote_repo_shell(remote_run)}"; '
         # Direct file redirect — no ``tee`` + no pipe. The previous
@@ -1696,6 +1730,7 @@ def run_native(
     inactivity_action="diagnose",
     ssh_opts=None,
     staged_volumes=(),
+    secrets_file_shell: Optional[str] = None,
 ):
     """Native dispatch: install python+torch+user code in a venv on the
     remote and run the bootstrap directly (no docker)."""
@@ -1734,12 +1769,16 @@ def run_native(
     # Launch detached and stream with reconnect tolerance — same pattern
     # as ``run_container_mode``. See that function's docstring for the
     # SIGPIPE / SSH-drop rationale.
+    secret_source = (
+        f'. "{secrets_file_shell}"; rm -f "{secrets_file_shell}"; ' if secrets_file_shell else ""
+    )
     inner = (
         "set -euo pipefail; "
         f'source "$HOME/runplz-venv/bin/activate"; '
         f'export RUNPLZ_OUT="{_remote_out_shell(remote_run)}"; '
         f'export RUNPLZ_SCRIPT="{_remote_repo_shell(remote_run)}/{rel_script}"; '
         f"{runtime_exports} "
+        f"{secret_source}"
         'mkdir -p "$RUNPLZ_OUT"; '
         f'cd "{_remote_repo_shell(remote_run)}"; '
         f'python -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
@@ -1826,6 +1865,7 @@ def run_container_detached(
     ssh_opts=None,
     staged_volumes=(),
     bind_mounts=(),
+    secrets_file_shell: Optional[str] = None,
 ):
     from runplz.storage.runtime import build_bootstrap_env, function_outputs
 
@@ -1873,6 +1913,8 @@ def run_container_detached(
         )
     # --network=host: simpler networking, no NAT overhead. See the long
     # comment in the old brev.py for the GPU-SSH-wedging backstory.
+    env_file_flag = f'--env-file "{secrets_file_shell}" ' if secrets_file_shell else ""
+    rm_secrets_cmd = f'rm -f "{secrets_file_shell}"; ' if secrets_file_shell else ""
     start = (
         f"set -euo pipefail; "
         f'mkdir -p "{out_dir}" && '
@@ -1880,8 +1922,10 @@ def run_container_detached(
         f"--network=host {gpu_flag} "
         f'-v "{out_dir}:/out" '
         f"{bind_flags + ' ' if bind_flags else ''}"
+        f"{env_file_flag}"
         f"{env_flags} "
         f"{REMOTE_IMAGE_TAG} python -m runplz._bootstrap >/dev/null; "
+        f"{rm_secrets_cmd}"
         f"{monitor}"
     )
     # Same ambiguity as the detached launcher: `docker run -d` may have
@@ -3663,6 +3707,14 @@ def dispatch_to_target(
     itself; see :func:`run_on_provisioned_vm`.
     """
     repo = app.require_repo_root(context="dispatch_to_target()")
+    from runplz.storage.runtime import (
+        function_outputs,
+        function_secrets,
+        function_volumes,
+        resolve_runtime_secrets,
+    )
+
+    secret_env = resolve_runtime_secrets(function_secrets(function), fn_name=function.name)
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
 
@@ -3696,8 +3748,7 @@ def dispatch_to_target(
     failure_tail = ""
     synced = False
     cancellation = None
-    from runplz.storage.runtime import function_outputs, function_volumes
-
+    secrets_file_shell: Optional[str] = None
     outputs = function_outputs(function)
     try:
         # Probe declared preconditions (issue #56) before bootstrap, so a
@@ -3739,6 +3790,16 @@ def dispatch_to_target(
             for rv in mount_volumes:
                 bind_mounts.append(resolve_host_bind_mount(rv, worker_id=target))
 
+        if secret_env:
+            secrets_file_shell = f"{remote_run.run_root_shell}/.secrets.env"
+            _stage_remote_secrets_file(
+                target,
+                secrets_file_shell,
+                secret_env,
+                docker_format=(mode == "docker"),
+                ssh_opts=ssh_opts,
+            )
+
         if mode == "container":
             exit_code = run_container_mode(
                 target=target,
@@ -3752,6 +3813,7 @@ def dispatch_to_target(
                 inactivity_action=inactivity_action,
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
+                secrets_file_shell=secrets_file_shell,
             )
         elif mode == "docker":
             ensure_docker(target, ssh_opts=ssh_opts)
@@ -3771,6 +3833,7 @@ def dispatch_to_target(
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
                 bind_mounts=bind_mounts,
+                secrets_file_shell=secrets_file_shell,
             )
             exit_code = stream_and_wait(
                 target,
@@ -3795,6 +3858,7 @@ def dispatch_to_target(
                 inactivity_action=inactivity_action,
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
+                secrets_file_shell=secrets_file_shell,
             )
         # On the success path a failed sync is a real error: the run produced
         # results and we could not collect them. When declarative outputs= are
@@ -3861,6 +3925,13 @@ def dispatch_to_target(
                     f"--- end remote output ---",
                     flush=True,
                 )
+            if secrets_file_shell is not None:
+                with cleanup_step("failed to remove remote secrets file"):
+                    ssh_capture(
+                        target,
+                        f'rm -f "{secrets_file_shell}" >/dev/null 2>&1 || true',
+                        ssh_opts=ssh_opts,
+                    )
             if container_name is not None:
                 with cleanup_step(f"failed to remove container {container_name}"):
                     ssh_capture(

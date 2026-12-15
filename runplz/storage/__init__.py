@@ -145,6 +145,9 @@ __all__ = [
     "decode_rpc_value",
     "normalize_outputs",
     "validate_outputs",
+    "normalize_secrets",
+    "resolve_runtime_secrets",
+    "required_secret_env_vars",
     "collect_runtime_profiles",
     "rehydrate_runtime_profiles",
     "build_bootstrap_env",
@@ -252,7 +255,10 @@ from runplz.storage.runtime import (
     decode_rpc_value,
     encode_rpc_value,
     normalize_outputs,
+    normalize_secrets,
     rehydrate_runtime_profiles,
+    required_secret_env_vars,
+    resolve_runtime_secrets,
     validate_outputs,
 )
 from runplz.storage.types import (
