@@ -73,6 +73,7 @@ def run(
     resolved_volumes = resolve_volumes("local", raw_volumes, fn_name=function.name)
     stage_ctx = stage_volumes_for_run(resolved_volumes) if resolved_volumes else None
     out_mounted_explicitly = any(rv.target == "/out" for rv in resolved_volumes)
+    workspace_mounted_explicitly = any(rv.target == "/workspace" for rv in resolved_volumes)
     outputs = function_outputs(function)
     run_id = (
         stage_ctx.run_id if stage_ctx is not None else (uuid.uuid4().hex[:12] if outputs else None)
@@ -88,14 +89,17 @@ def run(
         outputs=outputs,
     )
 
+    container_suffix = uuid.uuid4().hex[:8]
     cmd = [
         "docker",
         "run",
         "--rm",
         "--name",
-        f"runplz-{app.name}-{function.name}",
+        f"runplz-{app.name}-{function.name}-{container_suffix}",
         *docker.label_args(app.name, function.name),
     ]
+    if function.image.dockerfile is None and not workspace_mounted_explicitly:
+        cmd += ["-v", f"{repo}:/workspace"]
     if not out_mounted_explicitly:
         cmd += ["-v", f"{host_out}:/out"]
     if stage_ctx is not None:
