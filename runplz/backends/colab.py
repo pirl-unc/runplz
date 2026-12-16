@@ -18,6 +18,10 @@ Authentication is owned by `google-colab-cli` (`--auth=oauth2` or
 __all__ = [
     "run",
     "list_jobs",
+    "status",
+    "tail",
+    "kill",
+    "collect",
     "gpu_flag_for",
     "SESSION_PREFIX",
     "REMOTE_WORKSPACE",
@@ -37,8 +41,8 @@ import tempfile
 import threading
 import time
 import uuid
-from pathlib import Path
-from typing import Optional
+from pathlib import Path, PurePosixPath
+from typing import Any, Optional, Sequence
 
 from runplz.backends.listing import JobRecord
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
@@ -475,6 +479,7 @@ _TAIL_OFFSET = {tail_offset!r}
 _WORKER_PID = {worker_pid!r}
 _DONE_FLAG = {done_flag!r}
 _WORKER_SRC = {worker_src!r}
+_DETACH = False
 
 '''
     + _TAIL_SNIPPET
@@ -497,6 +502,9 @@ def _launch() -> None:
     log_fh.close()
     with open(_WORKER_PID, "w") as ph:
         ph.write(str(proc.pid))
+    if _DETACH:
+        print("[runplz] colab runner started (detached)", flush=True)
+        return
     print("[runplz] colab runner started", flush=True)
     _tail_until_done(_JOB_LOG, _TAIL_OFFSET, _WORKER_PID, _DONE_FLAG)
 
@@ -977,9 +985,10 @@ def _validate_function(function, cfg) -> tuple[Optional[str], Optional[str], boo
     return gpu_flag, tpu_flag, want_high_mem
 
 
-def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
+def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Optional[bool] = None):
     """Provision a Colab session, run the function via bootstrap, and collect outputs."""
     cfg = app.colab_config
+    effective_detach = cfg.detach if detach is None else bool(detach)
     gpu_flag, tpu_flag, want_high_mem = _validate_function(function, cfg)
     if not cfg.dry_run:
         _ensure_colab_cli()
@@ -1047,6 +1056,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         done_flag=_REMOTE_DONE_FLAG,
         worker_src=worker_src,
     )
+    if effective_detach:
+        runner_src = runner_src.replace("_DETACH = False", "_DETACH = True", 1)
     attach_src = _ATTACH_TEMPLATE.format(
         job_log=_REMOTE_JOB_LOG,
         tail_offset=_REMOTE_TAIL_OFFSET,
@@ -1179,6 +1190,41 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     cmd_timeout=120.0,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
+            if effective_detach:
+                _run_colab(
+                    [*base_cmd, "exec", "-s", session, "-f", str(local_runner), "--timeout", "120"],
+                    dry_run=cfg.dry_run,
+                    retries=_TRANSIENT_ATTEMPTS,
+                    cmd_timeout=180.0,
+                )
+                detached_receipt: dict[str, Any] = {
+                    "schema_version": 1,
+                    "backend": "colab",
+                    "run_id": session,
+                    "session": session,
+                    "app": app.name,
+                    "function": function.name,
+                    "auth": cfg.auth,
+                    "session_config_path": (
+                        str(cfg.session_config_path) if cfg.session_config_path else None
+                    ),
+                    "client_oauth_config": (
+                        str(cfg.client_oauth_config) if cfg.client_oauth_config else None
+                    ),
+                    "on_finish": cfg.on_finish,
+                    "metadata_only": bool(outputs),
+                }
+                if not cfg.dry_run:
+                    _write_receipt(host_out, detached_receipt)
+                session_active = False
+                print(
+                    f"[runplz colab] submitted detached session {session!r}; "
+                    f"track with `runplz status {outputs_dir}` and collect with "
+                    f"`runplz collect {outputs_dir}`.",
+                    flush=True,
+                )
+                return detached_receipt
+
             exec_error: Optional[subprocess.CalledProcessError] = None
             try:
                 _run_colab_exec(
@@ -1335,3 +1381,314 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                         flush=True,
                     )
     print(f"Colab run complete. Outputs in {host_out}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Detached Colab lifecycle (status / tail / kill / collect) (#252)
+# ---------------------------------------------------------------------------
+
+
+def _write_receipt(outputs_dir: Path, receipt: dict[str, Any]) -> Path:
+    dest = outputs_dir / ".runplz" / "run.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def _read_receipt(outputs_dir: Path) -> dict[str, Any]:
+    path = outputs_dir / ".runplz" / "run.json"
+    if not path.is_file():
+        raise RuntimeError(f"No Colab run receipt found at {path}.")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("backend") != "colab":
+        raise RuntimeError(f"Manifest at {path} is not a Colab run receipt.")
+    return data
+
+
+def _base_cmd_from_receipt(receipt: dict[str, Any]) -> list[str]:
+    return _colab_base_cmd(
+        auth=str(receipt.get("auth") or "oauth2"),
+        session_config_path=receipt.get("session_config_path"),
+        client_oauth_config=receipt.get("client_oauth_config"),
+    )
+
+
+def _probe_remote_state(base_cmd: list[str], session: str) -> Optional[dict[str, Any]]:
+    probe_src = (
+        "import json, os\n"
+        f"done = os.path.exists({_REMOTE_DONE_FLAG!r})\n"
+        "alive = False\n"
+        f"if os.path.exists({_REMOTE_WORKER_PID!r}):\n"
+        "    try:\n"
+        f"        os.kill(int(open({_REMOTE_WORKER_PID!r}).read().strip()), 0)\n"
+        "        alive = True\n"
+        "    except Exception:\n"
+        "        alive = False\n"
+        "rec = None\n"
+        f"if os.path.isfile({_REMOTE_RESULT_JSON!r}):\n"
+        "    try:\n"
+        f"        rec = json.loads(open({_REMOTE_RESULT_JSON!r}).read())\n"
+        "    except Exception:\n"
+        "        rec = None\n"
+        "print('__RUNPLZ_PROBE__' + json.dumps({'done': done, 'alive': alive, 'receipt': rec}))\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="runplz-colab-probe-") as tmp:
+        probe_file = Path(tmp) / "probe.py"
+        probe_file.write_text(probe_src, encoding="utf-8")
+        res = subprocess.run(
+            [*base_cmd, "exec", "-s", session, "-f", str(probe_file), "--timeout", "60"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if res.returncode != 0:
+        return None
+    for line in reversed((res.stdout or "").splitlines()):
+        if "__RUNPLZ_PROBE__" in line:
+            raw = line.split("__RUNPLZ_PROBE__", 1)[1].strip()
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                return None
+    return None
+
+
+def status(outputs_dir: Path) -> int:
+    """Print live status for a detached Google Colab run."""
+    receipt = _read_receipt(outputs_dir)
+    session = str(receipt["session"])
+    base_cmd = _base_cmd_from_receipt(receipt)
+    state = _probe_remote_state(base_cmd, session)
+    if state is None:
+        print(f"colab session {session}: unreachable or stopped")
+        return 0
+    worker_receipt = state.get("receipt")
+    if state.get("done") or isinstance(worker_receipt, dict):
+        code = int(worker_receipt.get("exit_code", 1)) if isinstance(worker_receipt, dict) else 0
+        label = "completed" if code == 0 else "failed"
+        print(f"colab session {session}: {label} (exit={code})")
+        return 0
+    if state.get("alive"):
+        print(f"colab session {session}: running")
+        return 0
+    print(f"colab session {session}: exited (no receipt)")
+    return 0
+
+
+def tail(outputs_dir: Path, *, lines: int = 50, follow: bool = False) -> int:
+    """Show or follow logs from a detached Google Colab run."""
+    receipt = _read_receipt(outputs_dir)
+    session = str(receipt["session"])
+    base_cmd = _base_cmd_from_receipt(receipt)
+    with tempfile.TemporaryDirectory(prefix="runplz-colab-tail-") as tmp:
+        script = Path(tmp) / "tail.py"
+        if follow:
+            script.write_text(
+                _ATTACH_TEMPLATE.format(
+                    job_log=_REMOTE_JOB_LOG,
+                    tail_offset=_REMOTE_TAIL_OFFSET,
+                    worker_pid=_REMOTE_WORKER_PID,
+                    done_flag=_REMOTE_DONE_FLAG,
+                ),
+                encoding="utf-8",
+            )
+            cmd_timeout = "0"
+        else:
+            n_lines = max(1, int(lines))
+            script.write_text(
+                "import os, sys\n"
+                f"p = {_REMOTE_JOB_LOG!r}\n"
+                "if os.path.isfile(p):\n"
+                "    data = open(p, 'r', encoding='utf-8', errors='replace').splitlines()\n"
+                f"    sys.stdout.write('\\n'.join(data[-{n_lines}:]) + ('\\n' if data else ''))\n",
+                encoding="utf-8",
+            )
+            cmd_timeout = "60"
+        res = subprocess.run(
+            [*base_cmd, "exec", "-s", session, "-f", str(script), "--timeout", cmd_timeout],
+            check=False,
+        )
+    return int(res.returncode)
+
+
+def kill(outputs_dir: Path) -> int:
+    """Stop a detached Google Colab session."""
+    receipt = _read_receipt(outputs_dir)
+    session = str(receipt["session"])
+    base_cmd = _base_cmd_from_receipt(receipt)
+    res = subprocess.run(
+        [*base_cmd, "stop", "-s", session],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(res.stderr.strip() or f"colab stop failed for session {session}", file=sys.stderr)
+        return int(res.returncode)
+    print(f"Stopped Colab session {session}.")
+    return 0
+
+
+def _extract_tar_selective(
+    tar_path: Path,
+    dest_dir: Path,
+    *,
+    include: Optional[Sequence[str]],
+    exclude: Optional[Sequence[str]],
+    profile: Optional[str],
+    min_free_bytes: Optional[int],
+    max_bytes: Optional[int],
+    dry_run: bool,
+) -> int:
+    from runplz.storage.collection import (
+        CollectionEntry,
+        build_collection_filter,
+        preflight_collection,
+    )
+
+    dest_base = dest_dir.resolve()
+    with tarfile.open(tar_path, "r:gz") as tar:
+        members = [m for m in tar.getmembers() if m.isfile()]
+        entries: list[CollectionEntry] = []
+        meta_members: list[tarfile.TarInfo] = []
+        member_by_rel: dict[str, tarfile.TarInfo] = {}
+        for m in members:
+            rel = PurePosixPath(m.name).as_posix().lstrip("/")
+            if not rel or rel == ".":
+                continue
+            target = (dest_base / rel).resolve()
+            target.relative_to(dest_base)
+            if PurePosixPath(rel).parts[0].casefold() == ".runplz":
+                meta_members.append(m)
+                continue
+            entries.append(CollectionEntry(path=rel, size=int(m.size)))
+            member_by_rel[rel] = m
+
+        filt = build_collection_filter(
+            include=tuple(include or ()),
+            exclude=tuple(exclude or ()),
+            profile=profile,
+        )
+        plan = preflight_collection(
+            entries,
+            filt,
+            dest_dir=dest_dir,
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+        )
+        if not plan.ok:
+            raise RuntimeError(plan.reason or "Collection preflight failed.")
+        if dry_run:
+            print(
+                f"[runplz colab] dry-run: would collect {plan.selected_files} file(s) "
+                f"({plan.selected_bytes} bytes), skipping {plan.skipped_files}."
+            )
+            return 0
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for m in [*meta_members, *(member_by_rel[p] for p in plan.selected_paths)]:
+            rel = PurePosixPath(m.name).as_posix().lstrip("/")
+            out_file = dest_base / rel
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            src_fh = tar.extractfile(m)
+            if src_fh is not None:
+                with src_fh, open(out_file, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+    return 0
+
+
+def collect(
+    outputs_dir: Path,
+    *,
+    timeout: int = 3600,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    profile: Optional[str] = None,
+    min_free_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    dry_run: bool = False,
+) -> int:
+    """Wait (up to ``timeout``s) and collect outputs from a detached Colab run."""
+    receipt = _read_receipt(outputs_dir)
+    session = str(receipt["session"])
+    base_cmd = _base_cmd_from_receipt(receipt)
+
+    deadline = time.monotonic() + max(0, int(timeout))
+    while True:
+        state = _probe_remote_state(base_cmd, session)
+        if state is None:
+            raise RuntimeError(f"Colab session {session!r} is unreachable or already stopped.")
+        if state.get("done") or not state.get("alive"):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out after {timeout}s waiting for Colab session {session!r}.")
+        time.sleep(2.0)
+
+    has_filter = bool(
+        include
+        or exclude
+        or profile
+        or min_free_bytes is not None
+        or max_bytes is not None
+        or dry_run
+    )
+    with tempfile.TemporaryDirectory(prefix="runplz-colab-collect-") as tmp:
+        tmp_dir = Path(tmp)
+        local_out_tar = tmp_dir / "out.tar.gz"
+        local_result = tmp_dir / "result.json"
+
+        out_dl = _run_colab(
+            [*base_cmd, "download", "-s", session, _REMOTE_OUT_TAR, str(local_out_tar)],
+            dry_run=False,
+            check=False,
+            retries=_TRANSFER_ATTEMPTS,
+            cmd_timeout=300.0,
+            backoff_s=_TRANSFER_BACKOFF_S,
+        )
+        res_dl = _run_colab(
+            [*base_cmd, "download", "-s", session, _REMOTE_RESULT_JSON, str(local_result)],
+            dry_run=False,
+            check=False,
+            retries=_TRANSFER_ATTEMPTS,
+            cmd_timeout=120.0,
+            backoff_s=_TRANSFER_BACKOFF_S,
+        )
+        if out_dl.returncode != 0 or not local_out_tar.is_file():
+            raise RuntimeError(
+                f"Failed to download outputs {_REMOTE_OUT_TAR} from Colab session {session!r}."
+            )
+        if has_filter:
+            _extract_tar_selective(
+                local_out_tar,
+                outputs_dir,
+                include=include,
+                exclude=exclude,
+                profile=profile,
+                min_free_bytes=min_free_bytes,
+                max_bytes=max_bytes,
+                dry_run=dry_run,
+            )
+        else:
+            _extract_tar(local_out_tar, outputs_dir)
+        if not dry_run:
+            _write_receipt(outputs_dir, receipt)
+
+        exit_code = 0
+        if res_dl.returncode == 0 and local_result.is_file():
+            worker_rec = json.loads(local_result.read_text(encoding="utf-8"))
+            if isinstance(worker_rec, dict):
+                exit_code = int(worker_rec.get("exit_code", 0))
+
+    if not dry_run and receipt.get("on_finish", "stop") == "stop":
+        _run_colab(
+            [*base_cmd, "stop", "-s", session],
+            dry_run=False,
+            check=False,
+            cmd_timeout=120.0,
+        )
+
+    if exit_code != 0:
+        raise RuntimeError(f"Detached Colab session {session!r} failed with exit_code={exit_code}.")
+    return 0

@@ -781,6 +781,8 @@ class App:
             return bool(getattr(self.cloudflare_config, "detach", False))
         if self._backend == "slurm":
             return bool(getattr(self.slurm_config, "detach", False))
+        if self._backend == "colab":
+            return bool(getattr(self.colab_config, "detach", False))
         return False
 
     def _dispatch(

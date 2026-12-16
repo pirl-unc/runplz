@@ -59,6 +59,7 @@ _DETACHED_BACKEND_MODULES: dict[str, str] = {
     "modal": "runplz.backends.modal_runs",
     "cloudflare": "runplz.backends.cloudflare_runs",
     "slurm": "runplz.backends.slurm",
+    "colab": "runplz.backends.colab",
 }
 
 
