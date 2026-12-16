@@ -768,6 +768,16 @@ class App:
             )
         return module, repo_root
 
+    def _is_detached_dispatch(self, call_kwargs: dict) -> bool:
+        detach = call_kwargs.get("detach")
+        if detach is not None:
+            return bool(detach)
+        if self._backend == "modal":
+            return bool(getattr(self.modal_config, "detach", False))
+        if self._backend == "cloudflare":
+            return bool(getattr(self.cloudflare_config, "detach", False))
+        return False
+
     def _dispatch(
         self,
         function: Function,
@@ -776,11 +786,23 @@ class App:
         *,
         outputs_dir_override: Optional[str] = None,
     ):
+        from runplz.storage.runtime import clear_rpc_result, read_rpc_result
+
         module, _ = self._validate_dispatch_target(function)
         call_kwargs = dict(self._backend_kwargs)
         if outputs_dir_override is not None:
             call_kwargs["outputs_dir"] = outputs_dir_override
-        return module.run(self, function, args, kwargs, **call_kwargs)
+        outputs_dir = call_kwargs.get("outputs_dir", "out")
+        detached = self._is_detached_dispatch(call_kwargs)
+        if not detached:
+            clear_rpc_result(outputs_dir)
+        ret = module.run(self, function, args, kwargs, **call_kwargs)
+        if ret is not None:
+            return ret
+        found, decoded = read_rpc_result(outputs_dir)
+        if found:
+            return decoded
+        return None
 
 
 def _validate_shard_subdir(subdir: str) -> str:
