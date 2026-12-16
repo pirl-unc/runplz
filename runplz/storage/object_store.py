@@ -20,6 +20,10 @@ from __future__ import annotations
 __all__ = [
     "HttpResponse",
     "urllib_transport",
+    "urllib_stream_transport",
+    "DEFAULT_MULTIPART_THRESHOLD_BYTES",
+    "DEFAULT_MULTIPART_PART_SIZE_BYTES",
+    "DEFAULT_STREAM_CHUNK_BYTES",
     "clear_metadata_credential_cache",
     "sign_sigv4",
     "s3_profile",
@@ -47,7 +51,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Optional, Union
+from typing import Any, BinaryIO, Callable, Iterator, Optional, Union
 
 from runplz.storage.errors import (
     StorageConfigError,
@@ -76,6 +80,11 @@ from runplz.storage.types import (
 _HTTP_TIMEOUT_S = 60
 _METADATA_TIMEOUT_S = 2
 _METADATA_REFRESH_BUFFER_S = 300.0
+DEFAULT_MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024
+DEFAULT_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024
+DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024
+_S3_MAX_PARTS = 10_000
+_PART_UPLOAD_RETRIES = 3
 _EC2_IMDS_BASE = "http://169.254.169.254"
 _ECS_CREDS_BASE = "http://169.254.170.2"
 _GCE_METADATA_TOKEN_URL = (
@@ -262,6 +271,45 @@ class HttpResponse:
 
 
 TransportFn = Callable[[str, str, dict[str, str], Optional[bytes], int], HttpResponse]
+StreamTransportFn = Callable[
+    [str, str, dict[str, str], int],
+    tuple[int, dict[str, str], Iterator[bytes]],
+]
+
+
+def urllib_stream_transport(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: int = _HTTP_TIMEOUT_S,
+) -> tuple[int, dict[str, str], Iterator[bytes]]:
+    """Streaming stdlib HTTP transport yielding bounded chunks (O(chunk_size) RAM)."""
+    req = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        body = exc.read()
+        return int(exc.code), resp_headers, iter((body,) if body else ())
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise StorageTransientError(
+            f"HTTP {method} {redact_uri(url)} transport failure: {exc}"
+        ) from exc
+
+    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    status = int(resp.status)
+
+    def _chunks() -> Iterator[bytes]:
+        try:
+            while True:
+                chunk = resp.read(DEFAULT_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            resp.close()
+
+    return status, resp_headers, _chunks()
 
 
 def urllib_transport(
@@ -520,19 +568,90 @@ def _split_bucket_key(ref: StorageRef) -> tuple[str, str]:
     return bucket, key
 
 
-def _atomic_write_file(dest: Path, payload: bytes) -> None:
+def _write_stream_atomic(
+    chunks: Iterator[bytes],
+    dest: Path,
+    *,
+    expected_digest: Optional[str] = None,
+    label: str = "object",
+) -> tuple[int, str]:
+    """Stream ``chunks`` to a temp file, verify SHA-256, and atomically replace ``dest``."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".runplz-obj-", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
+    hasher = hashlib.sha256()
+    total = 0
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(payload)
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                hasher.update(chunk)
+                f.write(chunk)
+                total += len(chunk)
             f.flush()
             os.fsync(f.fileno())
+        actual_digest = f"sha256:{hasher.hexdigest()}"
+        if expected_digest is not None:
+            verify_digest_value(expected_digest, actual_digest, label=label)
         os.replace(tmp_path, dest)
+        return total, actual_digest
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _iter_reader_chunks(
+    reader: BinaryIO, chunk_size: int = DEFAULT_STREAM_CHUNK_BYTES
+) -> Iterator[bytes]:
+    while True:
+        chunk = reader.read(chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _inspect_upload_source(
+    data: Union[bytes, bytearray, Path, BinaryIO],
+) -> tuple[int, str, Callable[[], BinaryIO], bool]:
+    """Return ``(size, sha256_digest, open_reader, owns_reader)`` without buffering files in RAM."""
+    if isinstance(data, Path):
+        size = data.stat().st_size
+        digest = compute_sha256_file(data)
+        return size, digest, lambda: data.open("rb"), True
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+        return len(raw), compute_sha256_bytes(raw), lambda: io.BytesIO(raw), True
+    seekable = False
+    try:
+        seekable = bool(data.seekable())
+    except Exception:
+        seekable = False
+    if seekable:
+        start_pos = data.tell()
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = data.read(DEFAULT_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+        data.seek(start_pos)
+        return total, f"sha256:{hasher.hexdigest()}", lambda: data, False
+    raw = read_payload_bytes(data)
+    return len(raw), compute_sha256_bytes(raw), lambda: io.BytesIO(raw), True
+
+
+def _effective_part_size(total_size: int, part_size: int) -> int:
+    min_for_limit = (total_size + _S3_MAX_PARTS - 1) // _S3_MAX_PARTS
+    return max(part_size, min_for_limit)
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    )
 
 
 def _resolve_s3_credentials(
@@ -649,14 +768,22 @@ class S3CompatibleProvider(StorageProvider):
         name: str = "s3",
         schemes: tuple[str, ...] = ("s3",),
         transport: Optional[TransportFn] = None,
+        stream_transport: Optional[StreamTransportFn] = None,
         metadata_transport: Optional[TransportFn] = None,
         capabilities: Optional[ProviderCapabilities] = None,
+        multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
+        multipart_part_size: int = DEFAULT_MULTIPART_PART_SIZE_BYTES,
     ):
         self.name = name
         self.schemes = schemes
         self._transport = transport or urllib_transport
+        self._stream_transport = stream_transport or (
+            urllib_stream_transport if transport is None else None
+        )
         self._metadata_transport = metadata_transport
         self._caps = capabilities or self._default_caps(name)
+        self._multipart_threshold = max(1, int(multipart_threshold))
+        self._multipart_part_size = max(1, int(multipart_part_size))
 
     @staticmethod
     def _default_caps(name: str) -> ProviderCapabilities:
@@ -761,7 +888,7 @@ class S3CompatibleProvider(StorageProvider):
         url = urllib.parse.urlunsplit((parsed.scheme, host, path, qstr, ""))
         return url, region
 
-    def _request(
+    def _signed_headers(
         self,
         method: str,
         url: str,
@@ -771,7 +898,7 @@ class S3CompatibleProvider(StorageProvider):
         profile: Optional[StorageProfile],
         headers: Optional[dict[str, str]] = None,
         body: Optional[bytes] = None,
-    ) -> HttpResponse:
+    ) -> dict[str, str]:
         req_headers = dict(headers or {})
         creds = _resolve_s3_credentials(
             scheme, profile, metadata_transport=self._metadata_transport
@@ -790,6 +917,22 @@ class S3CompatibleProvider(StorageProvider):
                 service="s3",
                 session_token=tok,
             )
+        return req_headers
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        scheme: str,
+        region: str,
+        profile: Optional[StorageProfile],
+        headers: Optional[dict[str, str]] = None,
+        body: Optional[bytes] = None,
+    ) -> HttpResponse:
+        req_headers = self._signed_headers(
+            method, url, scheme=scheme, region=region, profile=profile, headers=headers, body=body
+        )
         return self._transport(method, url, req_headers, body, _HTTP_TIMEOUT_S)
 
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
@@ -936,20 +1079,193 @@ class S3CompatibleProvider(StorageProvider):
             raise StorageConflictError(
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
-        with self.open_read(ref, profile=profile) as reader:
-            payload = reader.read()
-        actual = compute_sha256_bytes(payload)
-        if verify_digest and ref.digest is not None:
-            verify_digest_value(ref.digest, actual, label=ref.uri)
-        _atomic_write_file(dest_resolved, payload)
+        expected = ref.digest if verify_digest else None
+        if self._stream_transport is not None:
+            query = {"versionId": ref.version} if ref.version else None
+            url, region = self._object_url(ref, profile, query=query)
+            req_headers = self._signed_headers(
+                "GET", url, scheme=ref.scheme, region=region, profile=profile
+            )
+            status, resp_headers, chunk_iter = self._stream_transport(
+                "GET", url, req_headers, _HTTP_TIMEOUT_S
+            )
+            if not (200 <= status < 300):
+                err_body = b"".join(chunk_iter)
+                _raise_for_http_status(
+                    HttpResponse(status=status, headers=resp_headers, body=err_body),
+                    method="GET",
+                    url=url,
+                )
+            bytes_written, actual = _write_stream_atomic(
+                chunk_iter, dest_resolved, expected_digest=expected, label=ref.uri
+            )
+        else:
+            with self.open_read(ref, profile=profile) as reader:
+                bytes_written, actual = _write_stream_atomic(
+                    _iter_reader_chunks(reader),
+                    dest_resolved,
+                    expected_digest=expected,
+                    label=ref.uri,
+                )
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=len(payload),
+            bytes_written=bytes_written,
             digest=actual,
             version=ref.version,
             skipped=False,
         )
+
+    def _put_multipart(
+        self,
+        ref: StorageRef,
+        *,
+        total_size: int,
+        actual_digest: str,
+        open_reader: Callable[[], BinaryIO],
+        owns_reader: bool,
+        overwrite: bool,
+        if_match: Optional[str],
+        if_none_match: bool,
+        profile: Optional[StorageProfile],
+    ) -> ObjectInfo:
+        part_size = _effective_part_size(total_size, self._multipart_part_size)
+        init_url, region = self._object_url(ref, profile, query={"uploads": ""})
+        init_resp = self._request(
+            "POST",
+            init_url,
+            scheme=ref.scheme,
+            region=region,
+            profile=profile,
+            headers={"x-amz-meta-runplz-sha256": actual_digest},
+            body=b"",
+        )
+        _raise_for_http_status(init_resp, method="POST", url=init_url)
+        root = ET.fromstring(init_resp.body)
+        upload_id: Optional[str] = None
+        for elem in root.iter():
+            if elem.tag.split("}")[-1] == "UploadId" and elem.text:
+                upload_id = elem.text.strip()
+                break
+        if not upload_id:
+            raise StorageConfigError(
+                f"CreateMultipartUpload response missing UploadId for {ref.uri}."
+            )
+
+        uploaded_parts: list[tuple[int, str]] = []
+        reader = open_reader()
+        try:
+            part_num = 1
+            while True:
+                chunk = reader.read(part_size)
+                if not chunk:
+                    break
+                part_url, _ = self._object_url(
+                    ref,
+                    profile,
+                    query={"partNumber": str(part_num), "uploadId": upload_id},
+                )
+                last_exc: Optional[Exception] = None
+                part_resp: Optional[HttpResponse] = None
+                for _ in range(_PART_UPLOAD_RETRIES):
+                    try:
+                        resp = self._request(
+                            "PUT",
+                            part_url,
+                            scheme=ref.scheme,
+                            region=region,
+                            profile=profile,
+                            headers={"Content-Length": str(len(chunk))},
+                            body=chunk,
+                        )
+                        if resp.status in _TRANSIENT_STATUSES:
+                            last_exc = StorageTransientError(
+                                f"Transient error uploading part {part_num}: HTTP {resp.status}"
+                            )
+                            continue
+                        _raise_for_http_status(resp, method="PUT", url=part_url)
+                        part_resp = resp
+                        break
+                    except StorageTransientError as exc:
+                        last_exc = exc
+                if part_resp is None:
+                    assert last_exc is not None
+                    raise last_exc
+                etag = (part_resp.header("etag") or f'"part-{part_num}"').strip('"')
+                uploaded_parts.append((part_num, etag))
+                part_num += 1
+
+            parts_xml = "".join(
+                f"<Part><PartNumber>{num}</PartNumber>"
+                f"<ETag>&quot;{_xml_escape(et)}&quot;</ETag></Part>"
+                for num, et in uploaded_parts
+            )
+            complete_body = (
+                f"<CompleteMultipartUpload>{parts_xml}</CompleteMultipartUpload>".encode("utf-8")
+            )
+            comp_url, _ = self._object_url(ref, profile, query={"uploadId": upload_id})
+            comp_headers: dict[str, str] = {
+                "Content-Type": "application/xml",
+                "Content-Length": str(len(complete_body)),
+            }
+            if if_none_match or not overwrite:
+                comp_headers["If-None-Match"] = "*"
+            if if_match is not None:
+                comp_headers["If-Match"] = if_match
+            comp_resp = self._request(
+                "POST",
+                comp_url,
+                scheme=ref.scheme,
+                region=region,
+                profile=profile,
+                headers=comp_headers,
+                body=complete_body,
+            )
+            _raise_for_http_status(comp_resp, method="POST", url=comp_url)
+            version = comp_resp.header("x-amz-version-id")
+            final_etag = (comp_resp.header("etag") or "").strip('"') or None
+            if not final_etag and comp_resp.body:
+                try:
+                    comp_root = ET.fromstring(comp_resp.body)
+                    for elem in comp_root.iter():
+                        if elem.tag.split("}")[-1] == "ETag" and elem.text:
+                            final_etag = elem.text.strip().strip('"')
+                            break
+                except ET.ParseError:
+                    pass
+            return ObjectInfo(
+                ref=StorageRef(
+                    scheme=ref.scheme,
+                    location=ref.location,
+                    provider=self.name,
+                    profile=ref.profile,
+                    kind="file",
+                    version=version,
+                    digest=actual_digest,
+                ),
+                size=total_size,
+                is_dir=False,
+                version=version,
+                digest=actual_digest,
+                etag=final_etag,
+            )
+        except Exception:
+            try:
+                abort_url, _ = self._object_url(ref, profile, query={"uploadId": upload_id})
+                self._request(
+                    "DELETE",
+                    abort_url,
+                    scheme=ref.scheme,
+                    region=region,
+                    profile=profile,
+                    body=b"",
+                )
+            except Exception:
+                pass
+            raise
+        finally:
+            if owns_reader:
+                reader.close()
 
     def put(
         self,
@@ -962,10 +1278,27 @@ class S3CompatibleProvider(StorageProvider):
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
-        payload = read_payload_bytes(data)
-        actual_digest = compute_sha256_bytes(payload)
+        total_size, actual_digest, open_reader, owns_reader = _inspect_upload_source(data)
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=ref.uri)
+        if total_size > self._multipart_threshold:
+            return self._put_multipart(
+                ref,
+                total_size=total_size,
+                actual_digest=actual_digest,
+                open_reader=open_reader,
+                owns_reader=owns_reader,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                profile=profile,
+            )
+        reader = open_reader()
+        try:
+            payload = reader.read()
+        finally:
+            if owns_reader:
+                reader.close()
         url, region = self._object_url(ref, profile)
         headers: dict[str, str] = {
             "Content-Length": str(len(payload)),
@@ -1098,10 +1431,18 @@ class GCSProvider(StorageProvider):
         self,
         *,
         transport: Optional[TransportFn] = None,
+        stream_transport: Optional[StreamTransportFn] = None,
         metadata_transport: Optional[TransportFn] = None,
+        multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
+        multipart_part_size: int = DEFAULT_MULTIPART_PART_SIZE_BYTES,
     ):
         self._transport = transport or urllib_transport
+        self._stream_transport = stream_transport or (
+            urllib_stream_transport if transport is None else None
+        )
         self._metadata_transport = metadata_transport
+        self._multipart_threshold = max(1, int(multipart_threshold))
+        self._multipart_part_size = max(1, int(multipart_part_size))
 
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -1283,19 +1624,165 @@ class GCSProvider(StorageProvider):
             raise StorageConflictError(
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
-        with self.open_read(ref, profile=profile) as reader:
-            payload = reader.read()
-        actual = compute_sha256_bytes(payload)
-        if verify_digest and ref.digest is not None:
-            verify_digest_value(ref.digest, actual, label=ref.uri)
-        _atomic_write_file(dest_resolved, payload)
+        expected = ref.digest if verify_digest else None
+        if self._stream_transport is not None:
+            bucket, key = _split_bucket_key(ref)
+            encoded_key = urllib.parse.quote(key, safe="")
+            params: dict[str, str] = {"alt": "media"}
+            if ref.version:
+                params["generation"] = ref.version
+            url = (
+                f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}"
+                f"?{urllib.parse.urlencode(sorted(params.items()))}"
+            )
+            req_headers: dict[str, str] = {}
+            token = _resolve_gcs_token(profile, metadata_transport=self._metadata_transport)
+            if token is not None:
+                req_headers["Authorization"] = f"Bearer {token}"
+            status, resp_headers, chunk_iter = self._stream_transport(
+                "GET", url, req_headers, _HTTP_TIMEOUT_S
+            )
+            if not (200 <= status < 300):
+                err_body = b"".join(chunk_iter)
+                _raise_for_http_status(
+                    HttpResponse(status=status, headers=resp_headers, body=err_body),
+                    method="GET",
+                    url=url,
+                )
+            bytes_written, actual = _write_stream_atomic(
+                chunk_iter, dest_resolved, expected_digest=expected, label=ref.uri
+            )
+        else:
+            with self.open_read(ref, profile=profile) as reader:
+                bytes_written, actual = _write_stream_atomic(
+                    _iter_reader_chunks(reader),
+                    dest_resolved,
+                    expected_digest=expected,
+                    label=ref.uri,
+                )
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=len(payload),
+            bytes_written=bytes_written,
             digest=actual,
             version=ref.version,
             skipped=False,
+        )
+
+    def _put_resumable(
+        self,
+        ref: StorageRef,
+        *,
+        total_size: int,
+        actual_digest: str,
+        open_reader: Callable[[], BinaryIO],
+        owns_reader: bool,
+        overwrite: bool,
+        if_match: Optional[str],
+        if_none_match: bool,
+        profile: Optional[StorageProfile],
+    ) -> ObjectInfo:
+        bucket, key = _split_bucket_key(ref)
+        params: dict[str, str] = {"uploadType": "resumable", "name": key}
+        if if_none_match or not overwrite:
+            params["ifGenerationMatch"] = "0"
+        elif if_match is not None:
+            params["ifGenerationMatch"] = if_match
+        init_url = (
+            f"{self._endpoint(profile)}/upload/storage/v1/b/{bucket}/o"
+            f"?{urllib.parse.urlencode(sorted(params.items()))}"
+        )
+        meta_body = json.dumps({"metadata": {"runplz-sha256": actual_digest}}).encode("utf-8")
+        init_headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "Content-Length": str(len(meta_body)),
+            "X-Upload-Content-Type": "application/octet-stream",
+            "X-Upload-Content-Length": str(total_size),
+        }
+        init_resp = self._request(
+            "POST", init_url, profile=profile, headers=init_headers, body=meta_body
+        )
+        _raise_for_http_status(init_resp, method="POST", url=init_url)
+        session_uri = init_resp.header("location")
+        if not session_uri:
+            raise StorageConfigError(
+                f"GCS resumable upload initiation missing Location header for {ref.uri}."
+            )
+
+        chunk_size = self._multipart_part_size
+        reader = open_reader()
+        final_resp: Optional[HttpResponse] = None
+        try:
+            offset = 0
+            while offset < total_size:
+                chunk = reader.read(chunk_size)
+                if not chunk:
+                    break
+                end = offset + len(chunk) - 1
+                is_final = (offset + len(chunk)) >= total_size
+                put_headers = {
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                }
+                last_exc: Optional[Exception] = None
+                resp: Optional[HttpResponse] = None
+                for _ in range(_PART_UPLOAD_RETRIES):
+                    try:
+                        cand = self._request(
+                            "PUT",
+                            session_uri,
+                            profile=profile,
+                            headers=put_headers,
+                            body=chunk,
+                        )
+                        if cand.status in _TRANSIENT_STATUSES:
+                            last_exc = StorageTransientError(
+                                f"Transient error uploading GCS chunk at {offset}: "
+                                f"HTTP {cand.status}"
+                            )
+                            continue
+                        if not is_final and cand.status == 308:
+                            resp = cand
+                            break
+                        _raise_for_http_status(cand, method="PUT", url=session_uri)
+                        resp = cand
+                        break
+                    except StorageTransientError as exc:
+                        last_exc = exc
+                if resp is None:
+                    assert last_exc is not None
+                    raise last_exc
+                final_resp = resp
+                offset += len(chunk)
+        except Exception:
+            try:
+                self._request("DELETE", session_uri, profile=profile, body=b"")
+            except Exception:
+                pass
+            raise
+        finally:
+            if owns_reader:
+                reader.close()
+
+        obj = (
+            json.loads(final_resp.body.decode("utf-8")) if (final_resp and final_resp.body) else {}
+        )
+        gen = str(obj.get("generation") or "") or None
+        return ObjectInfo(
+            ref=StorageRef(
+                scheme="gs",
+                location=ref.location,
+                provider=self.name,
+                profile=ref.profile,
+                kind="file",
+                version=gen,
+                digest=actual_digest,
+            ),
+            size=total_size,
+            is_dir=False,
+            version=gen,
+            digest=actual_digest,
+            etag=obj.get("etag"),
         )
 
     def put(
@@ -1309,10 +1796,27 @@ class GCSProvider(StorageProvider):
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
-        payload = read_payload_bytes(data)
-        actual_digest = compute_sha256_bytes(payload)
+        total_size, actual_digest, open_reader, owns_reader = _inspect_upload_source(data)
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=ref.uri)
+        if total_size > self._multipart_threshold:
+            return self._put_resumable(
+                ref,
+                total_size=total_size,
+                actual_digest=actual_digest,
+                open_reader=open_reader,
+                owns_reader=owns_reader,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                profile=profile,
+            )
+        reader = open_reader()
+        try:
+            payload = reader.read()
+        finally:
+            if owns_reader:
+                reader.close()
         bucket, key = _split_bucket_key(ref)
         params: dict[str, str] = {"uploadType": "media", "name": key}
         if if_none_match or not overwrite:
