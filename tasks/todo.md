@@ -22,4 +22,4 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#245](https://github.com/pirl-unc/runplz/issues/245): Optional `obstore` runtime acceleration and concurrent multipart/publication uploads.
 - [x] [#246](https://github.com/pirl-unc/runplz/issues/246): HPC Slurm batch scheduler backend with rootless Apptainer/Singularity runtime.
 - [x] [#252](https://github.com/pirl-unc/runplz/issues/252): Colab `--detach` and `status`/`tail`/`kill`/`collect` lifecycle parity.
-- [ ] [#253](https://github.com/pirl-unc/runplz/issues/253): Colab Google Drive and cloud FUSE (`rclone`/`gcsfuse`) mount support.
+- [x] [#253](https://github.com/pirl-unc/runplz/issues/253): Colab Google Drive and cloud FUSE (`rclone`/`gcsfuse`) mount support.

@@ -430,6 +430,7 @@ def _register_builtin_providers() -> None:
     register_provider(LocalStorageProvider(), replace=True)
     register_provider(NativeVolumeProvider("volume", ("volume",)), replace=True)
     register_provider(NativeVolumeProvider("modal", ("modal",)), replace=True)
+    register_provider(NativeVolumeProvider("drive", ("drive",)), replace=True)
     register_provider(FakeStorageProvider(name="memory", schemes=("memory",)), replace=True)
     register_provider(S3CompatibleProvider(name="s3", schemes=("s3",)), replace=True)
     register_provider(S3CompatibleProvider(name="r2", schemes=("r2",)), replace=True)

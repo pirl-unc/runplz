@@ -36,12 +36,16 @@ def test_capability_table_covers_every_registered_backend():
     )
     assert "modal" not in BACKEND_VOLUME_CAPABILITIES["modal"].readonly_enforced_schemes
     assert "s3" in BACKEND_VOLUME_CAPABILITIES["modal"].readonly_enforced_schemes
-    for backend in ("brev", "gcp", "aws", "colab"):
+    for backend in ("brev", "gcp", "aws"):
         caps = BACKEND_VOLUME_CAPABILITIES[backend]
         assert caps.native_shorthand is False
         assert caps.native_schemes == ()
         assert caps.supports_stage is True
         assert caps.supports_publish is True
+    colab_caps = BACKEND_VOLUME_CAPABILITIES["colab"]
+    assert "drive" in colab_caps.native_schemes
+    assert "s3" in colab_caps.native_schemes
+    assert "s3" in colab_caps.readonly_enforced_schemes
     ssh_caps = BACKEND_VOLUME_CAPABILITIES["ssh"]
     assert ssh_caps.native_shorthand is False
     assert ssh_caps.native_schemes == ("shared", "cluster", "worker")
