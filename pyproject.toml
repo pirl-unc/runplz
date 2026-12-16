@@ -33,6 +33,10 @@ requires-python = ">=3.10"
 dependencies = ["modal>=1.1,<2"]
 
 [project.optional-dependencies]
+obstore = [
+    # Optional Rust object_store accelerator (zero transitive Python deps, Python 3.11+).
+    "obstore>=0.7,<1",
+]
 dev = [
     "pytest",
     "pytest-cov",
