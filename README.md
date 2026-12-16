@@ -350,7 +350,7 @@ internal that can move in a patch release.
 |---|---|
 | `runplz` | Re-exports everything below that a job script needs: `App`, `Function`, `ShardResult`, `MapError`, `Image`, `ImageOp`, `storage`, and the seven backend configs. The only import most scripts need. |
 | `runplz.app` | `App`, `Function`, `ShardResult`, `MapError`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
-| `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`. |
+| `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`. |
 | `runplz.image` | `Image` and the `ImageOp` DSL. |
 | `runplz.cli` | The `runplz` console script (`main`). Also reachable as `python -m runplz.cli`. |
 | `runplz.runs` | The `tail` / `status` / `kill` verbs, plus the reader for the `run.json` manifest that `rsync_down` leaves in your outputs dir. |
@@ -359,7 +359,7 @@ internal that can move in a patch release.
 | `runplz.backends.listing` | The shape of a listed job and the scope a backend needs to produce one: `JobRecord`, `ScopeField`, `ListingSpec`, `MissingScope`, `InvalidScope`, `ListingUnsupported`. |
 | `runplz.backends.ssh_common` | The shared layer every ssh-reachable backend runs on: `dispatch_to_target`, `run_on_provisioned_vm`, and the individual pipeline stages. |
 | `runplz.backends.provisioning` | Retry policy, GPU shape tables, instance naming, and teardown shared by the cloud drivers. |
-| `runplz.backends.local`, `runplz.backends.ssh`, `runplz.backends.brev`, `runplz.backends.modal`, `runplz.backends.gcp`, `runplz.backends.aws`, `runplz.backends.colab`, `runplz.backends.cloudflare` | The backend drivers. Each exports `run` and — where the backend declares a `ListingSpec` — `list_jobs`, returning `JobRecord`s. The contract `registry.load()` calls. Normally reached through the CLI or `App.bind()`, not imported directly. |
+| `runplz.backends.local`, `runplz.backends.ssh`, `runplz.backends.brev`, `runplz.backends.modal`, `runplz.backends.gcp`, `runplz.backends.aws`, `runplz.backends.colab`, `runplz.backends.cloudflare`, `runplz.backends.slurm` | The backend drivers. Each exports `run` and — where the backend declares a `ListingSpec` — `list_jobs`, returning `JobRecord`s. The contract `registry.load()` calls. Normally reached through the CLI or `App.bind()`, not imported directly. |
 | `runplz.backends.docker` | Container labels and `docker ps` parsing, shared by the local and ssh backends. |
 | `runplz.backends.modal_runs` | Detached Modal receipts (`prepare_run`, `record_launch`), bounded `status`, and later artifact `collect`. |
 | `runplz.backends.cloudflare_runs` | Detached Cloudflare receipts (`prepare_run`, `record_launch`, `read_receipt`), `status`, `tail`, `kill`, and R2 `collect`. |

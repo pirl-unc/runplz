@@ -1,0 +1,896 @@
+"""HPC Slurm batch scheduler backend with rootless Apptainer/Singularity runtime (#246).
+
+Submits ``@app.function`` jobs via ``sbatch`` (either directly on a Slurm login
+node or remotely over SSH with ``--host`` / ``SlurmConfig(host=...)``), executes
+inside rootless Apptainer/Singularity (or Docker / bare host Python), and
+supports both attached streaming runs and detached ``ps`` / ``status`` / ``tail``
+/ ``kill`` / ``collect`` lifecycles.
+"""
+
+from __future__ import annotations
+
+__all__ = [
+    "run",
+    "list_jobs",
+    "status",
+    "tail",
+    "kill",
+    "collect",
+    "render_sbatch_script",
+    "parse_squeue_rows",
+    "format_slurm_time",
+    "resolve_gres",
+]
+
+import fnmatch
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import Any, Optional, Sequence
+
+from runplz.backends.listing import JobRecord
+from runplz.backends.ssh_common import (
+    REMOTE_META_DIRNAME,
+    SshOptions,
+    rsync_transport_flags,
+    ssh_cmd_opts,
+)
+from runplz.config import SlurmConfig
+from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
+from runplz.storage.collection import (
+    CollectionEntry,
+    build_collection_filter,
+    preflight_collection,
+)
+from runplz.storage.runtime import (
+    build_bootstrap_env,
+    function_outputs,
+    function_secrets,
+    function_volumes,
+    resolve_host_bind_mount,
+    resolve_runtime_secrets,
+    validate_outputs,
+)
+from runplz.storage.volumes import resolve_volumes
+
+_JOB_NAME_PREFIX = "runplz-"
+_DEFAULT_SLURM_EXCLUDES = (
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".runplz",
+)
+_TERMINAL_STATES = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
+)
+_ACTIVE_SQUEUE_STATES = frozenset({"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED"})
+_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+
+
+def _slug(name: str) -> str:
+    return _SLUG_RE.sub("-", name).strip("-") or "job"
+
+
+def format_slurm_time(timeout_seconds: int) -> str:
+    """Format a timeout in seconds into Slurm ``D-HH:MM:SS`` or ``HH:MM:SS``."""
+    secs = max(60, int(timeout_seconds))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if days > 0:
+        return f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def resolve_gres(function: Any, config: SlurmConfig) -> Optional[str]:
+    """Derive a Slurm ``--gres`` specification from ``SlurmConfig`` or ``function.gpu``."""
+    if config.gres:
+        return config.gres
+    gpu = getattr(function, "gpu", None)
+    if not gpu:
+        return None
+    count = max(1, int(getattr(function, "num_gpus", 1) or 1))
+    gpu_name = gpu[0] if isinstance(gpu, (list, tuple)) else str(gpu)
+    norm = gpu_name.strip().lower()
+    if not norm or norm == "any":
+        return f"gpu:{count}"
+    clean = re.sub(r"[^a-z0-9_]+", "", norm)
+    return f"gpu:{clean}:{count}" if clean else f"gpu:{count}"
+
+
+def _ssh_options(config: SlurmConfig) -> SshOptions:
+    return SshOptions(identity_file=config.ssh_key_path, port=config.port)
+
+
+def _exec_cluster(
+    argv: Sequence[str],
+    *,
+    host: Optional[str],
+    ssh_opts: Optional[SshOptions] = None,
+    input_text: Optional[str] = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    if host:
+        cmd = ["ssh", *ssh_cmd_opts(ssh_opts or SshOptions()), host, shlex.join(argv)]
+    else:
+        cmd = list(argv)
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _container_image_uri(function: Any, config: SlurmConfig) -> str:
+    if config.image_uri:
+        return config.image_uri
+    base = getattr(getattr(function, "image", None), "base", None) or "python:3.11-slim"
+    if config.runtime in ("apptainer", "singularity"):
+        if "://" in base or base.endswith(".sif") or base.startswith("/"):
+            return base
+        return f"docker://{base}"
+    return base
+
+
+def _format_env_exports(env: dict[str, str]) -> list[str]:
+    return [f"export {k}={shlex.quote(str(v))}" for k, v in sorted(env.items())]
+
+
+def render_sbatch_script(
+    *,
+    job_name: str,
+    run_dir: str,
+    repo_dir: str,
+    out_dir: str,
+    log_path: str,
+    script_rel: str,
+    function: Any,
+    config: SlurmConfig,
+    env: dict[str, str],
+    secret_names: Sequence[str] = (),
+    secrets_file: Optional[str] = None,
+    volume_binds: Sequence[tuple[str, str, bool]] = (),
+) -> str:
+    """Render a self-contained Slurm ``sbatch`` submission script.
+
+    Secret values are NEVER embedded in the script; when ``secret_names`` is
+    non-empty, the script sources ``secrets_file`` (0600) and scrubs it on
+    ``EXIT`` via a shell trap.
+    """
+    gres = resolve_gres(function, config)
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --output={log_path}",
+        f"#SBATCH --error={log_path}",
+        f"#SBATCH --time={format_slurm_time(getattr(function, 'timeout', 3600))}",
+    ]
+    if config.partition:
+        lines.append(f"#SBATCH --partition={config.partition}")
+    if config.account:
+        lines.append(f"#SBATCH --account={config.account}")
+    if config.qos:
+        lines.append(f"#SBATCH --qos={config.qos}")
+    min_cpu = getattr(function, "min_cpu", None)
+    if min_cpu is not None:
+        lines.append(f"#SBATCH --cpus-per-task={max(1, math.ceil(float(min_cpu)))}")
+    min_mem = getattr(function, "min_memory", None)
+    if min_mem is not None:
+        lines.append(f"#SBATCH --mem={max(1, math.ceil(float(min_mem) * 1024))}M")
+    if gres:
+        lines.append(f"#SBATCH --gres={gres}")
+    for extra in config.extra_sbatch_args:
+        lines.append(f"#SBATCH {extra}")
+
+    lines.append("")
+    if secrets_file:
+        q_sec = shlex.quote(secrets_file)
+        lines.append(f"_RUNPLZ_SECRETS_FILE={q_sec}")
+        lines.append("trap 'rm -f \"$_RUNPLZ_SECRETS_FILE\"' EXIT")
+        lines.append('if [ -f "$_RUNPLZ_SECRETS_FILE" ]; then')
+        lines.append("  set -a")
+        lines.append('  source "$_RUNPLZ_SECRETS_FILE"')
+        lines.append("  set +a")
+        lines.append("fi")
+
+    runtime = config.runtime
+    if runtime in ("apptainer", "singularity", "docker"):
+        container_script = str(PurePosixPath("/workspace") / script_rel)
+        container_out = "/out"
+    else:
+        container_script = str(PurePosixPath(repo_dir) / script_rel)
+        container_out = out_dir
+
+    run_env = dict(env)
+    run_env["RUNPLZ_SCRIPT"] = container_script
+    run_env["RUNPLZ_OUT"] = container_out
+    lines.extend(_format_env_exports(run_env))
+    lines.append("")
+    lines.append(f"mkdir -p {shlex.quote(out_dir)}")
+
+    bootstrap_cmd = "python3 -m runplz._bootstrap"
+    if runtime in ("apptainer", "singularity"):
+        image_uri = _container_image_uri(function, config)
+        parts = [runtime, "exec"]
+        if gres:
+            parts.append("--nv")
+        parts.extend(["--pwd", "/workspace"])
+        binds = [f"{repo_dir}:/workspace", f"{out_dir}:/out"]
+        for host_path, target_path, readonly in volume_binds:
+            spec = f"{host_path}:{target_path}:ro" if readonly else f"{host_path}:{target_path}"
+            binds.append(spec)
+        for extra_bind in config.bind_paths:
+            binds.append(extra_bind)
+        for b in binds:
+            parts.extend(["--bind", b])
+        parts.append(image_uri)
+        lines.append(f"{shlex.join(parts)} {bootstrap_cmd}")
+    elif runtime == "docker":
+        image_uri = _container_image_uri(function, config)
+        parts = ["docker", "run", "--rm"]
+        if gres:
+            parts.extend(["--gpus", "all"])
+        parts.extend(["-w", "/workspace", "-v", f"{repo_dir}:/workspace", "-v", f"{out_dir}:/out"])
+        for host_path, target_path, readonly in volume_binds:
+            spec = f"{host_path}:{target_path}:ro" if readonly else f"{host_path}:{target_path}"
+            parts.extend(["-v", spec])
+        for extra_bind in config.bind_paths:
+            parts.extend(["-v", extra_bind])
+        for key in sorted(set(run_env) | set(secret_names)):
+            parts.extend(["-e", key])
+        parts.append(image_uri)
+        lines.append(f"{shlex.join(parts)} {bootstrap_cmd}")
+    else:
+        lines.append(f"cd {shlex.quote(repo_dir)}")
+        lines.append(bootstrap_cmd)
+
+    return "\n".join(lines) + "\n"
+
+
+def _is_excluded(rel_posix: str, patterns: Sequence[str]) -> bool:
+    parts = PurePosixPath(rel_posix).parts
+    for pat in patterns:
+        norm = pat.rstrip("/")
+        if fnmatch.fnmatch(rel_posix, norm) or fnmatch.fnmatch(rel_posix, f"{norm}/*"):
+            return True
+        if any(fnmatch.fnmatch(part, norm) for part in parts):
+            return True
+    return False
+
+
+def _stage_repo_local(repo_root: Path, dest_repo: Path, excludes: Sequence[str]) -> None:
+    dest_repo.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(repo_root):
+        rel_root = Path(root).relative_to(repo_root)
+        kept_dirs = []
+        for d in dirs:
+            rel_d = (rel_root / d).as_posix() if str(rel_root) != "." else d
+            if not _is_excluded(rel_d, excludes):
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for fname in files:
+            rel_f = (rel_root / fname).as_posix() if str(rel_root) != "." else fname
+            if _is_excluded(rel_f, excludes):
+                continue
+            src = Path(root) / fname
+            dst = dest_repo / rel_f
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+
+def _stage_repo_ssh(
+    repo_root: Path,
+    *,
+    host: str,
+    remote_repo: str,
+    excludes: Sequence[str],
+    ssh_opts: SshOptions,
+) -> None:
+    cmd = ["rsync", "-az", *rsync_transport_flags(ssh_opts)]
+    for pat in excludes:
+        cmd.extend(["--exclude", pat])
+    cmd.extend([f"{str(repo_root).rstrip('/')}/", f"{host}:{remote_repo}/"])
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def _write_cluster_file(
+    path: str,
+    content: str,
+    *,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+    mode: int = 0o644,
+) -> None:
+    if host:
+        mode_oct = format(mode, "o")
+        script = (
+            f"mkdir -p {shlex.quote(str(PurePosixPath(path).parent))} && "
+            f"umask 077 && cat > {shlex.quote(path)} && chmod {mode_oct} {shlex.quote(path)}"
+        )
+        _exec_cluster(["bash", "-c", script], host=host, ssh_opts=ssh_opts, input_text=content)
+    else:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        os.chmod(p, mode)
+
+
+def _read_cluster_log_chunk(
+    log_path: str,
+    *,
+    offset: int,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+) -> tuple[str, int]:
+    if host:
+        q_log = shlex.quote(log_path)
+        r = _exec_cluster(
+            ["bash", "-c", f"if [ -f {q_log} ]; then tail -c +{offset + 1} {q_log}; fi"],
+            host=host,
+            ssh_opts=ssh_opts,
+            check=False,
+        )
+        chunk = r.stdout or ""
+        return chunk, offset + len(chunk.encode("utf-8"))
+    p = Path(log_path)
+    if not p.is_file():
+        return "", offset
+    data = p.read_bytes()
+    if offset >= len(data):
+        return "", offset
+    new_bytes = data[offset:]
+    return new_bytes.decode("utf-8", errors="replace"), len(data)
+
+
+def _query_squeue_state(
+    job_id: str,
+    *,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+) -> Optional[str]:
+    r = _exec_cluster(
+        ["squeue", "-h", "-j", job_id, "-o", "%T"],
+        host=host,
+        ssh_opts=ssh_opts,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    line = (r.stdout or "").strip().splitlines()
+    return line[0].strip().upper() if line and line[0].strip() else None
+
+
+def _query_sacct_result(
+    job_id: str,
+    *,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+) -> tuple[str, int]:
+    r = _exec_cluster(
+        ["sacct", "-j", job_id, "-n", "-X", "-P", "-o", "State,ExitCode"],
+        host=host,
+        ssh_opts=ssh_opts,
+        check=False,
+    )
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return "UNKNOWN", 0
+    first = r.stdout.strip().splitlines()[0]
+    parts = first.split("|")
+    state = parts[0].strip().split()[0].upper() if parts else "UNKNOWN"
+    exit_code = 0
+    if len(parts) > 1 and ":" in parts[1]:
+        try:
+            exit_code = int(parts[1].split(":", 1)[0])
+        except ValueError:
+            exit_code = 1
+    return state, exit_code
+
+
+def _sync_outputs_back(
+    remote_out: str,
+    local_out: Path,
+    *,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+    metadata_only: bool = False,
+) -> None:
+    local_out.mkdir(parents=True, exist_ok=True)
+    if host:
+        cmd = ["rsync", "-az", *rsync_transport_flags(ssh_opts)]
+        if metadata_only:
+            cmd.extend(["--include=.runplz/", "--include=.runplz/***", "--exclude=*"])
+        cmd.extend([f"{host}:{remote_out.rstrip('/')}/", f"{str(local_out).rstrip('/')}/"])
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return
+    src_root = Path(remote_out)
+    if not src_root.is_dir():
+        return
+    if metadata_only:
+        src_meta = src_root / REMOTE_META_DIRNAME
+        if src_meta.is_dir():
+            dst_meta = local_out / REMOTE_META_DIRNAME
+            dst_meta.mkdir(parents=True, exist_ok=True)
+            for item in src_meta.rglob("*"):
+                if item.is_file():
+                    rel = item.relative_to(src_meta)
+                    dst = dst_meta / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dst)
+        return
+    for item in src_root.rglob("*"):
+        if item.is_file():
+            rel = item.relative_to(src_root)
+            dst = local_out / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dst)
+
+
+def _write_receipt(outputs_dir: Path, receipt: dict[str, Any]) -> Path:
+    dest = outputs_dir / REMOTE_META_DIRNAME / "run.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def _read_receipt(outputs_dir: Path) -> dict[str, Any]:
+    path = outputs_dir / REMOTE_META_DIRNAME / "run.json"
+    if not path.is_file():
+        raise RuntimeError(f"No Slurm run receipt found at {path}.")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("backend") != "slurm":
+        raise RuntimeError(f"Manifest at {path} is not a Slurm run receipt.")
+    return data
+
+
+def _resolve_work_root(config: SlurmConfig, *, host: Optional[str], ssh_opts: SshOptions) -> str:
+    if config.work_dir:
+        return config.work_dir.rstrip("/")
+    if host:
+        r = _exec_cluster(
+            ["bash", "-c", 'printf "%s" "${SCRATCH:-$HOME}/runplz-slurm"'],
+            host=host,
+            ssh_opts=ssh_opts,
+        )
+        return (r.stdout or "").strip().rstrip("/") or "runplz-slurm"
+    base = os.environ.get("SCRATCH") or str(Path.home())
+    return str(Path(base) / "runplz-slurm")
+
+
+def run(
+    app: Any,
+    function: Any,
+    args: list,
+    kwargs: dict,
+    *,
+    host: Optional[str] = None,
+    outputs_dir: str = "out",
+    detach: Optional[bool] = None,
+    **_,
+) -> Optional[dict[str, Any]]:
+    """Submit and run ``function`` as a Slurm batch job."""
+    config: SlurmConfig = getattr(app, "slurm_config", None) or SlurmConfig()
+    effective_host = host if host is not None else config.host
+    effective_detach = config.detach if detach is None else bool(detach)
+    ssh_opts = _ssh_options(config)
+
+    repo_root = app.require_repo_root(context=f"{function.name}.remote(...)")
+    script_rel = Path(function.module_file).resolve().relative_to(repo_root).as_posix()
+
+    # Validate volumes, outputs, and runtime secrets before submitting.
+    resolved_volumes = resolve_volumes("slurm", function_volumes(function))
+    output_dests = function_outputs(function)
+    validate_outputs(output_dests)
+    secret_names = function_secrets(function)
+    resolved_secrets = resolve_runtime_secrets(secret_names)
+
+    run_id = f"slurm-{_slug(function.name)}-{uuid.uuid4().hex[:8]}"
+    job_name = f"{_JOB_NAME_PREFIX}{_slug(function.name)}-{run_id[-8:]}"
+    work_root = (
+        config.work_dir.rstrip("/")
+        if config.work_dir
+        else (
+            "$SCRATCH/runplz-slurm"
+            if config.dry_run
+            else _resolve_work_root(config, host=effective_host, ssh_opts=ssh_opts)
+        )
+    )
+    run_dir = f"{work_root}/{run_id}"
+    repo_dir = f"{run_dir}/repo"
+    remote_out = f"{run_dir}/out"
+    log_path = f"{run_dir}/slurm.log"
+    sbatch_path = f"{run_dir}/job.sbatch"
+    secrets_file = f"{run_dir}/.runplz-secrets.env" if resolved_secrets else None
+
+    volume_binds: list[tuple[str, str, bool]] = []
+    staged_or_published = []
+    for rv in resolved_volumes:
+        if rv.delivery == "mount":
+            host_mount = resolve_host_bind_mount(rv)
+            volume_binds.append((host_mount, rv.target, rv.access == "ro"))
+        else:
+            staged_or_published.append(rv)
+
+    if config.runtime in ("apptainer", "singularity", "docker"):
+        container_script = str(PurePosixPath("/workspace") / script_rel)
+        container_out = "/out"
+    else:
+        container_script = str(PurePosixPath(repo_dir) / script_rel)
+        container_out = remote_out
+
+    env = build_bootstrap_env(
+        script_path=container_script,
+        function_name=function.name,
+        args=args,
+        kwargs=kwargs,
+        out_path=container_out,
+        user_env=getattr(function, "env", None) or {},
+        run_id=run_id,
+        staged_volumes=staged_or_published,
+        outputs=output_dests,
+    )
+
+    sbatch_script = render_sbatch_script(
+        job_name=job_name,
+        run_dir=run_dir,
+        repo_dir=repo_dir,
+        out_dir=remote_out,
+        log_path=log_path,
+        script_rel=script_rel,
+        function=function,
+        config=config,
+        env=env,
+        secret_names=secret_names,
+        secrets_file=secrets_file,
+        volume_binds=volume_binds,
+    )
+
+    if config.dry_run:
+        print(sbatch_script)
+        return None
+
+    excludes = _DEFAULT_SLURM_EXCLUDES + tuple(DEFAULT_TRANSFER_EXCLUDES) + tuple(config.exclude)
+    if effective_host:
+        _exec_cluster(
+            ["mkdir", "-p", repo_dir, remote_out],
+            host=effective_host,
+            ssh_opts=ssh_opts,
+        )
+        _stage_repo_ssh(
+            repo_root,
+            host=effective_host,
+            remote_repo=repo_dir,
+            excludes=excludes,
+            ssh_opts=ssh_opts,
+        )
+    else:
+        Path(repo_dir).mkdir(parents=True, exist_ok=True)
+        Path(remote_out).mkdir(parents=True, exist_ok=True)
+        _stage_repo_local(repo_root, Path(repo_dir), excludes)
+
+    if secrets_file and resolved_secrets:
+        secrets_body = "\n".join(_format_env_exports(resolved_secrets)) + "\n"
+        _write_cluster_file(
+            secrets_file,
+            secrets_body,
+            host=effective_host,
+            ssh_opts=ssh_opts,
+            mode=0o600,
+        )
+
+    _write_cluster_file(
+        sbatch_path,
+        sbatch_script,
+        host=effective_host,
+        ssh_opts=ssh_opts,
+        mode=0o755,
+    )
+
+    submit = _exec_cluster(
+        ["sbatch", "--parsable", sbatch_path],
+        host=effective_host,
+        ssh_opts=ssh_opts,
+    )
+    raw_job_id = (submit.stdout or "").strip().splitlines()
+    if not raw_job_id or not raw_job_id[0].strip():
+        raise RuntimeError(f"sbatch returned empty job ID (stderr: {submit.stderr.strip()})")
+    slurm_job_id = raw_job_id[0].strip().split(";", 1)[0]
+
+    out_path = Path(outputs_dir).resolve()
+    metadata_only = bool(output_dests)
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "backend": "slurm",
+        "run_id": run_id,
+        "slurm_job_id": slurm_job_id,
+        "job_name": job_name,
+        "function": function.name,
+        "host": effective_host,
+        "ssh_key_path": config.ssh_key_path,
+        "port": config.port,
+        "runtime": config.runtime,
+        "remote_run_dir": run_dir,
+        "remote_out_dir": remote_out,
+        "remote_log_path": log_path,
+        "metadata_only": metadata_only,
+    }
+    _write_receipt(out_path, receipt)
+
+    if effective_detach:
+        print(
+            f"[runplz slurm] submitted job {slurm_job_id} ({run_id}); "
+            f"track with `runplz status {outputs_dir}` and collect with "
+            f"`runplz collect {outputs_dir}`."
+        )
+        return receipt
+
+    offset = 0
+    while True:
+        chunk, offset = _read_cluster_log_chunk(
+            log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts
+        )
+        if chunk:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+        state = _query_squeue_state(slurm_job_id, host=effective_host, ssh_opts=ssh_opts)
+        if state is None or state in _TERMINAL_STATES:
+            break
+        time.sleep(config.poll_interval_s)
+
+    # Final log flush after job leaves the queue.
+    chunk, offset = _read_cluster_log_chunk(
+        log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts
+    )
+    if chunk:
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+
+    final_state, exit_code = _query_sacct_result(
+        slurm_job_id, host=effective_host, ssh_opts=ssh_opts
+    )
+    _sync_outputs_back(
+        remote_out,
+        out_path,
+        host=effective_host,
+        ssh_opts=ssh_opts,
+        metadata_only=metadata_only,
+    )
+    # Re-persist receipt in case rsync didn't contain run.json (we wrote run.json locally).
+    _write_receipt(out_path, receipt)
+
+    if final_state not in ("COMPLETED", "UNKNOWN") or exit_code != 0:
+        raise RuntimeError(
+            f"Slurm job {slurm_job_id} ({run_id}) ended with state={final_state} "
+            f"exit_code={exit_code}."
+        )
+    return None
+
+
+def parse_squeue_rows(
+    stdout: str,
+    *,
+    host: Optional[str] = None,
+) -> list[JobRecord]:
+    """Parse ``squeue -h -o '%i|%j|%T|%P|%M|%r'`` output into :class:`JobRecord`s."""
+    records: list[JobRecord] = []
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw or "|" not in raw:
+            continue
+        parts = raw.split("|")
+        if len(parts) < 5:
+            continue
+        job_id, job_name, state, partition, elapsed = (p.strip() for p in parts[:5])
+        if not job_name.startswith(_JOB_NAME_PREFIX):
+            continue
+        display_name = f"{host}:{job_id}:{job_name}" if host else f"{job_id}:{job_name}"
+        fn_guess = job_name[len(_JOB_NAME_PREFIX) :].rsplit("-", 1)[0]
+        records.append(
+            JobRecord(
+                backend="slurm",
+                name=display_name,
+                function=fn_guess,
+                started=elapsed,
+                status=f"{state} ({partition})",
+            )
+        )
+    return records
+
+
+def list_jobs(
+    *,
+    slurm_host: Optional[str] = None,
+    partition: Optional[str] = None,
+    ssh_key_path: Optional[str] = None,
+    port: Optional[int] = None,
+) -> list[JobRecord]:
+    """List active ``runplz-*`` Slurm jobs via ``squeue --me``."""
+    argv = ["squeue", "--me", "-h", "-o", "%i|%j|%T|%P|%M|%r"]
+    if partition:
+        argv.extend(["-p", partition])
+    ssh_opts = SshOptions(identity_file=ssh_key_path, port=port)
+    r = _exec_cluster(argv, host=slurm_host, ssh_opts=ssh_opts, check=False)
+    if r.returncode != 0:
+        return []
+    return parse_squeue_rows(r.stdout or "", host=slurm_host)
+
+
+def status(outputs_dir: Path) -> int:
+    """Print status for a detached or completed Slurm run."""
+    receipt = _read_receipt(outputs_dir)
+    job_id = str(receipt["slurm_job_id"])
+    host = receipt.get("host")
+    ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
+    qstate = _query_squeue_state(job_id, host=host, ssh_opts=ssh_opts)
+    if qstate is not None:
+        print(f"slurm job {job_id} ({receipt.get('run_id')}): {qstate}")
+        return 0
+    final_state, exit_code = _query_sacct_result(job_id, host=host, ssh_opts=ssh_opts)
+    print(f"slurm job {job_id} ({receipt.get('run_id')}): {final_state} (exit={exit_code})")
+    return 0
+
+
+def tail(outputs_dir: Path, *, lines: int = 50, follow: bool = False) -> int:
+    """Show or follow stdout/stderr logs for a Slurm run."""
+    receipt = _read_receipt(outputs_dir)
+    log_path = str(receipt["remote_log_path"])
+    host = receipt.get("host")
+    ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
+    flags = ["-F", "-n", str(int(lines))] if follow else ["-n", str(int(lines))]
+    argv = ["tail", *flags, log_path]
+    if host:
+        cmd = ["ssh", *ssh_cmd_opts(ssh_opts), host, shlex.join(argv)]
+    else:
+        cmd = argv
+    r = subprocess.run(cmd, check=False)
+    return int(r.returncode)
+
+
+def kill(outputs_dir: Path) -> int:
+    """Cancel a Slurm job via ``scancel``."""
+    receipt = _read_receipt(outputs_dir)
+    job_id = str(receipt["slurm_job_id"])
+    host = receipt.get("host")
+    ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
+    r = _exec_cluster(["scancel", job_id], host=host, ssh_opts=ssh_opts, check=False)
+    if r.returncode != 0:
+        print(r.stderr.strip() or f"scancel failed for job {job_id}", file=sys.stderr)
+        return int(r.returncode)
+    print(f"Cancelled Slurm job {job_id} ({receipt.get('run_id')}).")
+    return 0
+
+
+def collect(
+    outputs_dir: Path,
+    *,
+    timeout: int = 3600,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    profile: Optional[str] = None,
+    min_free_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    dry_run: bool = False,
+) -> int:
+    """Collect outputs from a Slurm run with optional selective filters."""
+    del timeout  # Slurm collect inspects the job's out directory immediately.
+    receipt = _read_receipt(outputs_dir)
+    remote_out = str(receipt["remote_out_dir"])
+    host = receipt.get("host")
+    ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
+
+    has_filter = bool(
+        include
+        or exclude
+        or profile
+        or min_free_bytes is not None
+        or max_bytes is not None
+        or dry_run
+    )
+    if not has_filter:
+        _sync_outputs_back(
+            remote_out,
+            outputs_dir,
+            host=host,
+            ssh_opts=ssh_opts,
+            metadata_only=bool(receipt.get("metadata_only")),
+        )
+        _write_receipt(outputs_dir, receipt)
+        return 0
+
+    # Enumerate candidate files in remote_out so preflight_collection enforces budgets.
+    if host:
+        probe = (
+            "python3 -c "
+            + shlex.quote(
+                "import json, os, sys; root = sys.argv[1]; rows = []; "
+                "for dp, dirs, files in os.walk(root): "
+                "  dirs[:] = sorted(d for d in dirs if d != '.runplz'); "
+                "  for f in sorted(files): "
+                "    p = os.path.join(dp, f); "
+                "    rel = os.path.relpath(p, root).replace(os.sep, '/'); "
+                "    rows.append((rel, os.path.getsize(p))); "
+                "print(json.dumps(rows))"
+            )
+            + " "
+            + shlex.quote(remote_out)
+        )
+        r = _exec_cluster(["bash", "-c", probe], host=host, ssh_opts=ssh_opts)
+        raw_rows = json.loads(r.stdout or "[]")
+        entries = [CollectionEntry(path=str(p), size=int(sz)) for p, sz in raw_rows]
+    else:
+        src_root = Path(remote_out)
+        entries = []
+        if src_root.is_dir():
+            for item in sorted(src_root.rglob("*")):
+                if not item.is_file():
+                    continue
+                rel = item.relative_to(src_root).as_posix()
+                if PurePosixPath(rel).parts[0] == REMOTE_META_DIRNAME:
+                    continue
+                entries.append(CollectionEntry(path=rel, size=item.stat().st_size))
+
+    filt = build_collection_filter(
+        include=tuple(include or ()),
+        exclude=tuple(exclude or ()),
+        profile=profile,
+    )
+    plan = preflight_collection(
+        entries,
+        filt,
+        dest_dir=outputs_dir,
+        min_free_bytes=min_free_bytes,
+        max_bytes=max_bytes,
+    )
+    if not plan.ok:
+        raise RuntimeError(plan.reason or "Collection preflight failed.")
+    if dry_run:
+        print(
+            f"[runplz slurm] dry-run: would collect {plan.selected_files} file(s) "
+            f"({plan.selected_bytes} bytes), skipping {plan.skipped_files}."
+        )
+        return 0
+
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    if host:
+        if plan.selected_paths:
+            rel_list = "\n".join(plan.selected_paths) + "\n"
+            cmd = [
+                "rsync",
+                "-az",
+                "--files-from=-",
+                *rsync_transport_flags(ssh_opts),
+                f"{host}:{remote_out.rstrip('/')}/",
+                f"{str(outputs_dir).rstrip('/')}/",
+            ]
+            subprocess.run(cmd, input=rel_list, text=True, capture_output=True, check=True)
+    else:
+        src_root = Path(remote_out)
+        for rel_path in plan.selected_paths:
+            src = src_root / rel_path
+            dst = outputs_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    _write_receipt(outputs_dir, receipt)
+    return 0
