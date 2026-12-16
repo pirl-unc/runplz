@@ -84,6 +84,10 @@ def test_run_builds_image_from_registry_and_runs(tmp_path):
 
     run_cmd = run_[0]
     assert run_cmd[:3] == ["docker", "run", "--rm"]
+    name_idx = run_cmd.index("--name")
+    assert run_cmd[name_idx + 1].startswith("runplz-demo-train-")
+    assert len(run_cmd[name_idx + 1].rsplit("-", 1)[-1]) == 8
+    assert f"{tmp_path.resolve()}:/workspace" in run_cmd
     assert "--gpus" not in run_cmd
     env_kvs = [run_cmd[i + 1] for i, x in enumerate(run_cmd) if x == "-e"]
     assert "RUNPLZ_OUT=/out" in env_kvs
