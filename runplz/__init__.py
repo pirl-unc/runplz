@@ -43,6 +43,7 @@ from runplz.config import (
     ColabConfig,
     GcpConfig,
     ModalConfig,
+    SlurmConfig,
     SshConfig,
 )
 from runplz.image import Image, ImageOp
@@ -62,6 +63,7 @@ __all__ = [
     "ColabConfig",
     "GcpConfig",
     "ModalConfig",
+    "SlurmConfig",
     "SshConfig",
     "__version__",
 ]

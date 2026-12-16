@@ -37,7 +37,7 @@ PUBLIC_MODULES = (
     + ("runplz.backends.listing", "runplz.backends.modal_runs", "runplz.backends.cloudflare_runs")
     + tuple(
         f"runplz.backends.{name}"
-        for name in ("local", "ssh", "brev", "modal", "gcp", "aws", "colab", "cloudflare")
+        for name in ("local", "ssh", "brev", "modal", "gcp", "aws", "colab", "cloudflare", "slurm")
     )
 )
 
@@ -251,6 +251,7 @@ def test_emitted_bootstrap_path_is_the_legacy_one():
         "backends/ssh_common.py": 3,
         "backends/colab.py": 1,
         "backends/cloudflare.py": 1,
+        "backends/slurm.py": 1,
     }
     for rel, expected in emitters.items():
         text = (root / rel).read_text()

@@ -18,6 +18,7 @@ __all__ = [
     "AwsConfig",
     "ColabConfig",
     "CloudflareConfig",
+    "SlurmConfig",
 ]
 
 
@@ -550,6 +551,92 @@ class CloudflareConfig:
                 )
         if not isinstance(self.dry_run, bool):
             raise ValueError("CloudflareConfig.dry_run must be a bool.")
+
+
+_VALID_SLURM_RUNTIMES = ("apptainer", "singularity", "docker", "host")
+
+
+@dataclass(frozen=True)
+class SlurmConfig:
+    """Configuration for the HPC Slurm batch scheduler backend (`runplz slurm`).
+
+    Supports both local login-node submission (``host=None``) and remote
+    submission over SSH (``host="longleaf.unc.edu"`` or ``--host ...``), with
+    rootless Apptainer/Singularity containers by default.
+    """
+
+    host: Optional[str] = None
+    partition: Optional[str] = None
+    account: Optional[str] = None
+    qos: Optional[str] = None
+    gres: Optional[str] = None
+    runtime: str = "apptainer"
+    image_uri: Optional[str] = None
+    work_dir: Optional[str] = None
+    bind_paths: tuple[str, ...] = ()
+    extra_sbatch_args: tuple[str, ...] = ()
+    ssh_key_path: Optional[str] = None
+    port: Optional[int] = None
+    poll_interval_s: float = 5.0
+    detach: bool = False
+    exclude: tuple[str, ...] = ()
+    dry_run: bool = False
+
+    def __post_init__(self):
+        for field_name in (
+            "host",
+            "partition",
+            "account",
+            "qos",
+            "gres",
+            "image_uri",
+            "work_dir",
+            "ssh_key_path",
+        ):
+            val = getattr(self, field_name)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(
+                    f"SlurmConfig.{field_name} must be a non-empty string (or None); got {val!r}."
+                )
+        if self.runtime not in _VALID_SLURM_RUNTIMES:
+            raise ValueError(
+                f"SlurmConfig.runtime must be one of {_VALID_SLURM_RUNTIMES}; got {self.runtime!r}."
+            )
+        for tuple_field in ("bind_paths", "extra_sbatch_args", "exclude"):
+            tval = getattr(self, tuple_field)
+            if not isinstance(tval, tuple):
+                raise ValueError(
+                    f"SlurmConfig.{tuple_field} must be a tuple of strings; "
+                    f"got {type(tval).__name__}."
+                )
+            for item in tval:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"SlurmConfig.{tuple_field} entries must be non-empty strings; "
+                        f"got {item!r}."
+                    )
+        if self.port is not None:
+            if (
+                isinstance(self.port, bool)
+                or not isinstance(self.port, int)
+                or not (1 <= self.port <= 65535)
+            ):
+                raise ValueError(
+                    f"SlurmConfig.port must be an int in 1..65535 (or None); got {self.port!r}."
+                )
+        if (
+            isinstance(self.poll_interval_s, bool)
+            or not isinstance(self.poll_interval_s, (int, float))
+            or self.poll_interval_s <= 0
+        ):
+            raise ValueError(
+                f"SlurmConfig.poll_interval_s must be a positive number; "
+                f"got {self.poll_interval_s!r}."
+            )
+        if not isinstance(self.detach, bool):
+            raise ValueError("SlurmConfig.detach must be a bool.")
+        if not isinstance(self.dry_run, bool):
+            raise ValueError("SlurmConfig.dry_run must be a bool.")
 
 
 def _validate_ssh_key_path(cls_name: str, path) -> None:

@@ -89,7 +89,7 @@ def main(argv=None):
     )
     p.add_argument(
         "--host",
-        help="[ssh] SSH endpoint (hostname, user@host, or ~/.ssh/config alias).",
+        help="[ssh|slurm] SSH endpoint (hostname, user@host, or ~/.ssh/config alias).",
     )
     p.add_argument(
         "--no-build", action="store_true", help="[local] Skip docker build (reuse tagged image)."
@@ -99,7 +99,8 @@ def main(argv=None):
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "[modal|cloudflare] Return after submission; use runplz collect for persistent outputs."
+            "[modal|cloudflare|slurm] Return after submission; "
+            "use runplz collect for persistent outputs."
         ),
     )
     p.add_argument(

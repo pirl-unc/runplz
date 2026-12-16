@@ -123,6 +123,15 @@ BACKEND_VOLUME_CAPABILITIES: dict[str, BackendVolumeCapabilities] = {
         supports_stage=True,
         supports_publish=True,
     ),
+    "slurm": BackendVolumeCapabilities(
+        backend="slurm",
+        native_shorthand=False,
+        native_schemes=("shared", "cluster", "worker"),
+        readonly_enforced_schemes=("shared", "cluster", "worker"),
+        supports_stage=True,
+        supports_publish=True,
+        native_write_visibility="live",
+    ),
 }
 
 

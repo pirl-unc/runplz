@@ -232,7 +232,7 @@ def test_cli_host_rejected_on_non_ssh_backend(tmp_path, capsys):
     with pytest.raises(SystemExit):
         cli.main(["local", "--host", "x", str(script)])
     err = capsys.readouterr().err
-    assert "--host" in err and "only applies to the ssh backend" in err
+    assert "--host" in err and "only applies to ssh/slurm backends" in err
 
 
 def test_cli_modal_dispatches_to_modal_backend(tmp_path):
@@ -528,7 +528,7 @@ def test_cli_and_bind_reject_the_same_things(tmp_path, capsys):
 
     script = _write_job(tmp_path, _PLAIN_JOB)
     cases = [
-        (["local", str(script), "--host", "x"], "only applies to the ssh backend"),
+        (["local", str(script), "--host", "x"], "only applies to ssh/slurm backends"),
         (["gcp", str(script), "--instance", "x"], "gcp_config"),
         (["brev", str(script), "--no-build"], "only applies to the local backend"),
         (["ssh", str(script)], "needs a host"),

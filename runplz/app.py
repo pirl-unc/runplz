@@ -41,6 +41,7 @@ from runplz.config import (
     ColabConfig,
     GcpConfig,
     ModalConfig,
+    SlurmConfig,
     SshConfig,
 )
 from runplz.image import Image
@@ -454,6 +455,7 @@ class App:
         aws_config: Optional[AwsConfig] = None,
         colab_config: Optional[ColabConfig] = None,
         cloudflare_config: Optional[CloudflareConfig] = None,
+        slurm_config: Optional[SlurmConfig] = None,
     ):
         self.name = name
         self.brev_config = brev_config or BrevConfig()
@@ -461,6 +463,7 @@ class App:
         self.ssh_config = ssh_config or SshConfig()
         self.colab_config = colab_config or ColabConfig()
         self.cloudflare_config = cloudflare_config or CloudflareConfig()
+        self.slurm_config = slurm_config or SlurmConfig()
         # Provisioning clouds have required fields, so they stay None
         # until the user supplies one. bind() raises a pointed error
         # rather than constructing an invalid default.
@@ -603,14 +606,14 @@ class App:
                 f"--instance / instance=... only applies to the brev backend "
                 f"(got backend={backend!r})."
             )
-        if spec.accepts_host and not host:
+        if spec.requires_host and not host:
             raise ValueError(
-                "the ssh backend needs a host: pass --host <target> on the "
+                f"the {backend} backend needs a host: pass --host <target> on the "
                 "command line, or host=... to App.bind()."
             )
         if host is not None and not spec.accepts_host:
             raise ValueError(
-                f"--host / host=... only applies to the ssh backend (got backend={backend!r})."
+                f"--host / host=... only applies to ssh/slurm backends (got backend={backend!r})."
             )
         if not build and not spec.accepts_no_build:
             raise ValueError(
@@ -776,6 +779,8 @@ class App:
             return bool(getattr(self.modal_config, "detach", False))
         if self._backend == "cloudflare":
             return bool(getattr(self.cloudflare_config, "detach", False))
+        if self._backend == "slurm":
+            return bool(getattr(self.slurm_config, "detach", False))
         return False
 
     def _dispatch(

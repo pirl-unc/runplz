@@ -61,6 +61,7 @@ class BackendSpec:
     # Which target selector this backend takes, if any.
     accepts_instance: bool = False
     accepts_host: bool = False
+    requires_host: bool = False
     # Only `local` can skip the image build and reuse a tagged image.
     accepts_no_build: bool = False
     accepts_detach: bool = False
@@ -127,6 +128,7 @@ BACKENDS = {
                 ),
             ),
             accepts_host=True,
+            requires_host=True,
         ),
         BackendSpec(
             name="gcp",
@@ -199,6 +201,31 @@ BACKENDS = {
                     ),
                 ),
             ),
+            accepts_detach=True,
+        ),
+        BackendSpec(
+            name="slurm",
+            module="runplz.backends.slurm",
+            listing=ListingSpec(
+                default_fan_out=False,
+                scope=(
+                    ScopeField(
+                        name="slurm_host",
+                        flag="--slurm-host",
+                        help=(
+                            "Optional SSH login node to query with `squeue` "
+                            "(omit for local login node)."
+                        ),
+                    ),
+                    ScopeField(
+                        name="partition",
+                        flag="--slurm-partition",
+                        help="Optional Slurm partition filter for `squeue`.",
+                    ),
+                ),
+            ),
+            accepts_host=True,
+            requires_host=False,
             accepts_detach=True,
         ),
     )

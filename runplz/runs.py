@@ -58,6 +58,7 @@ META_FILENAME = "run.json"
 _DETACHED_BACKEND_MODULES: dict[str, str] = {
     "modal": "runplz.backends.modal_runs",
     "cloudflare": "runplz.backends.cloudflare_runs",
+    "slurm": "runplz.backends.slurm",
 }
 
 
