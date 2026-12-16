@@ -118,10 +118,11 @@ BACKEND_VOLUME_CAPABILITIES: dict[str, BackendVolumeCapabilities] = {
     "colab": BackendVolumeCapabilities(
         backend="colab",
         native_shorthand=False,
-        native_schemes=(),
-        readonly_enforced_schemes=(),
+        native_schemes=("drive", "s3", "r2", "b2", "gs"),
+        readonly_enforced_schemes=("s3", "r2", "b2", "gs"),
         supports_stage=True,
         supports_publish=True,
+        native_write_visibility="live",
     ),
     "slurm": BackendVolumeCapabilities(
         backend="slurm",

@@ -389,6 +389,7 @@ class AwsConfig:
 _VALID_COLAB_AUTH = ("oauth2", "adc")
 _VALID_COLAB_ON_FINISH = ("stop", "leave")
 _VALID_COLAB_TPUS = ("v5e1", "v6e1")
+_VALID_COLAB_FUSE_MODES = ("auto", "rclone", "gcsfuse", "stage")
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,9 @@ class ColabConfig:
     session_config_path: Optional[str] = None
     client_oauth_config: Optional[str] = None
     exclude: tuple = ()
+    mount_drive: bool = False
+    drive_mount_point: str = "/content/drive"
+    fuse_mode: str = "auto"
     detach: bool = False
     dry_run: bool = False
 
@@ -457,6 +461,22 @@ class ColabConfig:
                 raise ValueError(
                     f"ColabConfig.exclude entries must be non-empty strings; got {pattern!r}."
                 )
+        if not isinstance(self.mount_drive, bool):
+            raise ValueError("ColabConfig.mount_drive must be a bool.")
+        if (
+            not isinstance(self.drive_mount_point, str)
+            or not self.drive_mount_point.startswith("/")
+            or len(self.drive_mount_point.strip()) < 2
+        ):
+            raise ValueError(
+                "ColabConfig.drive_mount_point must be an absolute path; "
+                f"got {self.drive_mount_point!r}."
+            )
+        if self.fuse_mode not in _VALID_COLAB_FUSE_MODES:
+            raise ValueError(
+                f"ColabConfig.fuse_mode must be one of {_VALID_COLAB_FUSE_MODES}; "
+                f"got {self.fuse_mode!r}."
+            )
         if not isinstance(self.detach, bool):
             raise ValueError("ColabConfig.detach must be a bool.")
         if not isinstance(self.dry_run, bool):

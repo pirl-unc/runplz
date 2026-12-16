@@ -22,6 +22,7 @@ __all__ = [
     "tail",
     "kill",
     "collect",
+    "build_colab_mount_specs",
     "gpu_flag_for",
     "SESSION_PREFIX",
     "REMOTE_WORKSPACE",
@@ -121,6 +122,7 @@ _IMAGE_OPS = {image_ops!r}
 _CONTAINER_ENV = {container_env!r}
 _PRECONDITIONS = {preconditions!r}
 _TIMEOUT = {timeout!r}
+_MOUNT_SPECS = []
 _TERM_GRACE_S = max(
     0.0,
     float(
@@ -342,9 +344,114 @@ def _check_preconditions() -> None:
             raise RuntimeError(f"Precondition gpu_memory_gb failed: {{got:.1f}} < {{need}}")
 
 
+def _setup_mounts(env: dict) -> list:
+    if not _MOUNT_SPECS:
+        return []
+    active_fuse = []
+    mounted_drives = set()
+    for spec in _MOUNT_SPECS:
+        kind = spec.get("kind")
+        target = spec["target"]
+        if kind == "drive":
+            mp = spec.get("mount_point", "/content/drive")
+            if mp not in mounted_drives:
+                from google.colab import drive  # type: ignore[import-not-found]
+
+                drive.mount(mp, force_remount=False)
+                mounted_drives.add(mp)
+            subpath = spec.get("subpath", "").lstrip("/")
+            src = os.path.join(mp, subpath) if subpath else mp
+            if os.path.abspath(target) != os.path.abspath(src):
+                os.makedirs(os.path.dirname(target) or "/", exist_ok=True)
+                if os.path.islink(target):
+                    os.unlink(target)
+                elif os.path.isdir(target) and not os.listdir(target):
+                    os.rmdir(target)
+                if not os.path.exists(target):
+                    os.symlink(src, target)
+            continue
+        if kind == "fuse":
+            os.makedirs(target, exist_ok=True)
+            scheme = spec["scheme"]
+            bucket = spec["bucket"]
+            prefix = spec.get("prefix") or ""
+            readonly = spec.get("access") == "ro"
+            fmode = spec.get("fuse_mode", "auto")
+            use_gcsfuse = scheme == "gs" and fmode in ("auto", "gcsfuse") and (
+                shutil.which("gcsfuse") is not None or fmode == "gcsfuse"
+            )
+            if use_gcsfuse:
+                if shutil.which("gcsfuse") is None:
+                    raise RuntimeError(
+                        "gcsfuse is not installed on the Colab VM; add .apt_install('gcsfuse') "
+                        "or use ColabConfig(fuse_mode='rclone' | 'stage')."
+                    )
+                cmd = ["gcsfuse", "--implicit-dirs"]
+                if prefix:
+                    cmd += ["--only-dir", prefix]
+                if readonly:
+                    cmd += ["-o", "ro"]
+                cmd += [bucket, target]
+                subprocess.run(cmd, env=env, check=True)
+                active_fuse.append(target)
+                continue
+            if shutil.which("rclone") is None:
+                _stream_check(["apt-get", "update", "-qq"])
+                _stream_check(["apt-get", "install", "-y", "-qq", "rclone", "fuse3"])
+            r_env = dict(env)
+            remote = "runplz"
+            if scheme == "gs":
+                r_env["RCLONE_CONFIG_RUNPLZ_TYPE"] = "google cloud storage"
+                if spec.get("anonymous"):
+                    r_env["RCLONE_CONFIG_RUNPLZ_ANONYMOUS"] = "true"
+            else:
+                r_env["RCLONE_CONFIG_RUNPLZ_TYPE"] = "s3"
+                provider_label = {{
+                    "r2": "Cloudflare",
+                    "b2": "Other",
+                    "s3": "AWS",
+                }}.get(scheme, "Other")
+                r_env["RCLONE_CONFIG_RUNPLZ_PROVIDER"] = provider_label
+                if spec.get("region"):
+                    r_env["RCLONE_CONFIG_RUNPLZ_REGION"] = spec["region"]
+                if spec.get("endpoint"):
+                    r_env["RCLONE_CONFIG_RUNPLZ_ENDPOINT"] = spec["endpoint"]
+                if not spec.get("anonymous"):
+                    cp = spec.get("credentials_env_prefix") or (
+                        "R2_" if scheme == "r2" else ("B2_" if scheme == "b2" else "AWS_")
+                    )
+                    ak = env.get(f"{{cp}}ACCESS_KEY_ID") or env.get("AWS_ACCESS_KEY_ID") or ""
+                    sk = (
+                        env.get(f"{{cp}}SECRET_ACCESS_KEY")
+                        or env.get("AWS_SECRET_ACCESS_KEY")
+                        or ""
+                    )
+                    if ak and sk:
+                        r_env["RCLONE_CONFIG_RUNPLZ_ENV_AUTH"] = "false"
+                        r_env["RCLONE_CONFIG_RUNPLZ_ACCESS_KEY_ID"] = ak
+                        r_env["RCLONE_CONFIG_RUNPLZ_SECRET_ACCESS_KEY"] = sk
+            src_spec = f"{{remote}}:{{bucket}}/{{prefix}}" if prefix else f"{{remote}}:{{bucket}}"
+            cmd = ["rclone", "mount", "--daemon", "--vfs-cache-mode", "writes"]
+            if readonly:
+                cmd.append("--read-only")
+            cmd += [src_spec, target]
+            subprocess.run(cmd, env=r_env, check=True)
+            active_fuse.append(target)
+    return active_fuse
+
+
+def _teardown_mounts(active_fuse: list) -> None:
+    for target in reversed(active_fuse):
+        for umount in (["fusermount", "-uz", target], ["umount", "-l", target]):
+            if shutil.which(umount[0]) is not None:
+                subprocess.run(umount, check=False, capture_output=True)
+                break
+
+
 def _main() -> None:
     exit_code = 1
     error_msg = ""
+    active_mounts = []
     os.makedirs(_OUT_DIR, exist_ok=True)
     try:
         if os.path.exists(_WORKSPACE):
@@ -367,6 +474,7 @@ def _main() -> None:
                 except OSError:
                     pass
         env["PYTHONUNBUFFERED"] = "1"
+        active_mounts = _setup_mounts(env)
         exit_code = _stream(
             [sys.executable, "-m", "runplz._bootstrap"],
             cwd=_WORKSPACE,
@@ -384,6 +492,7 @@ def _main() -> None:
         error_msg = f"{{type(exc).__name__}}: {{exc}}"
         print(f"[runplz] {{error_msg}}", file=sys.stderr, flush=True)
     finally:
+        _teardown_mounts(active_mounts)
         sys.stdout.flush()
         sys.stderr.flush()
         log_tail = ""
@@ -985,6 +1094,89 @@ def _validate_function(function, cfg) -> tuple[Optional[str], Optional[str], boo
     return gpu_flag, tpu_flag, want_high_mem
 
 
+def build_colab_mount_specs(resolved_volumes, cfg) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Split resolved Colab volumes into ``(in_vm_mount_specs, staged_volumes)``.
+
+    Never embeds credentials in mount specs; FUSE drivers read runtime secrets
+    from the worker environment on the Colab VM.
+    """
+    from dataclasses import replace
+
+    from runplz.storage.registry import get_profile
+
+    mount_specs: list[dict[str, Any]] = []
+    staged: list[Any] = []
+    has_drive_root = False
+    for rv in resolved_volumes:
+        scheme = rv.source.scheme
+        if scheme == "drive":
+            subpath = rv.source.location.lstrip("/")
+            mount_specs.append(
+                {
+                    "kind": "drive",
+                    "target": rv.target,
+                    "subpath": subpath,
+                    "mount_point": cfg.drive_mount_point,
+                    "access": rv.access,
+                }
+            )
+            if rv.target == cfg.drive_mount_point:
+                has_drive_root = True
+            continue
+        if rv.delivery == "mount" and scheme in ("s3", "r2", "b2", "gs"):
+            if cfg.fuse_mode == "stage":
+                staged.append(
+                    replace(
+                        rv,
+                        delivery="publish" if rv.access == "rw" else "stage",
+                        write_visibility="on_publish" if rv.access == "rw" else "readonly",
+                    )
+                )
+                continue
+            loc = rv.source.location.lstrip("/")
+            bucket, _, prefix = loc.partition("/")
+            endpoint = None
+            region = None
+            anonymous = False
+            cred_prefix = None
+            if rv.source.profile:
+                prof = get_profile(rv.source.profile)
+                endpoint = prof.endpoint
+                region = prof.region
+                anonymous = prof.anonymous
+                cred_prefix = prof.credentials_env_prefix
+            mount_specs.append(
+                {
+                    "kind": "fuse",
+                    "scheme": scheme,
+                    "bucket": bucket,
+                    "prefix": prefix.strip("/"),
+                    "target": rv.target,
+                    "access": rv.access,
+                    "endpoint": endpoint,
+                    "region": region,
+                    "anonymous": anonymous,
+                    "credentials_env_prefix": cred_prefix,
+                    "fuse_mode": cfg.fuse_mode,
+                }
+            )
+            continue
+        staged.append(rv)
+
+    if cfg.mount_drive and not has_drive_root:
+        mount_specs.insert(
+            0,
+            {
+                "kind": "drive",
+                "target": cfg.drive_mount_point,
+                "subpath": "",
+                "mount_point": cfg.drive_mount_point,
+                "access": "rw",
+            },
+        )
+    return mount_specs, staged
+
+
 def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Optional[bool] = None):
     """Provision a Colab session, run the function via bootstrap, and collect outputs."""
     cfg = app.colab_config
@@ -1011,7 +1203,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
     secret_env = {} if cfg.dry_run else resolve_runtime_secrets(secret_names, fn_name=function.name)
     raw_volumes = function_volumes(function)
     resolved_volumes = resolve_volumes("colab", raw_volumes, fn_name=function.name)
-    staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
+    mount_specs, staged_volumes = build_colab_mount_specs(resolved_volumes, cfg)
     outputs = function_outputs(function)
     container_env = build_bootstrap_env(
         script_path=f"{REMOTE_WORKSPACE}/{rel_script.as_posix()}",
@@ -1048,6 +1240,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
         preconditions=dict(function.preconditions),
         timeout=timeout_s,
     )
+    if mount_specs:
+        worker_src = worker_src.replace("_MOUNT_SPECS = []", f"_MOUNT_SPECS = {mount_specs!r}", 1)
     runner_src = _RUNNER_TEMPLATE.format(
         worker_py=_REMOTE_WORKER_PY,
         job_log=_REMOTE_JOB_LOG,
