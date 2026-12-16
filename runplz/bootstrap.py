@@ -149,6 +149,12 @@ def main():
         if result is not None:
             # Emit a sentinel for CLI consumers, but keep stdout human-readable.
             print(f"[runplz] result: {result!r}")
+        raw_out_dir = os.environ.get("RUNPLZ_OUT")
+        out_path = Path(raw_out_dir) if raw_out_dir else Path("/out")
+        if raw_out_dir or out_path.is_dir():
+            from runplz.storage.runtime import write_rpc_result
+
+            write_rpc_result(out_path, result)
     except BaseException as exc:
         user_exc = exc
         raise

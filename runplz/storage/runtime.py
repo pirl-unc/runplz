@@ -16,8 +16,12 @@ __all__ = [
     "ENV_OUTPUTS",
     "ENV_RUN_ID",
     "RPC_TYPE_KEY",
+    "RPC_RESULT_RELPATH",
     "encode_rpc_value",
     "decode_rpc_value",
+    "write_rpc_result",
+    "read_rpc_result",
+    "clear_rpc_result",
     "normalize_outputs",
     "validate_outputs",
     "function_outputs",
@@ -35,9 +39,10 @@ __all__ = [
 import json
 import os
 import re
+import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from runplz.storage.errors import StorageConfigError
 from runplz.storage.publication import OutputDestination, PublicationReceipt
@@ -56,6 +61,7 @@ ENV_VOLUMES = "RUNPLZ_VOLUMES"
 ENV_OUTPUTS = "RUNPLZ_OUTPUTS"
 ENV_RUN_ID = "RUNPLZ_RUN_ID"
 RPC_TYPE_KEY = "__runplz_type__"
+RPC_RESULT_RELPATH = ".runplz/result.json"
 
 _RPC_DECODERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "StorageRef": StorageRef.from_dict,
@@ -95,6 +101,79 @@ def decode_rpc_value(value: Any) -> Any:
     if isinstance(value, list):
         return [decode_rpc_value(v) for v in value]
     return value
+
+
+def write_rpc_result(out_dir: Union[str, Path], value: Any) -> Path:
+    """Persist a function return value atomically to ``<out_dir>/.runplz/result.json``.
+
+    JSON-serializable values and ``runplz.storage`` descriptors (``StorageRef``,
+    ``VolumeSpec``, ``OutputDestination``, ``PublicationReceipt``) are encoded
+    via :func:`encode_rpc_value` so attached ``Function.remote()`` / ``.map()``
+    calls return the typed object directly. Non-serializable objects are recorded
+    with ``serializable=False`` so existing jobs returning arbitrary Python
+    objects never fail.
+    """
+    dest = Path(out_dir) / RPC_RESULT_RELPATH
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        encoded = encode_rpc_value(value)
+        payload = json.dumps({"version": 1, "serializable": True, "value": encoded})
+    except (TypeError, ValueError):
+        payload = json.dumps(
+            {
+                "version": 1,
+                "serializable": False,
+                "type": type(value).__name__,
+                "repr": repr(value)[:512],
+            }
+        )
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=str(dest.parent),
+            prefix=".runplz-result-",
+            delete=False,
+            encoding="utf-8",
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(payload + "\n")
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return dest
+
+
+def read_rpc_result(outputs_dir: Union[str, Path]) -> tuple[bool, Any]:
+    """Read and decode ``<outputs_dir>/.runplz/result.json`` if present and serializable.
+
+    Returns ``(True, decoded_value)`` when a serializable result envelope was
+    found, or ``(False, None)`` when absent, corrupt, or non-serializable.
+    """
+    path = Path(outputs_dir) / RPC_RESULT_RELPATH
+    if not path.is_file():
+        return False, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False, None
+    if not isinstance(raw, dict) or raw.get("serializable") is not True or "value" not in raw:
+        return False, None
+    return True, decode_rpc_value(raw["value"])
+
+
+def clear_rpc_result(outputs_dir: Union[str, Path]) -> None:
+    """Remove any stale ``<outputs_dir>/.runplz/result.json`` before a new run."""
+    path = Path(outputs_dir) / RPC_RESULT_RELPATH
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _collect_rpc_profile_names(value: Any, out: set[str]) -> None:
