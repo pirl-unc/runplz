@@ -94,6 +94,7 @@ class Function:
         preconditions: Optional[dict] = None,
         volumes: Optional[dict] = None,
         outputs: Any = None,
+        secrets: Optional[Iterable[str]] = None,
     ):
         # min_gpus is the canonical name going forward (parallels min_cpu /
         # min_memory / min_gpu_memory). num_gpus is the legacy alias — kept
@@ -151,6 +152,7 @@ class Function:
         self.min_gpus = num_gpus
         self.timeout = timeout
         self.env = _normalize_env(fn_name, env)
+        self.secrets = _validate_secrets(fn_name, secrets, env_keys=self.env.keys())
         # Preconditions: declarative remote-state requirements probed *after*
         # rsync_up but *before* bootstrap, so a misprovisioned box (small
         # /dev/shm, full disk, missing GPU) fails fast instead of wasting
@@ -495,6 +497,7 @@ class App:
         preconditions: Optional[dict] = None,
         volumes: Optional[dict] = None,
         outputs: Any = None,
+        secrets: Optional[Iterable[str]] = None,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -513,6 +516,7 @@ class App:
                 preconditions=preconditions,
                 volumes=volumes,
                 outputs=outputs,
+                secrets=secrets,
             )
             self.functions[f.name] = f
             return f
@@ -869,6 +873,13 @@ def _validate_outputs(fn_name: str, outputs) -> tuple:
     from runplz.storage.runtime import normalize_outputs
 
     return normalize_outputs(fn_name, outputs)
+
+
+def _validate_secrets(fn_name: str, secrets, *, env_keys) -> tuple[str, ...]:
+    """Normalize and check ``@app.function(secrets=...)`` env var names."""
+    from runplz.storage.runtime import normalize_secrets
+
+    return normalize_secrets(fn_name, secrets, env_keys=env_keys)
 
 
 def _validate_resources(

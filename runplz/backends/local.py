@@ -18,13 +18,20 @@ __all__ = [
 ]
 
 
+import os
 import subprocess
 import uuid
 from pathlib import Path
 
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
-from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
+from runplz.storage.runtime import (
+    build_bootstrap_env,
+    function_outputs,
+    function_secrets,
+    function_volumes,
+    resolve_runtime_secrets,
+)
 
 IMAGE_TAG_DEFAULT = "runplz-local"
 
@@ -40,6 +47,7 @@ def run(
     outputs_dir: str = "out",
 ):
     repo = app.require_repo_root(context="local.run()")
+    secret_env = resolve_runtime_secrets(function_secrets(function), fn_name=function.name)
 
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
@@ -97,13 +105,17 @@ def run(
     cmd += ["-w", "/workspace"]
     for k, v in container_env.items():
         cmd += ["-e", f"{k}={v}"]
+    # Pass secret key names ONLY (never values in argv/logs); Docker inherits from child env.
+    for sk in secret_env:
+        cmd += ["-e", sk]
     if _nvidia_available():
         cmd += ["--gpus", "all"]
     cmd += [image_tag, "python", "-m", "runplz._bootstrap"]
 
     _print_cmd(cmd)
+    run_env = {**os.environ, **secret_env} if secret_env else None
     try:
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, env=run_env)
         if stage_ctx is not None and stage_ctx.publish_targets:
             publish_volumes_after_run(stage_ctx)
     finally:

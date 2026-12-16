@@ -112,6 +112,7 @@ _OUT_TAR = {out_tar!r}
 _RESULT_JSON = {result_json!r}
 _DONE_FLAG = {done_flag!r}
 _JOB_LOG = os.path.join(os.path.dirname(_RESULT_JSON), "runplz-job.log")
+_SECRETS_JSON = os.path.join(os.path.dirname(_RESULT_JSON), "runplz-secrets.json")
 _IMAGE_OPS = {image_ops!r}
 _CONTAINER_ENV = {container_env!r}
 _PRECONDITIONS = {preconditions!r}
@@ -349,6 +350,18 @@ def _main() -> None:
         _check_preconditions()
         env = os.environ.copy()
         env.update(_CONTAINER_ENV)
+        if os.path.isfile(_SECRETS_JSON):
+            try:
+                with open(_SECRETS_JSON, "r", encoding="utf-8") as sf:
+                    sec_map = json.load(sf)
+                if isinstance(sec_map, dict):
+                    for sk, sv in sec_map.items():
+                        env[str(sk)] = str(sv)
+            finally:
+                try:
+                    os.unlink(_SECRETS_JSON)
+                except OSError:
+                    pass
         env["PYTHONUNBUFFERED"] = "1"
         exit_code = _stream(
             [sys.executable, "-m", "runplz._bootstrap"],
@@ -976,9 +989,17 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     host_out.mkdir(parents=True, exist_ok=True)
 
     rel_script = Path(function.module_file).resolve().relative_to(repo)
-    from runplz.storage.runtime import build_bootstrap_env, function_outputs, function_volumes
+    from runplz.storage.runtime import (
+        build_bootstrap_env,
+        function_outputs,
+        function_secrets,
+        function_volumes,
+        resolve_runtime_secrets,
+    )
     from runplz.storage.volumes import resolve_volumes
 
+    secret_names = function_secrets(function)
+    secret_env = {} if cfg.dry_run else resolve_runtime_secrets(secret_names, fn_name=function.name)
     raw_volumes = function_volumes(function)
     resolved_volumes = resolve_volumes("colab", raw_volumes, fn_name=function.name)
     staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
@@ -1043,6 +1064,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 
         local_runner.write_text(runner_src)
         local_attach.write_text(attach_src)
+        local_secrets: Optional[Path] = None
+        if secret_env:
+            local_secrets = tmp_dir / "secrets.json"
+            fd = os.open(str(local_secrets), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as sf:
+                json.dump(secret_env, sf)
         upload_timeout = 300.0
         if not cfg.dry_run:
             out_excludes: list[str] = list(cfg.exclude)
@@ -1141,6 +1168,15 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     dry_run=False,
                     retries=_TRANSFER_ATTEMPTS,
                     cmd_timeout=upload_timeout,
+                    backoff_s=_TRANSFER_BACKOFF_S,
+                )
+            if local_secrets is not None:
+                remote_secrets = f"{os.path.dirname(_REMOTE_RESULT_JSON)}/runplz-secrets.json"
+                _run_colab(
+                    [*base_cmd, "upload", "-s", session, str(local_secrets), remote_secrets],
+                    dry_run=cfg.dry_run,
+                    retries=_TRANSFER_ATTEMPTS,
+                    cmd_timeout=120.0,
                     backoff_s=_TRANSFER_BACKOFF_S,
                 )
             exec_error: Optional[subprocess.CalledProcessError] = None

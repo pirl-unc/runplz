@@ -22,6 +22,10 @@ __all__ = [
     "validate_outputs",
     "function_outputs",
     "function_volumes",
+    "normalize_secrets",
+    "function_secrets",
+    "resolve_runtime_secrets",
+    "required_secret_env_vars",
     "collect_runtime_profiles",
     "rehydrate_runtime_profiles",
     "build_bootstrap_env",
@@ -29,9 +33,11 @@ __all__ = [
 ]
 
 import json
+import os
+import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from runplz.storage.errors import StorageConfigError
 from runplz.storage.publication import OutputDestination, PublicationReceipt
@@ -200,6 +206,107 @@ def function_volumes(function: Any) -> dict[str, Any]:
     """Safely extract declared ``volumes`` mapping from a Function or test double."""
     raw = getattr(function, "volumes", None)
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+_SECRET_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def normalize_secrets(
+    fn_name: str,
+    secrets: Any,
+    *,
+    env_keys: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Validate ``@app.function(secrets=...)`` key names (never secret values)."""
+    if secrets is None:
+        return ()
+    if isinstance(secrets, (str, bytes)) or not isinstance(secrets, (list, tuple, set, frozenset)):
+        raise ValueError(
+            f"@app.function({fn_name}): secrets must be a sequence/set of env var names "
+            f"(e.g. ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')); got {type(secrets).__name__}."
+        )
+    env_set = set(env_keys)
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for raw in secrets:
+        if not isinstance(raw, str) or "=" in raw or not _SECRET_KEY_RE.fullmatch(raw):
+            raise ValueError(
+                f"@app.function({fn_name}): secrets entries must be env var names (not "
+                f"'KEY=VALUE' pairs or invalid identifiers); got {raw!r}."
+            )
+        if raw in env_set:
+            raise ValueError(
+                f"@app.function({fn_name}): key {raw!r} cannot appear in both env= and secrets=. "
+                "Keep secret values out of env= (which is logged and persisted in run.json)."
+            )
+        if raw not in seen_set:
+            seen.append(raw)
+            seen_set.add(raw)
+    return tuple(seen)
+
+
+def function_secrets(function: Any) -> tuple[str, ...]:
+    """Safely extract declared secret env var names from a Function or test double."""
+    raw = getattr(function, "secrets", None)
+    if isinstance(raw, (list, tuple)):
+        return tuple(k for k in raw if isinstance(k, str))
+    return ()
+
+
+def resolve_runtime_secrets(
+    secret_names: Sequence[str],
+    *,
+    fn_name: str = "function",
+    environ: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Resolve declared secret env vars from the submitter environment before provisioning."""
+    if not secret_names:
+        return {}
+    source = os.environ if environ is None else environ
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for name in secret_names:
+        val = source.get(name, "")
+        if not val:
+            missing.append(name)
+        else:
+            resolved[name] = val
+    if missing:
+        raise ValueError(
+            f"{fn_name}: missing required secret environment variable(s): "
+            f"{', '.join(missing)}. Set them in the submitter environment before dispatching."
+        )
+    return resolved
+
+
+def required_secret_env_vars(profiles: Sequence[StorageProfile]) -> tuple[str, ...]:
+    """Derive the runtime secret env var names needed by non-anonymous :class:`StorageProfile`s."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add(var: str) -> None:
+        if var and var not in seen:
+            keys.append(var)
+            seen.add(var)
+
+    for prof in profiles:
+        if prof.anonymous:
+            continue
+        if prof.scheme in ("s3", "r2", "b2"):
+            prefix = prof.credentials_env_prefix or (
+                "R2_" if prof.scheme == "r2" else "B2_" if prof.scheme == "b2" else "AWS_"
+            )
+            _add(f"{prefix}ACCESS_KEY_ID")
+            _add(f"{prefix}SECRET_ACCESS_KEY")
+        elif prof.scheme == "gs":
+            prefix = prof.credentials_env_prefix or "GCS_"
+            _add(f"{prefix}ACCESS_TOKEN")
+        elif prof.scheme in ("https", "http"):
+            opts = dict(prof.options)
+            auth_var = opts.get("auth_header_env")
+            if auth_var:
+                _add(auth_var)
+    return tuple(keys)
 
 
 def validate_outputs(
