@@ -19,5 +19,5 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#237](https://github.com/pirl-unc/runplz/issues/237): Safe runtime secret forwarding across all backends (`@app.function(secrets=...)`).
 - [x] [#236](https://github.com/pirl-unc/runplz/issues/236): Streaming downloads and multipart/resumable uploads in `object_store.py`.
 - [x] [#244](https://github.com/pirl-unc/runplz/issues/244): Structured return values from `Function.remote()` and `Function.map()`.
-- [ ] [#245](https://github.com/pirl-unc/runplz/issues/245): Optional `obstore` runtime acceleration and concurrent multipart/publication uploads.
+- [x] [#245](https://github.com/pirl-unc/runplz/issues/245): Optional `obstore` runtime acceleration and concurrent multipart/publication uploads.
 - [ ] [#246](https://github.com/pirl-unc/runplz/issues/246): HPC Slurm batch scheduler backend with rootless Apptainer/Singularity runtime.
