@@ -413,6 +413,7 @@ class ColabConfig:
     session_config_path: Optional[str] = None
     client_oauth_config: Optional[str] = None
     exclude: tuple = ()
+    detach: bool = False
     dry_run: bool = False
 
     def __post_init__(self):
@@ -456,6 +457,8 @@ class ColabConfig:
                 raise ValueError(
                     f"ColabConfig.exclude entries must be non-empty strings; got {pattern!r}."
                 )
+        if not isinstance(self.detach, bool):
+            raise ValueError("ColabConfig.detach must be a bool.")
         if not isinstance(self.dry_run, bool):
             raise ValueError("ColabConfig.dry_run must be a bool.")
 

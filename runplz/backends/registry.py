@@ -186,6 +186,7 @@ BACKENDS = {
                     ),
                 ),
             ),
+            accepts_detach=True,
         ),
         BackendSpec(
             name="cloudflare",
