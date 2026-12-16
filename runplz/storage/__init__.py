@@ -70,6 +70,11 @@ __all__ = [
     "S3CompatibleProvider",
     "GCSProvider",
     "HttpResponse",
+    "DEFAULT_MULTIPART_MAX_CONCURRENCY",
+    "VALID_STORAGE_ENGINES",
+    "ObstoreAdapter",
+    "obstore_available",
+    "resolve_storage_engine",
     "clear_metadata_credential_cache",
     "sign_sigv4",
     "s3_profile",
@@ -204,6 +209,7 @@ from runplz.storage.https import (
 )
 from runplz.storage.local import LocalStorageProvider
 from runplz.storage.object_store import (
+    DEFAULT_MULTIPART_MAX_CONCURRENCY,
     GCSProvider,
     HttpResponse,
     S3CompatibleProvider,
@@ -213,6 +219,12 @@ from runplz.storage.object_store import (
     r2_profile,
     s3_profile,
     sign_sigv4,
+)
+from runplz.storage.obstore_bridge import (
+    VALID_STORAGE_ENGINES,
+    ObstoreAdapter,
+    obstore_available,
+    resolve_storage_engine,
 )
 from runplz.storage.planning import (
     PlannedTransfer,

@@ -23,6 +23,7 @@ __all__ = [
     "urllib_stream_transport",
     "DEFAULT_MULTIPART_THRESHOLD_BYTES",
     "DEFAULT_MULTIPART_PART_SIZE_BYTES",
+    "DEFAULT_MULTIPART_MAX_CONCURRENCY",
     "DEFAULT_STREAM_CHUNK_BYTES",
     "clear_metadata_credential_cache",
     "sign_sigv4",
@@ -35,6 +36,7 @@ __all__ = [
 ]
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import http.client
@@ -82,6 +84,7 @@ _METADATA_TIMEOUT_S = 2
 _METADATA_REFRESH_BUFFER_S = 300.0
 DEFAULT_MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024
 DEFAULT_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024
+DEFAULT_MULTIPART_MAX_CONCURRENCY = 4
 DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024
 _S3_MAX_PARTS = 10_000
 _PART_UPLOAD_RETRIES = 3
@@ -456,6 +459,34 @@ def sign_sigv4(
 # ---------------------------------------------------------------------------
 
 
+def _profile_transfer_options(
+    *,
+    engine: Optional[str] = None,
+    max_concurrency: Optional[int] = None,
+) -> tuple[tuple[str, str], ...]:
+    opts: list[tuple[str, str]] = []
+    if engine is not None:
+        from runplz.storage.obstore_bridge import VALID_STORAGE_ENGINES
+
+        norm_engine = engine.strip().lower() if isinstance(engine, str) else ""
+        if norm_engine not in VALID_STORAGE_ENGINES:
+            raise StorageConfigError(
+                f"engine must be one of {VALID_STORAGE_ENGINES}; got {engine!r}."
+            )
+        opts.append(("engine", norm_engine))
+    if max_concurrency is not None:
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise StorageConfigError(
+                f"max_concurrency must be a positive int; got {max_concurrency!r}."
+            )
+        opts.append(("max_concurrency", str(max_concurrency)))
+    return tuple(opts)
+
+
 def s3_profile(
     name: str,
     *,
@@ -464,6 +495,8 @@ def s3_profile(
     anonymous: bool = False,
     addressing_style: str = "virtual",
     credentials_env_prefix: Optional[str] = None,
+    engine: Optional[str] = None,
+    max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create an Amazon S3 or custom S3-compatible :class:`StorageProfile`."""
     if addressing_style not in _VALID_ADDRESSING_STYLES:
@@ -479,6 +512,7 @@ def s3_profile(
         anonymous=anonymous,
         addressing_style=addressing_style,
         credentials_env_prefix=credentials_env_prefix,
+        options=_profile_transfer_options(engine=engine, max_concurrency=max_concurrency),
     )
 
 
@@ -489,6 +523,8 @@ def r2_profile(
     endpoint: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: str = "R2_",
+    engine: Optional[str] = None,
+    max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create a Cloudflare R2 :class:`StorageProfile` (S3-compatible, zero egress)."""
     acct = account_id.strip() if isinstance(account_id, str) else ""
@@ -507,6 +543,7 @@ def r2_profile(
         anonymous=anonymous,
         addressing_style="path",
         credentials_env_prefix=credentials_env_prefix,
+        options=_profile_transfer_options(engine=engine, max_concurrency=max_concurrency),
     )
 
 
@@ -517,6 +554,8 @@ def b2_profile(
     endpoint: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: str = "B2_",
+    engine: Optional[str] = None,
+    max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create a Backblaze B2 S3-compatible :class:`StorageProfile`."""
     reg = region.strip() if isinstance(region, str) else ""
@@ -532,6 +571,7 @@ def b2_profile(
         anonymous=anonymous,
         addressing_style="path",
         credentials_env_prefix=credentials_env_prefix,
+        options=_profile_transfer_options(engine=engine, max_concurrency=max_concurrency),
     )
 
 
@@ -542,6 +582,8 @@ def gcs_profile(
     endpoint: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: Optional[str] = None,
+    engine: Optional[str] = None,
+    max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create a Google Cloud Storage :class:`StorageProfile`."""
     return StorageProfile(
@@ -552,6 +594,7 @@ def gcs_profile(
         project=project,
         anonymous=anonymous,
         credentials_env_prefix=credentials_env_prefix,
+        options=_profile_transfer_options(engine=engine, max_concurrency=max_concurrency),
     )
 
 
@@ -773,9 +816,12 @@ class S3CompatibleProvider(StorageProvider):
         capabilities: Optional[ProviderCapabilities] = None,
         multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
         multipart_part_size: int = DEFAULT_MULTIPART_PART_SIZE_BYTES,
+        multipart_max_concurrency: int = DEFAULT_MULTIPART_MAX_CONCURRENCY,
+        obstore_module: Any = None,
     ):
         self.name = name
         self.schemes = schemes
+        self._has_custom_transport = transport is not None or stream_transport is not None
         self._transport = transport or urllib_transport
         self._stream_transport = stream_transport or (
             urllib_stream_transport if transport is None else None
@@ -784,6 +830,62 @@ class S3CompatibleProvider(StorageProvider):
         self._caps = capabilities or self._default_caps(name)
         self._multipart_threshold = max(1, int(multipart_threshold))
         self._multipart_part_size = max(1, int(multipart_part_size))
+        self._multipart_max_concurrency = max(1, int(multipart_max_concurrency))
+        self._obstore_module = obstore_module
+
+    def _effective_concurrency(self, profile: Optional[StorageProfile]) -> int:
+        if profile is not None:
+            opts = dict(profile.options)
+            if "max_concurrency" in opts:
+                raw = opts["max_concurrency"]
+                try:
+                    val = int(raw)
+                except (TypeError, ValueError) as exc:
+                    raise StorageConfigError(
+                        f"max_concurrency must be a positive int; got {raw!r}."
+                    ) from exc
+                if val < 1:
+                    raise StorageConfigError(
+                        f"max_concurrency must be a positive int; got {raw!r}."
+                    )
+                return val
+        return self._multipart_max_concurrency
+
+    def _maybe_obstore(self, ref: StorageRef, profile: Optional[StorageProfile]):
+        from runplz.storage.obstore_bridge import (
+            build_s3_obstore_adapter,
+            resolve_storage_engine,
+        )
+
+        engine = resolve_storage_engine(
+            profile,
+            has_custom_transport=self._has_custom_transport,
+            obstore_module=self._obstore_module,
+        )
+        if engine != "obstore":
+            return None
+        bucket, _ = _split_bucket_key(ref)
+        endpoint, region, style = self._endpoint_and_region(ref, profile)
+        anonymous = bool(profile is not None and profile.anonymous)
+        creds = (
+            None
+            if anonymous
+            else _resolve_s3_credentials(
+                ref.scheme, profile, metadata_transport=self._metadata_transport
+            )
+        )
+        return build_s3_obstore_adapter(
+            ref,
+            profile,
+            bucket=bucket,
+            provider_name=self.name,
+            endpoint=endpoint,
+            region=region,
+            addressing_style=style,
+            creds=creds,
+            anonymous=anonymous,
+            obstore_module=self._obstore_module,
+        )
 
     @staticmethod
     def _default_caps(name: str) -> ProviderCapabilities:
@@ -936,6 +1038,11 @@ class S3CompatibleProvider(StorageProvider):
         return self._transport(method, url, req_headers, body, _HTTP_TIMEOUT_S)
 
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                _, key = _split_bucket_key(ref)
+                return adapter.stat(ref, key)
         query = {"versionId": ref.version} if ref.version else None
         url, region = self._object_url(ref, profile, query=query)
         resp = self._request("HEAD", url, scheme=ref.scheme, region=region, profile=profile)
@@ -979,6 +1086,9 @@ class S3CompatibleProvider(StorageProvider):
         profile: Optional[StorageProfile] = None,
     ) -> ListPage:
         bucket, prefix = _split_bucket_key(ref)
+        adapter = self._maybe_obstore(ref, profile)
+        if adapter is not None:
+            return adapter.list(ref, prefix, page_size=page_size, token=token)
         query: dict[str, str] = {"list-type": "2"}
         if prefix:
             query["prefix"] = prefix
@@ -1035,6 +1145,18 @@ class S3CompatibleProvider(StorageProvider):
     ) -> BinaryIO:
         if length == 0:
             return io.BytesIO(b"")
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                _, key = _split_bucket_key(ref)
+                return io.BytesIO(
+                    adapter.open_bytes(
+                        ref,
+                        key,
+                        offset=offset if (offset > 0 or length is not None) else None,
+                        length=length,
+                    )
+                )
         query = {"versionId": ref.version} if ref.version else None
         url, region = self._object_url(ref, profile, query=query)
         headers: dict[str, str] = {}
@@ -1080,6 +1202,11 @@ class S3CompatibleProvider(StorageProvider):
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
         expected = ref.digest if verify_digest else None
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                _, key = _split_bucket_key(ref)
+                return adapter.materialize(ref, key, dest_resolved, expected_digest=expected)
         if self._stream_transport is not None:
             query = {"versionId": ref.version} if ref.version else None
             url, region = self._object_url(ref, profile, query=query)
@@ -1153,47 +1280,79 @@ class S3CompatibleProvider(StorageProvider):
             )
 
         uploaded_parts: list[tuple[int, str]] = []
+        max_concurrency = self._effective_concurrency(profile)
+
+        def _upload_part(part_num: int, chunk: bytes) -> tuple[int, str]:
+            part_url, _ = self._object_url(
+                ref,
+                profile,
+                query={"partNumber": str(part_num), "uploadId": upload_id},
+            )
+            last_exc: Optional[Exception] = None
+            part_resp: Optional[HttpResponse] = None
+            for _ in range(_PART_UPLOAD_RETRIES):
+                try:
+                    resp = self._request(
+                        "PUT",
+                        part_url,
+                        scheme=ref.scheme,
+                        region=region,
+                        profile=profile,
+                        headers={"Content-Length": str(len(chunk))},
+                        body=chunk,
+                    )
+                    if resp.status in _TRANSIENT_STATUSES:
+                        last_exc = StorageTransientError(
+                            f"Transient error uploading part {part_num}: HTTP {resp.status}"
+                        )
+                        continue
+                    _raise_for_http_status(resp, method="PUT", url=part_url)
+                    part_resp = resp
+                    break
+                except StorageTransientError as exc:
+                    last_exc = exc
+            if part_resp is None:
+                assert last_exc is not None
+                raise last_exc
+            etag = (part_resp.header("etag") or f'"part-{part_num}"').strip('"')
+            return part_num, etag
+
         reader = open_reader()
         try:
-            part_num = 1
-            while True:
-                chunk = reader.read(part_size)
-                if not chunk:
-                    break
-                part_url, _ = self._object_url(
-                    ref,
-                    profile,
-                    query={"partNumber": str(part_num), "uploadId": upload_id},
-                )
-                last_exc: Optional[Exception] = None
-                part_resp: Optional[HttpResponse] = None
-                for _ in range(_PART_UPLOAD_RETRIES):
-                    try:
-                        resp = self._request(
-                            "PUT",
-                            part_url,
-                            scheme=ref.scheme,
-                            region=region,
-                            profile=profile,
-                            headers={"Content-Length": str(len(chunk))},
-                            body=chunk,
-                        )
-                        if resp.status in _TRANSIENT_STATUSES:
-                            last_exc = StorageTransientError(
-                                f"Transient error uploading part {part_num}: HTTP {resp.status}"
-                            )
-                            continue
-                        _raise_for_http_status(resp, method="PUT", url=part_url)
-                        part_resp = resp
+            if max_concurrency <= 1:
+                part_num = 1
+                while True:
+                    chunk = reader.read(part_size)
+                    if not chunk:
                         break
-                    except StorageTransientError as exc:
-                        last_exc = exc
-                if part_resp is None:
-                    assert last_exc is not None
-                    raise last_exc
-                etag = (part_resp.header("etag") or f'"part-{part_num}"').strip('"')
-                uploaded_parts.append((part_num, etag))
-                part_num += 1
+                    uploaded_parts.append(_upload_part(part_num, chunk))
+                    part_num += 1
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as pool:
+                    pending: set[concurrent.futures.Future[tuple[int, str]]] = set()
+                    part_num = 1
+                    eof = False
+                    try:
+                        while not eof or pending:
+                            while not eof and len(pending) < max_concurrency:
+                                chunk = reader.read(part_size)
+                                if not chunk:
+                                    eof = True
+                                    break
+                                pending.add(pool.submit(_upload_part, part_num, chunk))
+                                part_num += 1
+                            if not pending:
+                                break
+                            done, pending = concurrent.futures.wait(
+                                pending, return_when=concurrent.futures.FIRST_COMPLETED
+                            )
+                            for fut in done:
+                                uploaded_parts.append(fut.result())
+                    except BaseException:
+                        for fut in pending:
+                            fut.cancel()
+                        raise
+                uploaded_parts.sort(key=lambda item: item[0])
 
             parts_xml = "".join(
                 f"<Part><PartNumber>{num}</PartNumber>"
@@ -1278,6 +1437,18 @@ class S3CompatibleProvider(StorageProvider):
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
+        adapter = self._maybe_obstore(ref, profile)
+        if adapter is not None:
+            _, key = _split_bucket_key(ref)
+            return adapter.put(
+                ref,
+                key,
+                data,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                expected_digest=expected_digest,
+            )
         total_size, actual_digest, open_reader, owns_reader = _inspect_upload_source(data)
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=ref.uri)
@@ -1364,6 +1535,17 @@ class S3CompatibleProvider(StorageProvider):
                 profile=dst_profile,
             )
         src_bucket, src_key = _split_bucket_key(src)
+        dst_bucket, dst_key = _split_bucket_key(dest)
+        if (
+            not src.version
+            and src_bucket == dst_bucket
+            and if_match is None
+            and not if_none_match
+            and overwrite
+        ):
+            adapter = self._maybe_obstore(dest, dst_profile)
+            if adapter is not None:
+                return adapter.copy(src, src_key, dest, dst_key)
         copy_source = f"/{src_bucket}/{urllib.parse.quote(src_key, safe='/-_.~')}"
         if src.version:
             copy_source += f"?versionId={urllib.parse.quote(src.version, safe='')}"
@@ -1435,7 +1617,9 @@ class GCSProvider(StorageProvider):
         metadata_transport: Optional[TransportFn] = None,
         multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
         multipart_part_size: int = DEFAULT_MULTIPART_PART_SIZE_BYTES,
+        obstore_module: Any = None,
     ):
+        self._has_custom_transport = transport is not None or stream_transport is not None
         self._transport = transport or urllib_transport
         self._stream_transport = stream_transport or (
             urllib_stream_transport if transport is None else None
@@ -1443,6 +1627,37 @@ class GCSProvider(StorageProvider):
         self._metadata_transport = metadata_transport
         self._multipart_threshold = max(1, int(multipart_threshold))
         self._multipart_part_size = max(1, int(multipart_part_size))
+        self._obstore_module = obstore_module
+
+    def _maybe_obstore(self, ref: StorageRef, profile: Optional[StorageProfile]):
+        from runplz.storage.obstore_bridge import (
+            build_gcs_obstore_adapter,
+            resolve_storage_engine,
+        )
+
+        engine = resolve_storage_engine(
+            profile,
+            has_custom_transport=self._has_custom_transport,
+            obstore_module=self._obstore_module,
+        )
+        if engine != "obstore":
+            return None
+        bucket, _ = _split_bucket_key(ref)
+        anonymous = bool(profile is not None and profile.anonymous)
+        token = (
+            None
+            if anonymous
+            else _resolve_gcs_token(profile, metadata_transport=self._metadata_transport)
+        )
+        return build_gcs_obstore_adapter(
+            ref,
+            profile,
+            bucket=bucket,
+            endpoint=self._endpoint(profile),
+            token=token,
+            anonymous=anonymous,
+            obstore_module=self._obstore_module,
+        )
 
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -1481,6 +1696,10 @@ class GCSProvider(StorageProvider):
 
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
         bucket, key = _split_bucket_key(ref)
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                return adapter.stat(ref, key)
         encoded_key = urllib.parse.quote(key, safe="")
         query = f"?generation={urllib.parse.quote(ref.version, safe='')}" if ref.version else ""
         url = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}{query}"
@@ -1525,6 +1744,9 @@ class GCSProvider(StorageProvider):
         profile: Optional[StorageProfile] = None,
     ) -> ListPage:
         bucket, prefix = _split_bucket_key(ref)
+        adapter = self._maybe_obstore(ref, profile)
+        if adapter is not None:
+            return adapter.list(ref, prefix, page_size=page_size, token=token)
         params: dict[str, str] = {}
         if prefix:
             params["prefix"] = prefix
@@ -1577,6 +1799,17 @@ class GCSProvider(StorageProvider):
         if length == 0:
             return io.BytesIO(b"")
         bucket, key = _split_bucket_key(ref)
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                return io.BytesIO(
+                    adapter.open_bytes(
+                        ref,
+                        key,
+                        offset=offset if (offset > 0 or length is not None) else None,
+                        length=length,
+                    )
+                )
         encoded_key = urllib.parse.quote(key, safe="")
         params = {"alt": "media"}
         if ref.version:
@@ -1625,6 +1858,11 @@ class GCSProvider(StorageProvider):
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
         expected = ref.digest if verify_digest else None
+        if not ref.version:
+            adapter = self._maybe_obstore(ref, profile)
+            if adapter is not None:
+                _, key = _split_bucket_key(ref)
+                return adapter.materialize(ref, key, dest_resolved, expected_digest=expected)
         if self._stream_transport is not None:
             bucket, key = _split_bucket_key(ref)
             encoded_key = urllib.parse.quote(key, safe="")
@@ -1796,6 +2034,18 @@ class GCSProvider(StorageProvider):
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
+        adapter = self._maybe_obstore(ref, profile)
+        if adapter is not None:
+            _, key = _split_bucket_key(ref)
+            return adapter.put(
+                ref,
+                key,
+                data,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                expected_digest=expected_digest,
+            )
         total_size, actual_digest, open_reader, owns_reader = _inspect_upload_source(data)
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=ref.uri)
@@ -1879,6 +2129,10 @@ class GCSProvider(StorageProvider):
             )
         sb, sk = _split_bucket_key(src)
         db, dk = _split_bucket_key(dest)
+        if not src.version and sb == db and if_match is None and not if_none_match and overwrite:
+            adapter = self._maybe_obstore(dest, dst_profile)
+            if adapter is not None:
+                return adapter.copy(src, sk, dest, dk)
         params: dict[str, str] = {}
         if src.version:
             params["sourceGeneration"] = src.version

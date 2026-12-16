@@ -37,6 +37,7 @@ __all__ = [
     "write_publication_receipt",
 ]
 
+import concurrent.futures
 import json
 import os
 import tempfile
@@ -404,6 +405,70 @@ def _check_existing_verified(
     return None
 
 
+def _publish_single_file(
+    rel: str,
+    local_path: Path,
+    *,
+    dest: OutputDestination,
+    dest_root: StorageRef,
+    provider: Any,
+    profile: Any,
+) -> tuple[PublishedFile, int, int]:
+    """Upload or skip-verify one file, returning ``(PublishedFile, uploaded, skipped)``."""
+    expected_digest = compute_sha256_file(local_path)
+    size = local_path.stat().st_size
+    obj_ref = dest_root.join(rel)
+
+    if dest.conflict_policy == "skip_verified":
+        existing = _check_existing_verified(obj_ref, expected_digest, provider, profile)
+        if existing is not None:
+            return (
+                PublishedFile(
+                    path=rel,
+                    size=size,
+                    sha256=expected_digest,
+                    uri=redact_uri(obj_ref.uri),
+                    profile=obj_ref.profile,
+                    version=existing[0],
+                    etag=existing[1],
+                    verified=True,
+                ),
+                0,
+                size,
+            )
+
+    overwrite = dest.conflict_policy == "overwrite"
+    info = provider.put(
+        obj_ref,
+        local_path,
+        overwrite=overwrite,
+        if_none_match=not overwrite,
+        expected_digest=expected_digest,
+        profile=profile,
+    )
+    _verify_remote_object(
+        obj_ref,
+        expected_digest,
+        info_digest=info.digest,
+        provider=provider,
+        profile=profile,
+    )
+    return (
+        PublishedFile(
+            path=rel,
+            size=size,
+            sha256=expected_digest,
+            uri=redact_uri(obj_ref.uri),
+            profile=obj_ref.profile,
+            version=info.version,
+            etag=info.etag,
+            verified=True,
+        ),
+        size,
+        0,
+    )
+
+
 def _publish_one_destination(
     dest: OutputDestination,
     files: Sequence[tuple[str, Path]],
@@ -413,7 +478,10 @@ def _publish_one_destination(
     compute_status: str,
     ephemeral_worker: bool,
     volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]] = None,
+    max_workers: int = 4,
 ) -> DestinationStatus:
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise StorageConfigError(f"max_workers must be a positive int; got {max_workers!r}.")
     dest_root = dest.attempt_root(run_id, attempt_id)
     provider, profile = resolve_provider(dest_root)
 
@@ -442,58 +510,52 @@ def _publish_one_destination(
     bytes_skipped = 0
 
     try:
-        for rel, local_path in selected:
-            expected_digest = compute_sha256_file(local_path)
-            size = local_path.stat().st_size
-            obj_ref = dest_root.join(rel)
-
-            if dest.conflict_policy == "skip_verified":
-                existing = _check_existing_verified(obj_ref, expected_digest, provider, profile)
-                if existing is not None:
-                    bytes_skipped += size
-                    published_files.append(
-                        PublishedFile(
-                            path=rel,
-                            size=size,
-                            sha256=expected_digest,
-                            uri=redact_uri(obj_ref.uri),
-                            profile=obj_ref.profile,
-                            version=existing[0],
-                            etag=existing[1],
-                            verified=True,
-                        )
-                    )
-                    continue
-
-            overwrite = dest.conflict_policy == "overwrite"
-            info = provider.put(
-                obj_ref,
-                local_path,
-                overwrite=overwrite,
-                if_none_match=not overwrite,
-                expected_digest=expected_digest,
-                profile=profile,
-            )
-            _verify_remote_object(
-                obj_ref,
-                expected_digest,
-                info_digest=info.digest,
-                provider=provider,
-                profile=profile,
-            )
-            bytes_uploaded += size
-            published_files.append(
-                PublishedFile(
-                    path=rel,
-                    size=size,
-                    sha256=expected_digest,
-                    uri=redact_uri(obj_ref.uri),
-                    profile=obj_ref.profile,
-                    version=info.version,
-                    etag=info.etag,
-                    verified=True,
+        if max_workers == 1 or len(selected) <= 1:
+            for rel, local_path in selected:
+                pf, up_b, sk_b = _publish_single_file(
+                    rel,
+                    local_path,
+                    dest=dest,
+                    dest_root=dest_root,
+                    provider=provider,
+                    profile=profile,
                 )
-            )
+                bytes_uploaded += up_b
+                bytes_skipped += sk_b
+                published_files.append(pf)
+        else:
+            results_by_idx: dict[int, tuple[PublishedFile, int, int]] = {}
+            first_error: Optional[BaseException] = None
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(max_workers, len(selected))
+            ) as pool:
+                future_to_idx = {
+                    pool.submit(
+                        _publish_single_file,
+                        rel,
+                        local_path,
+                        dest=dest,
+                        dest_root=dest_root,
+                        provider=provider,
+                        profile=profile,
+                    ): idx
+                    for idx, (rel, local_path) in enumerate(selected)
+                }
+                for fut in concurrent.futures.as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    try:
+                        results_by_idx[idx] = fut.result()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+            # Preserve deterministic order for both succeeded and partial statuses
+            for idx in sorted(results_by_idx):
+                pf, up_b, sk_b = results_by_idx[idx]
+                bytes_uploaded += up_b
+                bytes_skipped += sk_b
+                published_files.append(pf)
+            if first_error is not None:
+                raise first_error
 
         # Publish completion manifest LAST so interrupted uploads never look complete!
         manifest_ref = dest_root.join(MANIFEST_FILENAME)
@@ -560,6 +622,7 @@ def publish_outputs(
     backend: str = "generic",
     ephemeral_worker: bool = True,
     volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]] = None,
+    max_workers: int = 4,
 ) -> PublicationReceipt:
     """Publish outputs from ``out_dir`` directly to each declared destination.
 
@@ -586,6 +649,7 @@ def publish_outputs(
                 compute_status=compute_status,
                 ephemeral_worker=ephemeral_worker,
                 volume_id_resolver=volume_id_resolver,
+                max_workers=max_workers,
             )
         )
 
@@ -625,6 +689,7 @@ def resume_publication(
     durable_source_destination: Optional[str] = None,
     out_dir: Optional[Union[str, Path]] = None,
     volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]] = None,
+    max_workers: int = 4,
 ) -> PublicationReceipt:
     """Safely resume incomplete destination uploads without rerunning user code.
 
@@ -690,6 +755,7 @@ def resume_publication(
                     compute_status=receipt.compute_status,
                     ephemeral_worker=False,
                     volume_id_resolver=volume_id_resolver,
+                    max_workers=max_workers,
                 )
             )
             continue
