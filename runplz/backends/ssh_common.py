@@ -23,6 +23,7 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -1795,6 +1796,19 @@ def run_native(
     )
 
 
+_REMOTE_BUILD_LOCKS_GUARD = threading.Lock()
+_REMOTE_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _remote_build_lock_for(target: str) -> threading.Lock:
+    with _REMOTE_BUILD_LOCKS_GUARD:
+        lock = _REMOTE_BUILD_LOCKS.get(target)
+        if lock is None:
+            lock = threading.Lock()
+            _REMOTE_BUILD_LOCKS[target] = lock
+        return lock
+
+
 def build_image(
     target: str,
     image,
@@ -1805,49 +1819,50 @@ def build_image(
     """Build a docker image on the remote — either from the user's
     Dockerfile or from a synthesized one (Image.from_registry + DSL ops)."""
     remote_repo = _remote_repo_shell(remote_run)
-    _record_remote_event(target, remote_run, "build_image_start", ssh_opts=ssh_opts)
-    if image.dockerfile is not None:
-        context = image.context or "."
-        build = (
-            f"set -euo pipefail; "
-            f'cd "{remote_repo}" && '
-            f"sudo docker build -f {shlex.quote(image.dockerfile)} "
-            f"-t {REMOTE_IMAGE_TAG} {shlex.quote(context)}"
-        )
-    else:
-        df = image.render_dockerfile()
-        build = (
-            f"set -euo pipefail; "
-            f'cd "{remote_repo}" && '
-            f"cat <<'__EOF__' | sudo docker build -f - -t {REMOTE_IMAGE_TAG} .\n"
-            f"{df}\n"
-            f"__EOF__"
-        )
-    try:
-        retry_on_transport_failure(
-            lambda: ssh_exec(target, build, ssh_opts=ssh_opts),
-            label=f"build image on {target}",
-        )
-    except OrchestratorKilled:
-        raise
-    except Exception as exc:
-        # A transport failure says the ssh command did not complete, not that
-        # the remote build did not. Preserve that distinction in the stream.
-        event = (
-            "build_image_unconfirmed"
-            if isinstance(exc, subprocess.CalledProcessError)
-            and is_ssh_transport_failure(exc.returncode)
-            else "build_image_failed"
-        )
-        _record_remote_event(
-            target,
-            remote_run,
-            event,
-            ssh_opts=ssh_opts,
-            error_type=type(exc).__name__,
-            exit_code=getattr(exc, "returncode", None),
-        )
-        raise
+    with _remote_build_lock_for(target):
+        _record_remote_event(target, remote_run, "build_image_start", ssh_opts=ssh_opts)
+        if image.dockerfile is not None:
+            context = image.context or "."
+            build = (
+                f"set -euo pipefail; "
+                f'cd "{remote_repo}" && '
+                f"sudo docker build -f {shlex.quote(image.dockerfile)} "
+                f"-t {REMOTE_IMAGE_TAG} {shlex.quote(context)}"
+            )
+        else:
+            df = image.render_dockerfile()
+            build = (
+                f"set -euo pipefail; "
+                f'cd "{remote_repo}" && '
+                f"cat <<'__EOF__' | sudo docker build -f - -t {REMOTE_IMAGE_TAG} .\n"
+                f"{df}\n"
+                f"__EOF__"
+            )
+        try:
+            retry_on_transport_failure(
+                lambda: ssh_exec(target, build, ssh_opts=ssh_opts),
+                label=f"build image on {target}",
+            )
+        except OrchestratorKilled:
+            raise
+        except Exception as exc:
+            # A transport failure says the ssh command did not complete, not that
+            # the remote build did not. Preserve that distinction in the stream.
+            event = (
+                "build_image_unconfirmed"
+                if isinstance(exc, subprocess.CalledProcessError)
+                and is_ssh_transport_failure(exc.returncode)
+                else "build_image_failed"
+            )
+            _record_remote_event(
+                target,
+                remote_run,
+                event,
+                ssh_opts=ssh_opts,
+                error_type=type(exc).__name__,
+                exit_code=getattr(exc, "returncode", None),
+            )
+            raise
     _record_remote_event(target, remote_run, "build_image_done", ssh_opts=ssh_opts)
 
 

@@ -14,12 +14,16 @@ __all__ = [
     "Function",
     "ShardResult",
     "MapError",
+    "RemoteFuture",
+    "GatherError",
+    "gather",
     "repo_root_for",
     "validate_image_vs_brev_mode",
     "PRECONDITION_KEYS",
 ]
 
 
+import atexit
 import concurrent.futures
 import inspect
 import json
@@ -29,12 +33,15 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
+import uuid
 import warnings
-from collections.abc import Mapping
+import weakref
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Optional
 
 from runplz.backends import registry
 from runplz.config import (
@@ -54,7 +61,9 @@ from runplz.errors import JobTimeoutError, OutOfMemoryError
 from runplz.image import Image
 
 _DEFAULT_MAP_MAX_CONCURRENCY = 32
+_DEFAULT_SPAWN_MAX_CONCURRENCY = 64
 _DEFAULT_SHARD_SUBDIR_TEMPLATE = "shard-{index:04d}"
+_SPAWN_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _RETRY_CONTROL_KWARGS = frozenset(
     {
         "retries",
@@ -66,6 +75,7 @@ _RETRY_CONTROL_KWARGS = frozenset(
         "retry_timeout_multiplier",
     }
 )
+_SPAWN_CONTROL_KWARGS = _RETRY_CONTROL_KWARGS | frozenset({"outputs_subdir"})
 
 
 @dataclass(frozen=True)
@@ -99,6 +109,202 @@ class MapError(RuntimeError):
         super().__init__(message)
         self.results = results
         self.failures = failures
+
+
+@dataclass
+class _SpawnState:
+    attempts: int = 0
+    metrics: Optional[dict[str, Any]] = None
+
+
+class RemoteFuture:
+    """Handle to a non-blocking remote dispatch started by :meth:`Function.spawn` (#265)."""
+
+    def __init__(
+        self,
+        *,
+        function: "Function",
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        outputs_dir: Path,
+        future: concurrent.futures.Future[Any],
+        _state: Optional[_SpawnState] = None,
+    ):
+        self.function = function
+        self.args = tuple(args)
+        self.kwargs = dict(kwargs)
+        self.outputs_dir = Path(outputs_dir)
+        self._future = future
+        self._state = _state if _state is not None else _SpawnState()
+
+    @property
+    def attempts(self) -> int:
+        return self._state.attempts
+
+    @property
+    def metrics(self) -> Optional[dict[str, Any]]:
+        return self._state.metrics
+
+    def metrics_summary(self) -> Optional[str]:
+        """Return a compact one-line summary of this run's resource metrics (#259)."""
+        from runplz.metrics import format_metrics_summary
+
+        return format_metrics_summary(self.metrics)
+
+    def done(self) -> bool:
+        return self._future.done()
+
+    def running(self) -> bool:
+        return self._future.running()
+
+    def cancel(self) -> bool:
+        return self._future.cancel()
+
+    def cancelled(self) -> bool:
+        return self._future.cancelled()
+
+    def get(self, timeout: Optional[float] = None) -> Any:
+        """Wait for completion and return the remote value (or re-raise its error)."""
+        _validate_wait_timeout("RemoteFuture.get", timeout)
+        try:
+            return self._future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            if isinstance(exc, TimeoutError):
+                raise
+            raise TimeoutError(f"{self.function.name} did not finish within {timeout}s.") from exc
+
+    def result(self, timeout: Optional[float] = None) -> Any:
+        """Alias for :meth:`get` matching :class:`concurrent.futures.Future`."""
+        return self.get(timeout=timeout)
+
+    def exception(self, timeout: Optional[float] = None) -> Optional[BaseException]:
+        """Return the exception raised by the remote call, or ``None`` if it succeeded."""
+        _validate_wait_timeout("RemoteFuture.exception", timeout)
+        try:
+            return self._future.exception(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            if isinstance(exc, TimeoutError):
+                raise
+            raise TimeoutError(f"{self.function.name} did not finish within {timeout}s.") from exc
+
+    def __repr__(self) -> str:
+        if self._future.cancelled():
+            state = "cancelled"
+        elif self._future.done():
+            state = "failed" if self._future.exception() is not None else "done"
+        elif self._future.running():
+            state = "running"
+        else:
+            state = "pending"
+        return (
+            f"RemoteFuture(function={self.function.name!r}, state={state!r}, "
+            f"outputs_dir={str(self.outputs_dir)!r})"
+        )
+
+
+class GatherError(RuntimeError):
+    """Raised by :func:`gather` when multiple spawned futures fail (#265)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        futures: list[RemoteFuture],
+        failures: list[tuple[int, RemoteFuture, BaseException]],
+    ):
+        super().__init__(message)
+        self.futures = futures
+        self.failures = failures
+
+
+def _validate_wait_timeout(label: str, timeout: Optional[float]) -> None:
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0
+    ):
+        raise ValueError(
+            f"{label}(timeout=...) must be a non-negative number or None; got {timeout!r}."
+        )
+
+
+def gather(
+    *futures: Any,
+    return_exceptions: bool = False,
+    timeout: Optional[float] = None,
+) -> list[Any]:
+    """Wait for spawned :class:`RemoteFuture` handles and return results in input order (#265).
+
+    Accepts variadic futures (``gather(f1, f2, f3)``) or a single iterable of
+    futures (``gather([f1, f2, f3])``). Always waits for every future to finish
+    before raising so sibling cloud/Slurm jobs are not orphaned mid-teardown.
+
+    When ``return_exceptions=False`` (default):
+    - 0 failures -> returns ``[val1, val2, ...]`` in input order.
+    - 1 failure  -> re-raises that exact exception (preserving typed errors
+      like :class:`OutOfMemoryError` or :class:`JobTimeoutError`).
+    - 2+ failures -> raises :class:`GatherError` summarizing every failure.
+    """
+    if not isinstance(return_exceptions, bool):
+        raise ValueError(
+            f"gather(return_exceptions=...) must be a bool; got {return_exceptions!r}."
+        )
+    _validate_wait_timeout("gather", timeout)
+
+    if len(futures) == 1 and not isinstance(futures[0], RemoteFuture):
+        single = futures[0]
+        if isinstance(single, (str, bytes)) or not isinstance(single, Iterable):
+            raise TypeError(
+                f"gather() expects RemoteFuture instances or an iterable of them; "
+                f"got {type(single).__name__}."
+            )
+        flat = list(single)
+    else:
+        flat = list(futures)
+
+    for idx, item in enumerate(flat):
+        if not isinstance(item, RemoteFuture):
+            raise TypeError(
+                f"gather() item {idx} must be a RemoteFuture; got {type(item).__name__}."
+            )
+
+    if not flat:
+        return []
+
+    raw_futures = [rf._future for rf in flat]
+    _, not_done = concurrent.futures.wait(raw_futures, timeout=timeout)
+    if not_done:
+        pending_names = [rf.function.name for rf in flat if rf._future in not_done]
+        extra = f" (+{len(pending_names) - 5} more)" if len(pending_names) > 5 else ""
+        raise TimeoutError(
+            f"gather() timed out after {timeout}s waiting for {len(not_done)}/{len(flat)} "
+            f"future(s): {', '.join(pending_names[:5])}{extra}"
+        )
+
+    results: list[Any] = []
+    failures: list[tuple[int, RemoteFuture, BaseException]] = []
+    for idx, rf in enumerate(flat):
+        try:
+            results.append(rf._future.result())
+        except BaseException as exc:
+            if return_exceptions:
+                results.append(exc)
+            else:
+                failures.append((idx, rf, exc))
+
+    if failures:
+        if len(failures) == 1:
+            raise failures[0][2]
+        summary = "; ".join(
+            f"[{idx}] {rf.function.name}: {type(exc).__name__}: {exc}"
+            for idx, rf, exc in failures[:5]
+        )
+        if len(failures) > 5:
+            summary += f" (+{len(failures) - 5} more)"
+        raise GatherError(
+            f"gather() failed on {len(failures)}/{len(flat)} spawned future(s): {summary}",
+            futures=flat,
+            failures=failures,
+        )
+    return results
 
 
 class Function:
@@ -364,6 +570,7 @@ class Function:
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
         clean_dir_on_retry: Optional[Path] = None,
+        on_attempt: Optional[Callable[[int], None]] = None,
         retries: int,
         retry_delay: float,
         retry_backoff: float,
@@ -375,6 +582,8 @@ class Function:
         """Run one dispatch with retry backoff and typed resource escalation (#257)."""
         attempt_fn: Function = self
         for attempt in range(1, retries + 2):
+            if on_attempt is not None:
+                on_attempt(attempt)
             if attempt > 1:
                 if clean_dir_on_retry is not None and clean_dir_on_retry.exists():
                     shutil.rmtree(clean_dir_on_retry, ignore_errors=True)
@@ -418,23 +627,31 @@ class Function:
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _split_call_kwargs(
+        self,
+        kwargs: Mapping[str, Any],
+        control_keys: frozenset[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            fn_params = inspect.signature(self.fn).parameters
+        except (TypeError, ValueError):
+            fn_params = {}
+        controls: dict[str, Any] = {}
+        user_kwargs: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            if k in control_keys and k not in fn_params:
+                controls[k] = v
+            else:
+                user_kwargs[k] = v
+        return controls, user_kwargs
+
     def local(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
 
     def remote(self, *args, **kwargs):
         # Extract per-call retry overrides when they do not collide with explicit
         # parameters of the wrapped user function (#257).
-        try:
-            fn_params = inspect.signature(self.fn).parameters
-        except (TypeError, ValueError):
-            fn_params = {}
-        retry_overrides: dict[str, Any] = {}
-        user_kwargs: dict[str, Any] = {}
-        for k, v in kwargs.items():
-            if k in _RETRY_CONTROL_KWARGS and k not in fn_params:
-                retry_overrides[k] = v
-            else:
-                user_kwargs[k] = v
+        retry_overrides, user_kwargs = self._split_call_kwargs(kwargs, _RETRY_CONTROL_KWARGS)
 
         _ensure_json_safe(args, user_kwargs)
         eff_retries = retry_overrides.get("retries", self.retries)
@@ -470,6 +687,111 @@ class Function:
             retry_timeout_multiplier=float(eff_timeout_mult),
         )
         return val
+
+    def spawn(self, *args, **kwargs) -> RemoteFuture:
+        """Dispatch this function asynchronously on the bound backend (#265).
+
+        Returns a :class:`RemoteFuture` immediately so multiple heterogeneous
+        stages (e.g. GPU + CPU functions across different partitions or cloud
+        instance types) can run concurrently and synchronize via
+        ``future.get()`` or :func:`gather`.
+
+        Each spawned run receives its own isolated outputs subdirectory under
+        ``<outputs_dir>/spawn-<slug>-<id>`` (or a custom relative
+        ``outputs_subdir=...``) and inherits full retry, memory/timeout
+        escalation, and receipt metrics telemetry across every backend.
+        """
+        controls, user_kwargs = self._split_call_kwargs(kwargs, _SPAWN_CONTROL_KWARGS)
+        _ensure_json_safe(args, user_kwargs)
+
+        eff_retries = controls.get("retries", self.retries)
+        eff_delay = controls.get("retry_delay", self.retry_delay)
+        eff_backoff = controls.get("retry_backoff", self.retry_backoff)
+        eff_retry_on = controls.get("retry_on", self.retry_on)
+        eff_mem_mult = controls.get("retry_memory_multiplier", self.retry_memory_multiplier)
+        eff_max_mem = controls.get("max_memory", self.max_memory)
+        eff_timeout_mult = controls.get("retry_timeout_multiplier", self.retry_timeout_multiplier)
+        retry_types = _validate_retry_policy(
+            f"{self.name}.spawn",
+            retries=eff_retries,
+            retry_delay=eff_delay,
+            retry_backoff=eff_backoff,
+            retry_on=eff_retry_on,
+            retry_memory_multiplier=eff_mem_mult,
+            max_memory=eff_max_mem,
+            retry_timeout_multiplier=eff_timeout_mult,
+        )
+
+        # Fail fast before launching a background thread: validate backend
+        # binding, repo containment, and isolated outputs subdirectory.
+        _, repo_root = self.app._validate_dispatch_target(self, call_label="spawn(...)")
+        backend_kwargs_snapshot = dict(self.app._backend_kwargs)
+        base_out = str(backend_kwargs_snapshot.get("outputs_dir", "out"))
+
+        custom_subdir = controls.get("outputs_subdir")
+        if custom_subdir is not None:
+            if not isinstance(custom_subdir, str):
+                raise ValueError(
+                    f"{self.name}.spawn(outputs_subdir=...) must be a safe relative path string; "
+                    f"got {custom_subdir!r}."
+                )
+            rel_subdir = _validate_shard_subdir(custom_subdir)
+        else:
+            slug = _SPAWN_SLUG_RE.sub("-", self.name).strip("-").lower()[:32] or "fn"
+            rel_subdir = f"spawn-{slug}-{uuid.uuid4().hex[:8]}"
+
+        spawn_out_rel = str(Path(base_out) / rel_subdir)
+        spawn_out_abs = (repo_root / spawn_out_rel).resolve()
+        pos_list = list(args)
+        kw_copy = dict(user_kwargs)
+        state = _SpawnState()
+
+        def _run_spawn() -> Any:
+            from runplz.metrics import read_receipt_metrics
+
+            try:
+                if eff_retries == 0 or self.app._is_detached_dispatch(
+                    backend_kwargs_snapshot, self
+                ):
+                    state.attempts = 1
+                    return self.app._dispatch(
+                        self,
+                        list(pos_list),
+                        dict(kw_copy),
+                        outputs_dir_override=spawn_out_rel,
+                        backend_kwargs_override=backend_kwargs_snapshot,
+                        _attempt=1,
+                    )
+                val, attempts = self._execute_with_retries(
+                    list(pos_list),
+                    dict(kw_copy),
+                    outputs_dir_override=spawn_out_rel,
+                    backend_kwargs_override=backend_kwargs_snapshot,
+                    clean_dir_on_retry=spawn_out_abs,
+                    on_attempt=lambda a: setattr(state, "attempts", a),
+                    retries=eff_retries,
+                    retry_delay=float(eff_delay),
+                    retry_backoff=float(eff_backoff),
+                    retry_types=retry_types,
+                    retry_memory_multiplier=float(eff_mem_mult),
+                    max_memory=float(eff_max_mem) if eff_max_mem is not None else None,
+                    retry_timeout_multiplier=float(eff_timeout_mult),
+                )
+                state.attempts = attempts
+                return val
+            finally:
+                state.metrics = read_receipt_metrics(spawn_out_abs)
+
+        pool = self.app._get_spawn_executor()
+        fut = pool.submit(_run_spawn)
+        return RemoteFuture(
+            function=self,
+            args=tuple(args),
+            kwargs=kw_copy,
+            outputs_dir=spawn_out_abs,
+            future=fut,
+            _state=state,
+        )
 
     def map(
         self,
@@ -809,6 +1131,33 @@ class App:
         # neither erase a standing choice nor survive into the next bind.
         self._repo_root_value: Optional[Path] = None
         self._repo_root_assigned: Optional[Path] = None
+        self._spawn_lock = threading.Lock()
+        self._spawn_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+    def _get_spawn_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._spawn_lock:
+            if self._spawn_executor is None:
+                self._spawn_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_DEFAULT_SPAWN_MAX_CONCURRENCY,
+                    thread_name_prefix=f"runplz-spawn-{self.name}",
+                )
+                app_ref = weakref.ref(self)
+
+                def _cleanup_pool() -> None:
+                    app_obj = app_ref()
+                    if app_obj is not None:
+                        app_obj.shutdown_spawn_pool(wait=False)
+
+                atexit.register(_cleanup_pool)
+            return self._spawn_executor
+
+    def shutdown_spawn_pool(self, *, wait: bool = True) -> None:
+        """Shut down the background thread pool created by :meth:`Function.spawn`."""
+        with self._spawn_lock:
+            pool = self._spawn_executor
+            self._spawn_executor = None
+        if pool is not None:
+            pool.shutdown(wait=wait)
 
     def function(
         self,
