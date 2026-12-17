@@ -1099,7 +1099,9 @@ def run(
 ) -> Any:
     """Dispatch ``function(*args, **kwargs)`` to a Cloudflare Container."""
     repo = app.require_repo_root(context="cloudflare.run()")
-    config = app.cloudflare_config
+    from runplz.config import resolve_backend_config
+
+    config = resolve_backend_config(app, "cloudflare", function)
     instance_type = select_instance_type(function, config)
 
     detached = config.detach if detach is None else detach

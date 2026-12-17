@@ -118,6 +118,16 @@ def test_render_sbatch_script_all_runtimes_and_secret_redaction():
     assert "#SBATCH --partition=a100-gpu" in s_app
     assert "#SBATCH --account=pirl" in s_app
     assert "#SBATCH --qos=gpu_access" in s_app
+    # Slurm stops parsing #SBATCH directives at the first executable statement:
+    # every #SBATCH line must appear before `set -euo pipefail` and any other command.
+    s_lines = s_app.splitlines()
+    assert s_lines[0] == "#!/usr/bin/env bash"
+    first_exec_idx = next(
+        i for i, ln in enumerate(s_lines[1:], start=1) if ln.strip() and not ln.startswith("#")
+    )
+    assert s_lines[first_exec_idx] == "set -euo pipefail"
+    sbatch_indices = [i for i, ln in enumerate(s_lines) if ln.startswith("#SBATCH")]
+    assert sbatch_indices and max(sbatch_indices) < first_exec_idx
     assert "#SBATCH --cpus-per-task=8" in s_app
     assert "#SBATCH --mem=33280M" in s_app
     assert "#SBATCH --gres=gpu:a100:2" in s_app
@@ -457,3 +467,142 @@ def test_slurm_local_collect_status_tail_kill_and_errors(tmp_path, capsys):
         slurm.subprocess, "run", return_value=_completed(stdout="FAILED|bad:0\n")
     ):
         assert slurm._query_sacct_result("1", host=None, ssh_opts=ssh_opts) == ("FAILED", 1)
+
+
+def test_slurm_partition_and_qos_routing_mixed_stages(tmp_path):
+    """#256: GPU auto-routing, CPU fallback, and explicit per-function overrides in one App."""
+    script = _make_script(tmp_path)
+    repo = script.parent
+
+    with pytest.raises(ValueError, match="SlurmConfig.gpu_partition"):
+        SlurmConfig(gpu_partition="   ")
+    with pytest.raises(ValueError, match="SlurmConfig.gpu_qos"):
+        SlurmConfig(gpu_qos="")
+
+    cfg = SlurmConfig(
+        partition="general",
+        qos="normal",
+        gpu_partition="l4-gpu",
+        gpu_qos="gpu_access",
+        work_dir=str(tmp_path / "work"),
+        poll_interval_s=0.01,
+    )
+    app = App("hetero-pipeline", slurm_config=cfg)
+    img = Image.from_registry("python:3.11-slim")
+
+    @app.function(image=img, gpu="L4", min_cpu=8, min_memory=32)
+    def gpu_stage():
+        return "gpu"
+
+    @app.function(image=img, min_cpu=4, min_memory=16)
+    def cpu_stage():
+        return "cpu"
+
+    @app.function(
+        image=img,
+        min_cpu=16,
+        min_memory=256,
+        backend_config={"slurm": {"partition": "bigmem", "qos": "bigmem_access"}},
+    )
+    def bigmem_stage():
+        return "bigmem"
+
+    @app.function(
+        image=img,
+        gpu="A100",
+        backend_config={"slurm": {"partition": "a100-dedicated"}},
+    )
+    def custom_gpu_stage():
+        return "a100"
+
+    @app.function(
+        image=img,
+        gpu="H100",
+        backend_config={"slurm": {"gpu_partition": "h100-gpu", "gpu_qos": "h100_qos"}},
+    )
+    def custom_gpu_partition_stage():
+        return "h100"
+
+    for fn in (
+        gpu_stage,
+        cpu_stage,
+        bigmem_stage,
+        custom_gpu_stage,
+        custom_gpu_partition_stage,
+    ):
+        fn.module_file = str(script)
+
+    assert slurm.resolve_partition_and_qos(gpu_stage, cfg) == ("l4-gpu", "gpu_access")
+    assert slurm.resolve_partition_and_qos(cpu_stage, cfg) == ("general", "normal")
+    assert slurm.resolve_partition_and_qos(bigmem_stage, cfg) == ("bigmem", "bigmem_access")
+    # Explicit per-function partition wins over SlurmConfig.gpu_partition,
+    # while gpu_qos still applies.
+    assert slurm.resolve_partition_and_qos(custom_gpu_stage, cfg) == (
+        "a100-dedicated",
+        "gpu_access",
+    )
+    assert slurm.resolve_partition_and_qos(custom_gpu_partition_stage, cfg) == (
+        "h100-gpu",
+        "h100_qos",
+    )
+
+    # GPU function falls back to default partition/qos when gpu_partition/gpu_qos are unset.
+    plain_cfg = SlurmConfig(partition="general", qos="normal")
+    assert slurm.resolve_partition_and_qos(gpu_stage, plain_cfg) == ("general", "normal")
+
+    def render(fn):
+        return slurm.render_sbatch_script(
+            job_name=f"runplz-{fn.name}-1",
+            run_dir="/w/r",
+            repo_dir="/w/r/repo",
+            out_dir="/w/r/out",
+            log_path="/w/r/slurm.log",
+            script_rel="job.py",
+            function=fn,
+            config=cfg,
+            env={"RUNPLZ_FUNCTION": fn.name},
+        )
+
+    s_gpu = render(gpu_stage)
+    assert "#SBATCH --partition=l4-gpu" in s_gpu
+    assert "#SBATCH --qos=gpu_access" in s_gpu
+    assert "#SBATCH --gres=gpu:l4:1" in s_gpu
+
+    s_cpu = render(cpu_stage)
+    assert "#SBATCH --partition=general" in s_cpu
+    assert "#SBATCH --qos=normal" in s_cpu
+    assert "--gres=" not in s_cpu
+
+    s_bigmem = render(bigmem_stage)
+    assert "#SBATCH --partition=bigmem" in s_bigmem
+    assert "#SBATCH --qos=bigmem_access" in s_bigmem
+    assert "#SBATCH --mem=262144M" in s_bigmem
+
+    s_custom_gpu = render(custom_gpu_stage)
+    assert "#SBATCH --partition=a100-dedicated" in s_custom_gpu
+    assert "#SBATCH --qos=gpu_access" in s_custom_gpu
+
+    # End-to-end mocked dispatch records resolved partition/qos in receipt.
+    submitted_scripts: dict[str, str] = {}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "sbatch":
+            p = Path(cmd[2])
+            submitted_scripts["text"] = p.read_text(encoding="utf-8")
+            return _completed(stdout="424242\n")
+        if cmd[0] == "squeue":
+            return _completed(stdout="")
+        if cmd[0] == "sacct":
+            return _completed(stdout="COMPLETED|0:0\n")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    out_dir = tmp_path / "bigmem_out"
+    app.bind("slurm", outputs_dir=str(out_dir), repo_root=repo)
+    with mock.patch.object(slurm.subprocess, "run", side_effect=fake_run):
+        bigmem_stage.remote()
+
+    assert "#SBATCH --partition=bigmem" in submitted_scripts["text"]
+    assert "#SBATCH --qos=bigmem_access" in submitted_scripts["text"]
+    receipt = json.loads((out_dir / ".runplz" / "run.json").read_text(encoding="utf-8"))
+    assert receipt["partition"] == "bigmem"
+    assert receipt["qos"] == "bigmem_access"

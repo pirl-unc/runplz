@@ -19,13 +19,19 @@ __all__ = [
     "ColabConfig",
     "CloudflareConfig",
     "SlurmConfig",
+    "BACKEND_CONFIG_TYPES",
+    "BACKEND_CONFIG_ATTRS",
+    "validate_backend_config_overrides",
+    "apply_backend_config_overrides",
+    "resolve_backend_config",
 ]
 
 
 import os
 import re
-from dataclasses import dataclass
-from typing import Optional
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
+from typing import Any, Optional
 
 _VALID_BREV_MODES = ("vm", "container")
 _VALID_BREV_ON_FINISH = ("stop", "delete", "leave")
@@ -590,8 +596,10 @@ class SlurmConfig:
 
     host: Optional[str] = None
     partition: Optional[str] = None
+    gpu_partition: Optional[str] = None
     account: Optional[str] = None
     qos: Optional[str] = None
+    gpu_qos: Optional[str] = None
     gres: Optional[str] = None
     runtime: str = "apptainer"
     image_uri: Optional[str] = None
@@ -609,8 +617,10 @@ class SlurmConfig:
         for field_name in (
             "host",
             "partition",
+            "gpu_partition",
             "account",
             "qos",
+            "gpu_qos",
             "gres",
             "image_uri",
             "work_dir",
@@ -721,3 +731,106 @@ def _validate_remote_common(
             f"{cls_name}.ssh_ready_wait_seconds must be a positive int; "
             f"got {cfg.ssh_ready_wait_seconds!r}."
         )
+
+
+BACKEND_CONFIG_TYPES: dict[str, type[Any]] = {
+    "brev": BrevConfig,
+    "ssh": SshConfig,
+    "modal": ModalConfig,
+    "gcp": GcpConfig,
+    "aws": AwsConfig,
+    "colab": ColabConfig,
+    "cloudflare": CloudflareConfig,
+    "slurm": SlurmConfig,
+}
+
+BACKEND_CONFIG_ATTRS: dict[str, str] = {name: f"{name}_config" for name in BACKEND_CONFIG_TYPES}
+
+_REQUIRED_CONFIG_BACKENDS = frozenset({"gcp", "aws"})
+
+
+def validate_backend_config_overrides(
+    fn_name: str,
+    backend_config: Optional[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Validate and normalize per-function ``backend_config`` overrides (#256).
+
+    Accepts ``{backend_name: {config_field: value, ...}}`` for any backend that
+    has a ``*Config`` dataclass. Keys are validated eagerly against the target
+    config dataclass's fields so typos fail at decoration time even when running
+    on a different backend; field values are validated via ``dataclasses.replace``
+    when the backend is bound or dispatched.
+    """
+    if backend_config is None:
+        return {}
+    if not isinstance(backend_config, Mapping):
+        raise ValueError(
+            f"@app.function({fn_name}): backend_config must be a mapping of "
+            f"{{backend_name: {{field: value}}}}; got {type(backend_config).__name__}."
+        )
+    valid_backends = tuple(BACKEND_CONFIG_TYPES)
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_backend, raw_overrides in backend_config.items():
+        if not isinstance(raw_backend, str) or raw_backend not in BACKEND_CONFIG_TYPES:
+            raise ValueError(
+                f"@app.function({fn_name}): backend_config key {raw_backend!r} is not a "
+                f"configurable backend; expected one of {valid_backends}."
+            )
+        if not isinstance(raw_overrides, Mapping):
+            raise ValueError(
+                f"@app.function({fn_name}): backend_config[{raw_backend!r}] must be a "
+                f"dict of {BACKEND_CONFIG_TYPES[raw_backend].__name__} field overrides; "
+                f"got {type(raw_overrides).__name__}."
+            )
+        config_cls = BACKEND_CONFIG_TYPES[raw_backend]
+        valid_fields = {f.name for f in fields(config_cls)}
+        cleaned: dict[str, Any] = {}
+        for field_name, val in raw_overrides.items():
+            if not isinstance(field_name, str) or field_name not in valid_fields:
+                raise ValueError(
+                    f"@app.function({fn_name}): unknown {config_cls.__name__} field "
+                    f"{field_name!r} in backend_config[{raw_backend!r}]; valid fields: "
+                    f"{sorted(valid_fields)}."
+                )
+            cleaned[field_name] = val
+        if cleaned:
+            normalized[raw_backend] = cleaned
+    return normalized
+
+
+def apply_backend_config_overrides(base_config: Any, backend: str, function: Any) -> Any:
+    """Return ``base_config`` with any per-function ``backend_config[backend]`` applied.
+
+    Returns a fresh frozen dataclass instance via ``dataclasses.replace`` (which
+    runs ``__post_init__`` validation) without mutating ``base_config``.
+    """
+    if (
+        base_config is None
+        or function is None
+        or isinstance(base_config, type)
+        or not is_dataclass(base_config)
+    ):
+        return base_config
+    raw_bc = getattr(function, "backend_config", None)
+    if not isinstance(raw_bc, Mapping):
+        return base_config
+    overrides = raw_bc.get(backend)
+    if not isinstance(overrides, Mapping) or not overrides:
+        return base_config
+    return replace(base_config, **dict(overrides))
+
+
+def resolve_backend_config(app: Any, backend: str, function: Any = None) -> Any:
+    """Resolve the effective config dataclass for ``(app, backend, function)``.
+
+    Starts from ``getattr(app, f"{backend}_config")`` (constructing the default
+    dataclass when unset for optional-config backends), then overlays any
+    per-function overrides from ``function.backend_config[backend]``.
+    """
+    if backend not in BACKEND_CONFIG_TYPES:
+        return None
+    attr = BACKEND_CONFIG_ATTRS[backend]
+    base_cfg = getattr(app, attr, None)
+    if base_cfg is None and backend not in _REQUIRED_CONFIG_BACKENDS:
+        base_cfg = BACKEND_CONFIG_TYPES[backend]()
+    return apply_backend_config_overrides(base_cfg, backend, function)

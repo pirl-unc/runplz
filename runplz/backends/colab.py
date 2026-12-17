@@ -1179,7 +1179,9 @@ def build_colab_mount_specs(resolved_volumes, cfg) -> tuple[list[dict[str, Any]]
 
 def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Optional[bool] = None):
     """Provision a Colab session, run the function via bootstrap, and collect outputs."""
-    cfg = app.colab_config
+    from runplz.config import resolve_backend_config
+
+    cfg = resolve_backend_config(app, "colab", function)
     effective_detach = cfg.detach if detach is None else bool(detach)
     gpu_flag, tpu_flag, want_high_mem = _validate_function(function, cfg)
     if not cfg.dry_run:

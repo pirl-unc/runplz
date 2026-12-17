@@ -50,6 +50,7 @@ import tempfile
 from pathlib import Path
 
 from runplz.backends.listing import JobRecord
+from runplz.config import resolve_backend_config
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
 _ENTRYPOINT_TEMPLATE = '''\
@@ -342,6 +343,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         ) from exc
 
     repo = app.require_repo_root(context="modal.run()")
+    modal_cfg = resolve_backend_config(app, "modal", function)
 
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
@@ -351,7 +353,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     image_src = _render_modal_image(
         function.image,
         repo=repo,
-        exclude=app.modal_config.exclude,
+        exclude=modal_cfg.exclude,
         script_rel=rel_script,
     )
     image_src += "\nimage = image.env(_CONTAINER_ENV)"
@@ -408,7 +410,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         staged_volumes=staged_volumes,
         outputs=outputs,
     )
-    detached = app.modal_config.detach if detach is None else detach
+    detached = modal_cfg.detach if detach is None else detach
     if not isinstance(detached, bool):
         raise ValueError("detach must be a bool or None.")
     receipt_path = None

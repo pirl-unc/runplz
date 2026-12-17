@@ -29,12 +29,14 @@ import re
 import shutil
 import time
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 from runplz.backends import registry
 from runplz.config import (
+    BACKEND_CONFIG_TYPES,
     AwsConfig,
     BrevConfig,
     CloudflareConfig,
@@ -43,6 +45,8 @@ from runplz.config import (
     ModalConfig,
     SlurmConfig,
     SshConfig,
+    resolve_backend_config,
+    validate_backend_config_overrides,
 )
 from runplz.image import Image
 
@@ -96,6 +100,7 @@ class Function:
         volumes: Optional[dict] = None,
         outputs: Any = None,
         secrets: Optional[Iterable[str]] = None,
+        backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ):
         # min_gpus is the canonical name going forward (parallels min_cpu /
         # min_memory / min_gpu_memory). num_gpus is the legacy alias — kept
@@ -161,8 +166,82 @@ class Function:
         # `check_preconditions`. v1 keys: shm_gb, disk_free_gb, gpu_count,
         # gpu_memory_gb. Issue #56.
         self.preconditions = _normalize_preconditions(fn_name, preconditions)
+        self.backend_config = validate_backend_config_overrides(fn_name, backend_config)
         self.name = fn_name
         self.module_file = str(Path(inspect.getfile(fn)).resolve())
+
+    def with_options(self, **overrides: Any) -> "Function":
+        """Return a shallow copy of this Function with updated resource/config options.
+
+        Thread-safe and non-mutating: the original ``Function`` and ``App``
+        registration remain untouched. ``backend_config`` overrides are merged
+        per backend key with any overrides already declared on this function.
+        """
+        allowed = {
+            "image",
+            "gpu",
+            "min_cpu",
+            "min_memory",
+            "min_gpu_memory",
+            "min_disk",
+            "num_gpus",
+            "min_gpus",
+            "timeout",
+            "env",
+            "preconditions",
+            "volumes",
+            "outputs",
+            "secrets",
+            "backend_config",
+        }
+        unknown = sorted(set(overrides) - allowed)
+        if unknown:
+            raise TypeError(
+                f"{self.name}.with_options() got unexpected keyword argument(s): "
+                f"{', '.join(unknown)}"
+            )
+        merged_bc: dict[str, dict[str, Any]] = {k: dict(v) for k, v in self.backend_config.items()}
+        if "backend_config" in overrides:
+            extra_bc = validate_backend_config_overrides(self.name, overrides["backend_config"])
+            for backend_name, field_map in extra_bc.items():
+                merged_bc.setdefault(backend_name, {}).update(field_map)
+
+        has_min_gpus = "min_gpus" in overrides
+        has_num_gpus = "num_gpus" in overrides
+        if has_min_gpus and has_num_gpus:
+            min_gpus_arg = overrides["min_gpus"]
+            num_gpus_arg = overrides["num_gpus"]
+        elif has_min_gpus:
+            min_gpus_arg = overrides["min_gpus"]
+            num_gpus_arg = 1
+        elif has_num_gpus:
+            min_gpus_arg = None
+            num_gpus_arg = overrides["num_gpus"]
+        else:
+            min_gpus_arg = None
+            num_gpus_arg = self.num_gpus
+
+        clone = Function(
+            self.app,
+            self.fn,
+            image=overrides.get("image", self.image),
+            gpu=overrides.get("gpu", self.gpu),
+            min_cpu=overrides.get("min_cpu", self.min_cpu),
+            min_memory=overrides.get("min_memory", self.min_memory),
+            min_gpu_memory=overrides.get("min_gpu_memory", self.min_gpu_memory),
+            min_disk=overrides.get("min_disk", self.min_disk),
+            num_gpus=num_gpus_arg,
+            min_gpus=min_gpus_arg,
+            timeout=overrides.get("timeout", self.timeout),
+            env=dict(overrides.get("env", self.env)),
+            preconditions=dict(overrides.get("preconditions", self.preconditions)),
+            volumes=dict(overrides.get("volumes", self.volumes)),
+            outputs=overrides.get("outputs", self.outputs),
+            secrets=overrides.get("secrets", self.secrets),
+            backend_config=merged_bc,
+        )
+        clone.module_file = self.module_file
+        return clone
 
     def local(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
@@ -501,6 +580,7 @@ class App:
         volumes: Optional[dict] = None,
         outputs: Any = None,
         secrets: Optional[Iterable[str]] = None,
+        backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -520,6 +600,7 @@ class App:
                 volumes=volumes,
                 outputs=outputs,
                 secrets=secrets,
+                backend_config=backend_config,
             )
             self.functions[f.name] = f
             return f
@@ -629,6 +710,8 @@ class App:
                 resolve_volumes(backend, fn.volumes, fn_name=fn.name)
             if fn.outputs:
                 validate_outputs(fn.outputs, fn_name=fn.name)
+            if backend in BACKEND_CONFIG_TYPES and backend in fn.backend_config:
+                resolve_backend_config(self, backend, fn)
         if not outputs_dir or not str(outputs_dir).strip():
             raise ValueError("outputs_dir must be a non-empty path string.")
         # Only needed to *infer* the repo root — with one handed in, or a
@@ -771,18 +854,17 @@ class App:
             )
         return module, repo_root
 
-    def _is_detached_dispatch(self, call_kwargs: dict) -> bool:
+    def resolve_config(self, backend: str, function: Optional[Function] = None) -> Any:
+        """Return the effective backend config for ``(self, backend, function)``."""
+        return resolve_backend_config(self, backend, function)
+
+    def _is_detached_dispatch(self, call_kwargs: dict, function: Optional[Function] = None) -> bool:
         detach = call_kwargs.get("detach")
         if detach is not None:
             return bool(detach)
-        if self._backend == "modal":
-            return bool(getattr(self.modal_config, "detach", False))
-        if self._backend == "cloudflare":
-            return bool(getattr(self.cloudflare_config, "detach", False))
-        if self._backend == "slurm":
-            return bool(getattr(self.slurm_config, "detach", False))
-        if self._backend == "colab":
-            return bool(getattr(self.colab_config, "detach", False))
+        if self._backend in ("modal", "cloudflare", "slurm", "colab"):
+            cfg = resolve_backend_config(self, self._backend, function)
+            return bool(getattr(cfg, "detach", False))
         return False
 
     def _dispatch(
@@ -800,7 +882,7 @@ class App:
         if outputs_dir_override is not None:
             call_kwargs["outputs_dir"] = outputs_dir_override
         outputs_dir = call_kwargs.get("outputs_dir", "out")
-        detached = self._is_detached_dispatch(call_kwargs)
+        detached = self._is_detached_dispatch(call_kwargs, function)
         if not detached:
             clear_rpc_result(outputs_dir)
         ret = module.run(self, function, args, kwargs, **call_kwargs)

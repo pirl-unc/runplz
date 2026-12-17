@@ -182,3 +182,8 @@
   incident. Reproduce a guard bypass by classification with execution stubbed, never by
   running the suite unguarded; the second one executed real `brev create` and
   `aws ec2 run-instances` on a developer laptop.
+- Slurm `sbatch` stops parsing `#SBATCH` directives at the first non-comment, non-blank shell
+  statement. Emitting `set -euo pipefail` before `#SBATCH` caused real `sbatch` to silently
+  ignore every resource/partition/QoS/output directive while string-matching unit tests passed.
+  Always assert structural header placement in tests and verify generated scheduler scripts
+  against a real scheduler.
