@@ -21,6 +21,7 @@ __all__ = [
 
 import os
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
@@ -35,6 +36,18 @@ from runplz.storage.runtime import (
 )
 
 IMAGE_TAG_DEFAULT = "runplz-local"
+_BUILD_LOCKS_GUARD = threading.Lock()
+_BUILD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _build_lock_for(repo: Path, tag: str) -> threading.Lock:
+    key = (str(repo.resolve()), tag)
+    with _BUILD_LOCKS_GUARD:
+        lock = _BUILD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BUILD_LOCKS[key] = lock
+        return lock
 
 
 def prepare_fanout(
@@ -164,16 +177,17 @@ def _build_image(image, repo: Path, tag: str):
       Dockerfile into `docker build -f - -t <tag> <repo>` so
       `pip_install_local_dir`'s `COPY` can see the repo.
     """
-    if image.dockerfile is not None:
-        df, ctx = image.resolve(repo)
-        cmd = ["docker", "build", "-f", str(df), "-t", tag, str(ctx)]
+    with _build_lock_for(repo, tag):
+        if image.dockerfile is not None:
+            df, ctx = image.resolve(repo)
+            cmd = ["docker", "build", "-f", str(df), "-t", tag, str(ctx)]
+            _print_cmd(cmd)
+            subprocess.run(cmd, check=True)
+            return
+        dockerfile_text = image.render_dockerfile()
+        cmd = ["docker", "build", "-f", "-", "-t", tag, str(repo)]
         _print_cmd(cmd)
-        subprocess.run(cmd, check=True)
-        return
-    dockerfile_text = image.render_dockerfile()
-    cmd = ["docker", "build", "-f", "-", "-t", tag, str(repo)]
-    _print_cmd(cmd)
-    subprocess.run(cmd, check=True, input=dockerfile_text, text=True)
+        subprocess.run(cmd, check=True, input=dockerfile_text, text=True)
 
 
 def _nvidia_available() -> bool:

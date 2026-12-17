@@ -35,7 +35,7 @@ operations on long-running runs.
 """
 
 from runplz import storage
-from runplz.app import App, Function, MapError, ShardResult
+from runplz.app import App, Function, GatherError, MapError, RemoteFuture, ShardResult, gather
 from runplz.config import (
     AwsConfig,
     BrevConfig,
@@ -60,6 +60,9 @@ __all__ = [
     "Function",
     "ShardResult",
     "MapError",
+    "RemoteFuture",
+    "GatherError",
+    "gather",
     "JobFailureError",
     "OutOfMemoryError",
     "JobTimeoutError",

@@ -986,7 +986,7 @@ def run(
         raise RuntimeError(f"sbatch returned empty job ID (stderr: {submit.stderr.strip()})")
     slurm_job_id = raw_job_id[0].strip().split(";", 1)[0]
 
-    out_path = Path(outputs_dir).resolve()
+    out_path = (repo_root / outputs_dir).resolve()
     metadata_only = bool(output_dests)
     receipt: dict[str, Any] = {
         "schema_version": 1,
