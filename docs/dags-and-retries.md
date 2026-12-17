@@ -53,12 +53,24 @@ from runplz import Retries
         memory_multiplier=2.0,   # scales min_memory on OutOfMemoryError (16 -> 32 -> 64 GB)
         max_memory=128,          # upper cap in GB
         timeout_multiplier=1.5,  # scales timeout (+ max_runtime_seconds) on JobTimeoutError
+        checkpoint_uri="r2://my-bucket/runs/exp1/ckpt",  # optional persistent checkpoint URI
+        checkpoint_interval=300, # periodic sync interval in seconds (also flushes on SIGTERM/exit)
     ),
 )
 def heavy_stage(sample: str): ...
 ```
 
 `retries=` works identically on `@app.function(...)`, `fn.with_options(retries=...)`, `fn.remote(..., retries=...)`, `fn.spawn(..., retries=...)`, `fn.map(..., retries=...)`, and `fn.starmap(..., retries=...)`.
+
+### Checkpoint-aware retries (`RUNPLZ_ATTEMPT` + `checkpoint_uri`)
+
+Every attempt injects retry metadata into the worker environment across all backends:
+- `RUNPLZ_ATTEMPT` — 1-based attempt number (`1`, `2`, ...)
+- `RUNPLZ_MAX_ATTEMPTS` — total configured attempts (`max_retries + 1`)
+- `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `oom`, `timeout`, or `error`) when `attempt > 1`
+- `RUNPLZ_CHECKPOINT_DIR` — worker directory synced to/from `Retries(checkpoint_uri=...)` (defaults to `$RUNPLZ_OUT/checkpoints`)
+
+When `checkpoint_uri` is set (`r2://`, `s3://`, `gs://`, `drive://`, `file://`, local path, or `storage.ref(...)`), `runplz` automatically forwards matching credentials/profiles, pre-stages existing checkpoints into `$RUNPLZ_CHECKPOINT_DIR` before your function starts, and syncs new/modified files back periodically, on `SIGTERM`, and on exit.
 
 ### Typed failure hierarchy
 

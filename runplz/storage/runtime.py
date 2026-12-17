@@ -15,6 +15,8 @@ __all__ = [
     "ENV_VOLUMES",
     "ENV_OUTPUTS",
     "ENV_RUN_ID",
+    "ENV_CHECKPOINT_REF",
+    "ENV_SYNC_OUTPUTS_REF",
     "RPC_TYPE_KEY",
     "RPC_RESULT_RELPATH",
     "encode_rpc_value",
@@ -37,12 +39,19 @@ __all__ = [
     "rehydrate_runtime_profiles",
     "build_bootstrap_env",
     "resolve_host_bind_mount",
+    "coerce_sync_ref",
+    "sync_dir_from_uri",
+    "sync_dir_to_uri",
+    "PeriodicDirSyncer",
 ]
 
+import fnmatch
 import json
 import os
 import re
+import sys
 import tempfile
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
@@ -63,6 +72,8 @@ ENV_STORAGE_PROFILES = "RUNPLZ_STORAGE_PROFILES"
 ENV_VOLUMES = "RUNPLZ_VOLUMES"
 ENV_OUTPUTS = "RUNPLZ_OUTPUTS"
 ENV_RUN_ID = "RUNPLZ_RUN_ID"
+ENV_CHECKPOINT_REF = "RUNPLZ_CHECKPOINT_REF"
+ENV_SYNC_OUTPUTS_REF = "RUNPLZ_SYNC_OUTPUTS_REF"
 RPC_TYPE_KEY = "__runplz_type__"
 RPC_RESULT_RELPATH = ".runplz/result.json"
 
@@ -547,6 +558,22 @@ def _collect_function_storage_refs(
                 pass
     for dest in function_outputs(function):
         refs.append(dest.target)
+    retries_obj = getattr(function, "retries", None)
+    ckpt_uri = getattr(retries_obj, "checkpoint_uri", None) if retries_obj is not None else None
+    if ckpt_uri is not None:
+        try:
+            refs.append(coerce_sync_ref(ckpt_uri))
+        except Exception:
+            pass
+    raw_env = getattr(function, "env", None)
+    if isinstance(raw_env, Mapping):
+        for env_key in (ENV_CHECKPOINT_REF, ENV_SYNC_OUTPUTS_REF):
+            raw_ref = raw_env.get(env_key)
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                try:
+                    refs.append(StorageRef.from_dict(json.loads(raw_ref)))
+                except Exception:
+                    pass
     if args:
         _collect_storage_refs_from_value(args, refs)
     if kwargs:
@@ -696,6 +723,14 @@ def build_bootstrap_env(
         active_schemes.add(dest.target.scheme)
     rpc_refs: list[StorageRef] = []
     _collect_storage_refs_from_value((args, kwargs), rpc_refs)
+    if user_env:
+        for env_key in (ENV_CHECKPOINT_REF, ENV_SYNC_OUTPUTS_REF):
+            raw_ref = user_env.get(env_key)
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                try:
+                    rpc_refs.append(StorageRef.from_dict(json.loads(raw_ref)))
+                except Exception:
+                    pass
     for r in rpc_refs:
         active_schemes.add(r.scheme)
     for scheme in sorted(active_schemes):
@@ -709,7 +744,9 @@ def build_bootstrap_env(
             env[str(k)] = str(v)
     if run_id:
         env[ENV_RUN_ID] = run_id
-    profiles = collect_runtime_profiles(staged_volumes, outputs, rpc_values=(args, kwargs))
+    profiles = collect_runtime_profiles(
+        staged_volumes, outputs, rpc_values=(args, kwargs, rpc_refs)
+    )
     if profiles:
         env[ENV_STORAGE_PROFILES] = json.dumps([p.to_dict() for p in profiles])
     if staged_volumes:
@@ -755,3 +792,215 @@ def resolve_host_bind_mount(
     else:
         host_path = rv.source.location
     return build_container_bind(host_path, rv.target, access=rv.access)
+
+
+def coerce_sync_ref(raw: Any, *, drive_mount_point: Optional[str] = None) -> StorageRef:
+    """Coerce a checkpoint or output-sync target URI / path / ``StorageRef`` (#273, #274).
+
+    Supports object stores (``r2://``, ``s3://``, ``gs://``, ``b2://``), local
+    paths / ``file://``, and ``drive://MyDrive/...`` (mapped onto the active
+    Colab Drive mount point when resolved inside a worker).
+    """
+    if isinstance(raw, StorageRef):
+        ref = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise StorageConfigError("Sync URI must be non-empty.")
+        ref = parse_ref(text) if "://" in text else StorageRef(scheme="file", location=text)
+    else:
+        raise StorageConfigError(f"Unsupported sync target: {raw!r}.")
+    if ref.scheme == "drive":
+        mp = (
+            drive_mount_point or os.environ.get("RUNPLZ_DRIVE_MOUNT_POINT") or "/content/drive"
+        ).rstrip("/")
+        sub = ref.location.lstrip("/")
+        local_loc = f"{mp}/{sub}" if sub else mp
+        return StorageRef(scheme="file", location=local_loc, kind="prefix")
+    return ref
+
+
+def _child_sync_ref(base_ref: StorageRef, rel_posix: str) -> StorageRef:
+    clean_rel = rel_posix.lstrip("/")
+    if base_ref.scheme in ("file", "local"):
+        dest_path = str(Path(base_ref.location) / clean_rel)
+        return StorageRef(
+            scheme=base_ref.scheme,
+            location=dest_path,
+            provider=base_ref.provider,
+            profile=base_ref.profile,
+            kind="file",
+        )
+    base_loc = base_ref.location.rstrip("/")
+    return StorageRef(
+        scheme=base_ref.scheme,
+        location=f"{base_loc}/{clean_rel}" if base_loc else clean_rel,
+        provider=base_ref.provider,
+        profile=base_ref.profile,
+        kind="file",
+    )
+
+
+def _relative_entry_path(base_ref: StorageRef, entry_ref: StorageRef) -> Optional[str]:
+    if base_ref.scheme in ("file", "local"):
+        base_root = Path(base_ref.location).expanduser().resolve()
+        entry_path = Path(entry_ref.location).expanduser().resolve()
+        try:
+            rel = entry_path.relative_to(base_root).as_posix()
+        except ValueError:
+            rel = entry_path.name
+        return rel if rel and rel != "." else None
+    prefix = base_ref.location.rstrip("/") + "/"
+    loc = entry_ref.location
+    if loc.startswith(prefix):
+        rel = loc[len(prefix) :].lstrip("/")
+    else:
+        rel = loc.rsplit("/", 1)[-1]
+    return rel or None
+
+
+def sync_dir_from_uri(raw_target: Any, local_dir: Path) -> int:
+    """Restore existing files from ``raw_target`` into ``local_dir`` (#274).
+
+    Missing remote prefixes are treated cleanly as empty (0 files restored) so
+    attempt 1 starts without error.
+    """
+    from runplz.storage.errors import StorageNotFoundError
+
+    ref = coerce_sync_ref(raw_target)
+    provider, profile = resolve_provider(ref)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    token: Optional[str] = None
+    restored = 0
+    while True:
+        try:
+            page = provider.list(ref, token=token, profile=profile)
+        except StorageNotFoundError:
+            return restored
+        for entry in page.entries:
+            if entry.is_dir:
+                continue
+            rel = _relative_entry_path(ref, entry.ref)
+            if not rel or rel.startswith(".runplz/"):
+                continue
+            dest = (local_dir / rel).resolve()
+            try:
+                dest.relative_to(local_dir.resolve())
+            except ValueError:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            provider.materialize(entry.ref, dest, overwrite=True, profile=profile)
+            restored += 1
+        if not page.truncated or not page.next_token:
+            break
+        token = page.next_token
+    return restored
+
+
+def _matches_sync_patterns(rel_posix: str, patterns: Sequence[str]) -> bool:
+    if not patterns:
+        return True
+    name = rel_posix.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat) for pat in patterns)
+
+
+def sync_dir_to_uri(
+    local_dir: Path,
+    raw_target: Any,
+    *,
+    include: Sequence[str] = (),
+    state: Optional[dict[str, tuple[int, int]]] = None,
+) -> int:
+    """Incrementally upload new/changed files in ``local_dir`` to ``raw_target`` (#273, #274)."""
+    if not local_dir.is_dir():
+        return 0
+    ref = coerce_sync_ref(raw_target)
+    provider, profile = resolve_provider(ref)
+    root = local_dir.resolve()
+    uploaded = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".runplz")
+        for fname in sorted(filenames):
+            if fname.startswith(".runplz-tmp-"):
+                continue
+            path = Path(dirpath) / fname
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if not _matches_sync_patterns(rel, include):
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            sig = (st.st_mtime_ns, st.st_size)
+            if state is not None and state.get(rel) == sig:
+                continue
+            dest_ref = _child_sync_ref(ref, rel)
+            provider.put(dest_ref, path, overwrite=True, profile=profile)
+            if state is not None:
+                state[rel] = sig
+            uploaded += 1
+    return uploaded
+
+
+class PeriodicDirSyncer:
+    """Background daemon that periodically syncs a local worker directory to a URI (#273, #274)."""
+
+    def __init__(
+        self,
+        local_dir: Path,
+        target: Any,
+        *,
+        interval_s: float = 300.0,
+        include: Sequence[str] = (),
+        label: str = "sync",
+    ) -> None:
+        self.local_dir = Path(local_dir)
+        self.target = target
+        self.interval_s = max(0.0, float(interval_s))
+        self.include = tuple(include)
+        self.label = label
+        self._state: dict[str, tuple[int, int]] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def flush(self) -> int:
+        with self._lock:
+            try:
+                return sync_dir_to_uri(
+                    self.local_dir,
+                    self.target,
+                    include=self.include,
+                    state=self._state,
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort durability sync
+                print(
+                    f"[runplz] warning: {self.label} sync failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0
+
+    def start(self) -> None:
+        if self.interval_s <= 0 or self._thread is not None:
+            return
+
+        def _loop() -> None:
+            while not self._stop.wait(self.interval_s):
+                self.flush()
+
+        self._thread = threading.Thread(
+            target=_loop,
+            name=f"runplz-{self.label}-sync",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> int:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        return self.flush()

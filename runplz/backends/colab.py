@@ -54,6 +54,7 @@ REMOTE_WORKSPACE = "/content/workspace"
 REMOTE_OUT = "/content/out"
 _REMOTE_REPO_TAR = "/content/runplz-repo.tar.gz"
 _REMOTE_OUT_TAR = "/content/runplz-out.tar.gz"
+_REMOTE_OUT_SNAPSHOT_TAR = "/content/runplz-out-snapshot.tar.gz"
 _REMOTE_RESULT_JSON = "/content/runplz-result.json"
 _REMOTE_WORKER_PY = "/content/runplz-worker.py"
 _REMOTE_JOB_LOG = "/content/runplz-job.log"
@@ -101,6 +102,7 @@ _SESSION_LINE_RE = re.compile(
 _WORKER_TEMPLATE = '''\
 """Generated detached Google Colab worker for runplz. Do not edit."""
 
+import fnmatch
 import importlib.util
 import json
 import os
@@ -126,6 +128,9 @@ _CONTAINER_ENV = {container_env!r}
 _PRECONDITIONS = {preconditions!r}
 _TIMEOUT = {timeout!r}
 _MOUNT_SPECS = []
+_SYNC_SNAPSHOT_INTERVAL = 0
+_SYNC_SNAPSHOT_PATTERNS = ()
+_OUT_SNAPSHOT_TAR = os.path.join(os.path.dirname(_OUT_TAR), "runplz-out-snapshot.tar.gz")
 _TERM_GRACE_S = max(
     0.0,
     float(
@@ -137,11 +142,17 @@ _TERM_GRACE_S = max(
 )
 
 
-def _pack_out_dir(out_dir: str, out_tar_tmp: str) -> None:
+def _pack_out_dir(out_dir: str, out_tar_tmp: str, patterns: tuple = ()) -> None:
     """Archive out_dir while dereferencing valid symlinks and skipping broken/cyclic ones."""
     visited_dirs = set()
     root_st = os.stat(out_dir)
     visited_dirs.add((root_st.st_dev, root_st.st_ino))
+
+    def _matches(rel: str, name: str) -> bool:
+        if not patterns:
+            return True
+        clean = rel.lstrip("./")
+        return any(fnmatch.fnmatch(clean, p) or fnmatch.fnmatch(name, p) for p in patterns)
 
     def _walk(tar: tarfile.TarFile, cur_dir: str, rel_prefix: str) -> None:
         for entry in sorted(os.scandir(cur_dir), key=lambda e: e.name):
@@ -172,9 +183,10 @@ def _pack_out_dir(out_dir: str, out_tar_tmp: str) -> None:
                     )
                     continue
                 visited_dirs.add(key)
-                tar.add(entry.path, arcname=rel, recursive=False)
+                if not patterns:
+                    tar.add(entry.path, arcname=rel, recursive=False)
                 _walk(tar, entry.path, rel)
-            else:
+            elif _matches(rel, entry.name):
                 tar.add(entry.path, arcname=rel, recursive=False)
 
     with tarfile.open(out_tar_tmp, "w:gz", dereference=True) as tar:
@@ -514,6 +526,8 @@ def _main() -> None:
     exit_code = 1
     error_msg = ""
     active_mounts = []
+    snap_stop = threading.Event()
+    snap_thread = None
     os.makedirs(_OUT_DIR, exist_ok=True)
     try:
         if os.path.exists(_WORKSPACE):
@@ -537,6 +551,18 @@ def _main() -> None:
                     pass
         env["PYTHONUNBUFFERED"] = "1"
         active_mounts = _setup_mounts(env)
+        if _SYNC_SNAPSHOT_INTERVAL > 0:
+            def _snapshot_loop() -> None:
+                while not snap_stop.wait(_SYNC_SNAPSHOT_INTERVAL):
+                    try:
+                        snap_tmp = _OUT_SNAPSHOT_TAR + ".tmp"
+                        _pack_out_dir(_OUT_DIR, snap_tmp, patterns=_SYNC_SNAPSHOT_PATTERNS)
+                        os.replace(snap_tmp, _OUT_SNAPSHOT_TAR)
+                    except Exception:
+                        pass
+
+            snap_thread = threading.Thread(target=_snapshot_loop, daemon=True)
+            snap_thread.start()
         exit_code = _stream(
             [sys.executable, "-m", "runplz._bootstrap"],
             cwd=_WORKSPACE,
@@ -554,6 +580,9 @@ def _main() -> None:
         error_msg = f"{{type(exc).__name__}}: {{exc}}"
         print(f"[runplz] {{error_msg}}", file=sys.stderr, flush=True)
     finally:
+        snap_stop.set()
+        if snap_thread is not None:
+            snap_thread.join(timeout=2.0)
         _teardown_mounts(active_mounts)
         sys.stdout.flush()
         sys.stderr.flush()
@@ -1407,7 +1436,9 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
 
     rel_script = Path(function.module_file).resolve().relative_to(repo)
     from runplz.storage.runtime import (
+        ENV_SYNC_OUTPUTS_REF,
         build_bootstrap_env,
+        coerce_sync_ref,
         function_local_nvme_gb,
         function_outputs,
         function_volumes,
@@ -1415,20 +1446,57 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
     )
     from runplz.storage.volumes import resolve_volumes
 
+    extra_sync_env: dict[str, str] = {}
+    need_drive_mount = False
+    if cfg.sync_outputs_uri:
+        raw_sync_uri = cfg.sync_outputs_uri.strip()
+        if raw_sync_uri.lower().startswith("drive://"):
+            need_drive_mount = True
+        sync_ref = coerce_sync_ref(raw_sync_uri, drive_mount_point=cfg.drive_mount_point)
+        extra_sync_env["RUNPLZ_SYNC_OUTPUTS_URI"] = sync_ref.uri
+        extra_sync_env[ENV_SYNC_OUTPUTS_REF] = json.dumps(sync_ref.to_dict())
+        extra_sync_env["RUNPLZ_SYNC_OUTPUTS_INTERVAL"] = str(cfg.sync_outputs_interval or 300)
+        if cfg.sync_outputs_patterns:
+            extra_sync_env["RUNPLZ_SYNC_OUTPUTS_PATTERNS"] = json.dumps(
+                list(cfg.sync_outputs_patterns)
+            )
+    ckpt_uri = getattr(getattr(function, "retries", None), "checkpoint_uri", None)
+    if isinstance(ckpt_uri, str) and ckpt_uri.strip().lower().startswith("drive://"):
+        need_drive_mount = True
+    if need_drive_mount or cfg.mount_drive:
+        extra_sync_env["RUNPLZ_DRIVE_MOUNT_POINT"] = cfg.drive_mount_point
+
+    dispatch_fn = (
+        function.with_options(env={**function.env, **extra_sync_env})
+        if extra_sync_env and hasattr(function, "with_options")
+        else function
+    )
     _, secret_env = (
-        ((), {}) if cfg.dry_run else resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
+        ((), {}) if cfg.dry_run else resolve_dispatch_secrets(dispatch_fn, args=args, kwargs=kwargs)
     )
     raw_volumes = function_volumes(function)
     resolved_volumes = resolve_volumes("colab", raw_volumes, fn_name=function.name)
     mount_specs, staged_volumes = build_colab_mount_specs(resolved_volumes, cfg)
+    if need_drive_mount and not any(m.get("kind") == "drive" for m in mount_specs):
+        mount_specs.insert(
+            0,
+            {
+                "kind": "drive",
+                "target": cfg.drive_mount_point,
+                "subpath": "",
+                "mount_point": cfg.drive_mount_point,
+                "access": "rw",
+            },
+        )
     outputs = function_outputs(function)
+    merged_user_env = {**function.env, **extra_sync_env}
     container_env = build_bootstrap_env(
         script_path=f"{REMOTE_WORKSPACE}/{rel_script.as_posix()}",
         function_name=function.name,
         args=args,
         kwargs=kwargs,
         out_path=REMOTE_OUT,
-        user_env=function.env,
+        user_env=merged_user_env,
         staged_volumes=staged_volumes,
         outputs=outputs,
         scratch_path="/tmp/runplz-scratch"
@@ -1472,6 +1540,18 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
             worker_src = worker_src.replace(
                 "_MOUNT_SPECS = []", f"_MOUNT_SPECS = {mount_specs!r}", 1
             )
+        if cfg.sync_outputs_interval and not cfg.sync_outputs_uri:
+            worker_src = worker_src.replace(
+                "_SYNC_SNAPSHOT_INTERVAL = 0",
+                f"_SYNC_SNAPSHOT_INTERVAL = {int(cfg.sync_outputs_interval)!r}",
+                1,
+            )
+            if cfg.sync_outputs_patterns:
+                worker_src = worker_src.replace(
+                    "_SYNC_SNAPSHOT_PATTERNS = ()",
+                    f"_SYNC_SNAPSHOT_PATTERNS = {tuple(cfg.sync_outputs_patterns)!r}",
+                    1,
+                )
         rendered = _RUNNER_TEMPLATE.format(
             worker_py=_REMOTE_WORKER_PY,
             job_log=_REMOTE_JOB_LOG,
@@ -1586,9 +1666,34 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
             assert last_exc is not None
             raise last_exc
 
+        def _build_session_receipt(sess: str) -> dict[str, Any]:
+            return {
+                "schema_version": 1,
+                "backend": "colab",
+                "run_id": sess,
+                "session": sess,
+                "app": app.name,
+                "function": function.name,
+                "auth": cfg.auth,
+                "session_config_path": (
+                    str(cfg.session_config_path) if cfg.session_config_path else None
+                ),
+                "client_oauth_config": (
+                    str(cfg.client_oauth_config) if cfg.client_oauth_config else None
+                ),
+                "on_finish": cfg.on_finish,
+                "metadata_only": bool(outputs),
+                "detached": effective_detach,
+            }
+
         allocated_gpu = _provision(session, allow_high_mem=want_high_mem)
         local_runner.write_text(_render_runner_src(allocated_gpu))
         session_active = True
+        # Always persist .runplz/run.json immediately after provisioning so
+        # `runplz status` / `tail` / `logs` / `collect` work even if a
+        # foreground driver disconnects mid-run (#273).
+        if not cfg.dry_run:
+            _write_receipt(host_out, _build_session_receipt(session))
         try:
             try:
                 _run_colab(
@@ -1628,6 +1733,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                 )
                 local_runner.write_text(_render_runner_src(allocated_gpu))
                 session_active = True
+                _write_receipt(host_out, _build_session_receipt(session))
                 _run_colab(
                     [*base_cmd, "upload", "-s", session, str(local_repo_tar), _REMOTE_REPO_TAR],
                     dry_run=False,
@@ -1651,23 +1757,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                     retries=_TRANSIENT_ATTEMPTS,
                     cmd_timeout=180.0,
                 )
-                detached_receipt: dict[str, Any] = {
-                    "schema_version": 1,
-                    "backend": "colab",
-                    "run_id": session,
-                    "session": session,
-                    "app": app.name,
-                    "function": function.name,
-                    "auth": cfg.auth,
-                    "session_config_path": (
-                        str(cfg.session_config_path) if cfg.session_config_path else None
-                    ),
-                    "client_oauth_config": (
-                        str(cfg.client_oauth_config) if cfg.client_oauth_config else None
-                    ),
-                    "on_finish": cfg.on_finish,
-                    "metadata_only": bool(outputs),
-                }
+                detached_receipt = _build_session_receipt(session)
                 if not cfg.dry_run:
                     _write_receipt(host_out, detached_receipt)
                 session_active = False
@@ -1678,6 +1768,42 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                     flush=True,
                 )
                 return detached_receipt
+
+            local_sync_stop = threading.Event()
+            local_sync_thread: Optional[threading.Thread] = None
+            if cfg.sync_outputs_interval and not cfg.sync_outputs_uri and not cfg.dry_run:
+                snap_local = tmp_dir / "out-snapshot.tar.gz"
+
+                def _pull_snapshots() -> None:
+                    interval_s = float(cfg.sync_outputs_interval or 300)
+                    while not local_sync_stop.wait(interval_s):
+                        try:
+                            dl = subprocess.run(
+                                [
+                                    *base_cmd,
+                                    "download",
+                                    "-s",
+                                    session,
+                                    _REMOTE_OUT_SNAPSHOT_TAR,
+                                    str(snap_local),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=120.0,
+                            )
+                            if dl.returncode == 0 and snap_local.is_file():
+                                _extract_tar(snap_local, host_out)
+                        except Exception:
+                            pass
+
+                local_sync_thread = threading.Thread(
+                    target=_pull_snapshots,
+                    name="runplz-colab-local-sync",
+                    daemon=True,
+                )
+                local_sync_thread.start()
 
             exec_error: Optional[subprocess.CalledProcessError] = None
             try:
@@ -1700,6 +1826,10 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                 )
             except subprocess.CalledProcessError as exc:
                 exec_error = exc
+            finally:
+                local_sync_stop.set()
+                if local_sync_thread is not None:
+                    local_sync_thread.join(timeout=2.0)
 
             if cfg.dry_run:
                 _run_colab(
@@ -2131,9 +2261,27 @@ def collect(
             backoff_s=_TRANSFER_BACKOFF_S,
         )
         if out_dl.returncode != 0 or not local_out_tar.is_file():
-            raise RuntimeError(
-                f"Failed to download outputs {_REMOTE_OUT_TAR} from Colab session {session!r}."
+            # Fallback to the latest periodic snapshot archive if the worker
+            # terminated before producing the final archive (#273).
+            snap_dl = _run_colab(
+                [
+                    *base_cmd,
+                    "download",
+                    "-s",
+                    session,
+                    _REMOTE_OUT_SNAPSHOT_TAR,
+                    str(local_out_tar),
+                ],
+                dry_run=False,
+                check=False,
+                retries=2,
+                cmd_timeout=120.0,
+                backoff_s=_TRANSIENT_BACKOFF_S,
             )
+            if snap_dl.returncode != 0 or not local_out_tar.is_file():
+                raise RuntimeError(
+                    f"Failed to download outputs {_REMOTE_OUT_TAR} from Colab session {session!r}."
+                )
         if has_filter:
             _extract_tar_selective(
                 local_out_tar,

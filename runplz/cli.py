@@ -56,7 +56,7 @@ def main(argv=None):
     argv_list = list(sys.argv[1:] if argv is None else argv)
     if argv_list and argv_list[0] == "ps":
         return _ps_main(argv_list[1:])
-    if argv_list and argv_list[0] == "tail":
+    if argv_list and argv_list[0] in ("tail", "logs"):
         return _tail_main(argv_list[1:])
     if argv_list and argv_list[0] == "status":
         return _status_main(argv_list[1:])
