@@ -402,7 +402,8 @@ def test_colab_pack_repo_honors_gitignore_and_always_includes_script(tmp_path):
 def test_colab_run_retries_transient_cli_failure():
     attempts = []
 
-    def fake_run(cmd, check=False, timeout=None):
+    def fake_run(cmd, check=False, timeout=None, **kwargs):
+        assert kwargs.get("stdin") is subprocess.DEVNULL
         attempts.append(cmd)
         rc = 1 if len(attempts) < 2 else 0
         return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
@@ -1359,3 +1360,230 @@ def test_colab_run_prints_remote_log_tail_on_failure(tmp_path: Path, capsys):
     err = capsys.readouterr().err
     assert "[runplz] remote worker log tail:" in err
     assert "ValueError: bad input shape" in err
+
+
+def test_colab_exec_aborts_immediately_on_interactive_oauth_prompt_and_uses_devnull():
+    """#271: interactive OAuth prompt is reaped immediately instead of blocking until timeout."""
+    import sys
+    import time
+
+    assert "To authorize colab-cli" in colab._COLAB_HANG_PATTERNS
+    assert "Enter the authorization code:" in colab._COLAB_HANG_PATTERNS
+
+    # 1. Process that prints the OAuth prompt and waits forever is killed immediately (<2s)
+    prompt_hang_cmd = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "import time; "
+            "print('To authorize ' + 'co' + 'lab-cli, visit this URL', flush=True); "
+            "time.sleep(30)"
+        ),
+    ]
+    t0 = time.monotonic()
+    rc, started = colab._exec_colab_once(prompt_hang_cmd, cmd_timeout=15.0, hang_grace_s=5.0)
+    elapsed = time.monotonic() - t0
+    assert rc == colab._COLAB_AUTH_PROMPT_RC
+    assert started is False
+    assert elapsed < 3.0
+
+    # 2. Process calling input('Enter the authorization code: ') hits EOF immediately via DEVNULL
+    prompt_eof_cmd = [
+        sys.executable,
+        "-u",
+        "-c",
+        "print('Enter the authorization code:', flush=True); input()",
+    ]
+    t0 = time.monotonic()
+    rc2, started2 = colab._exec_colab_once(prompt_eof_cmd, cmd_timeout=15.0, hang_grace_s=5.0)
+    assert rc2 == colab._COLAB_AUTH_PROMPT_RC
+    assert started2 is False
+    assert (time.monotonic() - t0) < 3.0
+
+
+def test_colab_exec_refreshes_oauth_before_reconnect_and_fails_fast_on_persistent_prompt():
+    """#271: mid-run reconnect refreshes cached OAuth token; persistent prompts fail fast."""
+    refresh_calls: list[list[str]] = []
+
+    def fake_refresh(cmd, **kwargs):
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        refresh_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="quota ok\n", stderr="")
+
+    # 1. Mid-run drop after >45 min -> proactive refresh_cmd runs before attach -> attach succeeds
+    outcomes = iter([(1, True), (0, False)])
+    with (
+        mock.patch(
+            "runplz.backends.colab._exec_colab_once", side_effect=lambda *a, **k: next(outcomes)
+        ),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_refresh),
+        mock.patch("runplz.backends.colab.time.sleep"),
+    ):
+        res = colab._run_colab_exec(
+            ["colab", "exec", "-f", "runner.py"],
+            dry_run=False,
+            cmd_timeout=3600.0,
+            retries=3,
+            attach_cmd=["colab", "exec", "-f", "attach.py"],
+            refresh_cmd=["colab", "--auth=oauth2", "usage"],
+            oauth_refresh_age_s=0.0,
+        )
+    assert res.returncode == 0
+    assert refresh_calls == [["colab", "--auth=oauth2", "usage"]]
+
+    # 2. Persistent OAuth prompt on reconnect fails fast (2 attempts max, NOT 20 reconnects!)
+    reconn_attempts = 0
+
+    def persistent_prompt(cmd, **kwargs):
+        nonlocal reconn_attempts
+        if "runner.py" in cmd:
+            return (1, True)
+        reconn_attempts += 1
+        return (colab._COLAB_AUTH_PROMPT_RC, False)
+
+    with (
+        mock.patch("runplz.backends.colab._exec_colab_once", side_effect=persistent_prompt),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_refresh),
+        mock.patch("runplz.backends.colab.time.sleep"),
+        pytest.raises(RuntimeError, match="interactive OAuth authorization"),
+    ):
+        colab._run_colab_exec(
+            ["colab", "exec", "-f", "runner.py"],
+            dry_run=False,
+            cmd_timeout=3600.0,
+            retries=3,
+            attach_cmd=["colab", "exec", "-f", "attach.py"],
+            refresh_cmd=["colab", "--auth=oauth2", "usage"],
+        )
+    assert reconn_attempts == 2
+
+    # 3. Initial exec hitting OAuth prompt refreshes once and recovers; fails fast if refresh fails
+    seq_init = iter([(colab._COLAB_AUTH_PROMPT_RC, False), (0, True)])
+    with (
+        mock.patch(
+            "runplz.backends.colab._exec_colab_once", side_effect=lambda *a, **k: next(seq_init)
+        ),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=fake_refresh),
+    ):
+        res_ok = colab._run_colab_exec(
+            ["colab", "exec", "-f", "runner.py"],
+            dry_run=False,
+            cmd_timeout=600.0,
+            retries=3,
+            refresh_cmd=["colab", "--auth=oauth2", "usage"],
+        )
+    assert res_ok.returncode == 0
+
+    def failing_refresh(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="To authorize colab-cli, visit...", stderr=""
+        )
+
+    with (
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=failing_refresh),
+    ):
+        assert colab._refresh_oauth_token(["colab", "--auth=oauth2", "usage"]) is False
+    with (
+        mock.patch(
+            "runplz.backends.colab.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["colab"], 30.0),
+        ),
+    ):
+        assert colab._refresh_oauth_token(["colab", "--auth=oauth2", "usage"]) is False
+
+    with (
+        mock.patch(
+            "runplz.backends.colab._exec_colab_once",
+            return_value=(colab._COLAB_AUTH_PROMPT_RC, False),
+        ),
+        mock.patch("runplz.backends.colab.subprocess.run", side_effect=failing_refresh),
+        pytest.raises(RuntimeError, match="interactive OAuth authorization"),
+    ):
+        colab._run_colab_exec(
+            ["colab", "exec", "-f", "runner.py"],
+            dry_run=False,
+            cmd_timeout=600.0,
+            retries=3,
+            refresh_cmd=["colab", "--auth=oauth2", "usage"],
+        )
+
+
+def test_colab_worker_apt_install_skips_installed_and_retries_exit_100(tmp_path: Path):
+    """#275: worker skips apt-get when packages are installed and retries transient exit 100."""
+    worker_src = colab._WORKER_TEMPLATE.format(
+        workspace=str(tmp_path / "ws"),
+        out_dir=str(tmp_path / "out"),
+        repo_tar=str(tmp_path / "repo.tar.gz"),
+        out_tar=str(tmp_path / "out.tar.gz"),
+        result_json=str(tmp_path / "result.json"),
+        done_flag=str(tmp_path / "done"),
+        image_ops=[{"kind": "apt_install", "args": ["git", "curl=7.81"], "kwargs": {}}],
+        container_env={},
+        preconditions={},
+        timeout=60,
+    ).rsplit("_main()", 1)[0]
+    ns: dict = {}
+    exec(compile(worker_src, "<colab-worker-apt>", "exec"), ns)
+
+    # 1. All packages already installed -> zero apt-get calls!
+    streamed: list[list[str]] = []
+
+    def fake_dpkg_all_installed(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="Package: x\nStatus: install ok installed\n", stderr=""
+        )
+
+    ns["_stream"] = lambda cmd, **kw: streamed.append(list(cmd)) or 0
+    with (
+        mock.patch.object(ns["subprocess"], "run", side_effect=fake_dpkg_all_installed),
+        mock.patch.object(ns["importlib"].util, "find_spec", return_value=object()),
+    ):
+        ns["_apply_image_ops"]()
+    assert streamed == []
+
+    # 2. Only 'curl=7.81' missing -> retries exit 100 on apt-get update, installs only missing pkg
+    def fake_dpkg_curl_missing(cmd, **kwargs):
+        if cmd[-1] == "git":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Status: install ok installed\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not installed")
+
+    apt_calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_stream(cmd, **kw):
+        apt_calls.append(list(cmd))
+        # Fail first apt-get update with transient exit 100, succeed on retry
+        if len(apt_calls) == 1:
+            return 100
+        return 0
+
+    ns["_stream"] = fake_stream
+    with (
+        mock.patch.object(ns["subprocess"], "run", side_effect=fake_dpkg_curl_missing),
+        mock.patch.object(ns["time"], "sleep", side_effect=sleeps.append),
+        mock.patch.object(ns["importlib"].util, "find_spec", return_value=object()),
+    ):
+        ns["_apply_image_ops"]()
+    assert sleeps == [2]
+    assert len(apt_calls) == 3
+    assert apt_calls[0][:3] == ["apt-get", "update", "-qq"]
+    assert "Acquire::Retries=3" in apt_calls[0]
+    assert "--allow-releaseinfo-change" in apt_calls[0]
+    # Only the missing package 'curl=7.81' is passed to apt-get install (not 'git')
+    assert apt_calls[2][-1] == "curl=7.81"
+    assert "git" not in apt_calls[2]
+
+    # 3. Exhausted exit 100 retries raises CalledProcessError
+    sleeps.clear()
+    ns["_stream"] = lambda cmd, **kw: 100
+    with (
+        mock.patch.object(ns["subprocess"], "run", side_effect=FileNotFoundError("no dpkg")),
+        mock.patch.object(ns["time"], "sleep", side_effect=sleeps.append),
+        pytest.raises(subprocess.CalledProcessError) as ei,
+    ):
+        ns["_apt_install"](["foo"])
+    assert ei.value.returncode == 100
+    assert sleeps == [2, 4]

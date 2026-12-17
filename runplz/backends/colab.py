@@ -108,6 +108,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from pathlib import Path
 
 _WORKSPACE = {workspace!r}
@@ -278,16 +279,71 @@ def _stream_check(cmd, *, shell: bool = False, cwd=None, env=None) -> None:
         raise subprocess.CalledProcessError(rc, cmd)
 
 
+def _apt_pkg_installed(pkg: str) -> bool:
+    name = pkg.split("=", 1)[0].strip()
+    if not name:
+        return True
+    try:
+        res = subprocess.run(
+            ["dpkg", "-s", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False
+    return res.returncode == 0 and "Status: install ok installed" in res.stdout
+
+
+def _apt_install(pkgs: list, *, no_install_recommends: bool = True) -> None:
+    missing = [p for p in pkgs if not _apt_pkg_installed(p)]
+    if not missing:
+        print(
+            f"[runplz] apt packages already installed; skipping apt-get: {{', '.join(pkgs)}}",
+            flush=True,
+        )
+        return
+    update_cmd = [
+        "apt-get",
+        "update",
+        "-qq",
+        "-o",
+        "Acquire::Retries=3",
+        "--allow-releaseinfo-change",
+    ]
+    install_cmd = ["apt-get", "install", "-y", "-qq", "-o", "Acquire::Retries=3"]
+    if no_install_recommends:
+        install_cmd.append("--no-install-recommends")
+    install_cmd += missing
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        rc = _stream(update_cmd)
+        failed_cmd = update_cmd
+        if rc == 0:
+            rc = _stream(install_cmd)
+            failed_cmd = install_cmd
+        if rc == 0:
+            return
+        if rc == 100 and attempt < max_attempts:
+            wait_s = 2 * attempt
+            print(
+                f"[runplz] apt-get failed with exit code 100 "
+                f"(attempt {{attempt}}/{{max_attempts}}); retrying in {{wait_s}}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(wait_s)
+            continue
+        raise subprocess.CalledProcessError(rc, failed_cmd)
+
+
 def _apply_image_ops() -> None:
     for op in _IMAGE_OPS:
         kind = op["kind"]
         args = op["args"]
         kw = op["kwargs"]
         if kind == "apt_install" and args:
-            _stream_check(["apt-get", "update", "-qq"])
-            _stream_check(
-                ["apt-get", "install", "-y", "-qq", "--no-install-recommends", *args],
-            )
+            _apt_install(list(args), no_install_recommends=True)
         elif kind == "pip_install" and args:
             cmd = [sys.executable, "-m", "pip", "install", "-q"]
             if "index_url" in kw:
@@ -395,9 +451,13 @@ def _setup_mounts(env: dict) -> list:
                 subprocess.run(cmd, env=env, check=True)
                 active_fuse.append(target)
                 continue
+            need_mount_pkgs = []
             if shutil.which("rclone") is None:
-                _stream_check(["apt-get", "update", "-qq"])
-                _stream_check(["apt-get", "install", "-y", "-qq", "rclone", "fuse3"])
+                need_mount_pkgs.append("rclone")
+            if shutil.which("fusermount3") is None and shutil.which("fusermount") is None:
+                need_mount_pkgs.append("fuse3")
+            if need_mount_pkgs:
+                _apt_install(need_mount_pkgs, no_install_recommends=False)
             r_env = dict(env)
             remote = "runplz"
             if scheme == "gs":
@@ -734,7 +794,7 @@ def list_jobs(
     if resolved_auth not in ("oauth2", "adc"):
         raise ValueError(f"colab auth must be 'oauth2' or 'adc'; got {resolved_auth!r}.")
     cmd = [*_colab_base_cmd(auth=resolved_auth, session_config_path=config), "sessions"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode != 0:
         detail = (r.stderr or r.stdout or "").strip()[:300]
         raise RuntimeError(f"`colab sessions` failed (rc={r.returncode}): {detail}")
@@ -888,8 +948,43 @@ _TRANSIENT_BACKOFF_S = 2.0
 _TRANSFER_ATTEMPTS = 6
 _TRANSFER_BACKOFF_S = 5.0
 _RUNNER_STARTED_SENTINEL = "[runplz] colab runner started"
-_COLAB_HANG_PATTERNS = ("RuntimeError: Connection was lost.",)
+_COLAB_AUTH_PROMPT_PATTERNS = (
+    "To authorize colab-cli",
+    "Enter the authorization code:",
+)
+_COLAB_HANG_PATTERNS = (
+    "RuntimeError: Connection was lost.",
+    *_COLAB_AUTH_PROMPT_PATTERNS,
+)
 _COLAB_HANG_GRACE_S = 5.0
+_COLAB_AUTH_PROMPT_RC = 78
+
+
+def _refresh_oauth_token(refresh_cmd: list[str]) -> bool:
+    """Refresh cached OAuth2 credentials non-interactively via `colab usage` (#271)."""
+    try:
+        res = subprocess.run(
+            refresh_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+    if any(pat in combined for pat in _COLAB_AUTH_PROMPT_PATTERNS):
+        return False
+    return res.returncode == 0
+
+
+def _raise_auth_prompt_error() -> None:
+    raise RuntimeError(
+        "Colab CLI prompted for interactive OAuth authorization during a non-interactive "
+        "runplz command. Refresh credentials with `colab --auth=oauth2 usage` (or switch "
+        "to `ColabConfig(auth='adc')`) and retry."
+    )
 
 
 def _exec_colab_once(
@@ -902,13 +997,15 @@ def _exec_colab_once(
 
     `google-colab-cli` 0.8.0 can print `RuntimeError: Connection was lost.` and
     fail to exit because a non-daemon WebSocket thread stays alive after an
-    exception. Watch the combined output stream so a disconnected `colab exec`
-    is killed after `hang_grace_s` instead of holding a billable GPU VM open.
+    exception, or prompt interactively for OAuth re-authorization on reconnect
+    (#271). Always run with `stdin=subprocess.DEVNULL` and watch the combined
+    output stream so disconnected or prompting children are reaped promptly.
 
     Returns `(returncode, runner_started)`.
     """
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -918,14 +1015,17 @@ def _exec_colab_once(
     stdout = proc.stdout
     started = False
     hang_seen_at: Optional[float] = None
+    auth_prompt_seen = False
 
     def _pump() -> None:
-        nonlocal started, hang_seen_at
+        nonlocal started, hang_seen_at, auth_prompt_seen
         for line in stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
             if _RUNNER_STARTED_SENTINEL in line:
                 started = True
+            if any(pat in line for pat in _COLAB_AUTH_PROMPT_PATTERNS):
+                auth_prompt_seen = True
             if hang_seen_at is None and any(pat in line for pat in _COLAB_HANG_PATTERNS):
                 hang_seen_at = time.monotonic()
 
@@ -938,6 +1038,17 @@ def _exec_colab_once(
         if rc is not None:
             break
         now = time.monotonic()
+        if auth_prompt_seen:
+            print(
+                "[runplz] colab CLI prompted for interactive OAuth authorization; "
+                "aborting non-interactive command",
+                file=sys.stderr,
+                flush=True,
+            )
+            proc.kill()
+            proc.wait()
+            rc = _COLAB_AUTH_PROMPT_RC
+            break
         if now >= deadline:
             print(
                 f"[runplz] colab exec exceeded hard timeout ({cmd_timeout:.0f}s); terminating CLI",
@@ -960,11 +1071,14 @@ def _exec_colab_once(
             break
         time.sleep(0.1)
     reader.join(timeout=2.0)
+    if auth_prompt_seen and rc != 0:
+        rc = _COLAB_AUTH_PROMPT_RC
     return rc, started
 
 
 _MAX_RECONNECTS = 20
 _RECONNECT_BACKOFF_S = 5.0
+_OAUTH_REFRESH_AGE_S = 45 * 60.0
 
 
 def _run_colab_exec(
@@ -976,17 +1090,35 @@ def _run_colab_exec(
     hang_grace_s: float = _COLAB_HANG_GRACE_S,
     attach_cmd: Optional[list[str]] = None,
     max_reconnects: int = _MAX_RECONNECTS,
+    refresh_cmd: Optional[list[str]] = None,
+    oauth_refresh_age_s: float = _OAUTH_REFRESH_AGE_S,
 ) -> subprocess.CompletedProcess:
     print("+ " + " ".join(shlex.quote(part) for part in cmd), flush=True)
     if dry_run:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    overall_deadline = time.monotonic() + cmd_timeout
+    start_t = time.monotonic()
+    last_refresh_at = start_t
+    overall_deadline = start_t + cmd_timeout
     last_rc = 1
     started = False
+    refreshed_initial = False
     for attempt in range(1, max(1, retries) + 1):
         remaining = max(1.0, overall_deadline - time.monotonic())
         rc, started = _exec_colab_once(cmd, cmd_timeout=remaining, hang_grace_s=hang_grace_s)
         last_rc = rc
+        if rc == _COLAB_AUTH_PROMPT_RC and not started:
+            if refresh_cmd is not None and not refreshed_initial and attempt < retries:
+                refreshed_initial = True
+                print(
+                    "[runplz] colab CLI hit OAuth prompt; refreshing cached token "
+                    "non-interactively...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if _refresh_oauth_token(refresh_cmd):
+                    last_refresh_at = time.monotonic()
+                    continue
+            _raise_auth_prompt_error()
         if rc == 0 or started or attempt >= retries:
             break
         wait_s = _TRANSIENT_BACKOFF_S * attempt
@@ -999,6 +1131,7 @@ def _run_colab_exec(
         time.sleep(wait_s)
     if last_rc != 0 and started and attach_cmd is not None:
         quick_fails = 0
+        auth_prompt_fails = 0
         for reconn in range(1, max(1, max_reconnects) + 1):
             remaining = overall_deadline - time.monotonic()
             if remaining <= 0:
@@ -1012,6 +1145,13 @@ def _run_colab_exec(
                 flush=True,
             )
             time.sleep(wait_s)
+            need_refresh = refresh_cmd is not None and (
+                last_rc == _COLAB_AUTH_PROMPT_RC
+                or (time.monotonic() - last_refresh_at) >= oauth_refresh_age_s
+            )
+            if need_refresh and refresh_cmd is not None:
+                _refresh_oauth_token(refresh_cmd)
+                last_refresh_at = time.monotonic()
             t0 = time.monotonic()
             rc, _ = _exec_colab_once(
                 attach_cmd,
@@ -1021,6 +1161,11 @@ def _run_colab_exec(
             last_rc = rc
             if rc == 0:
                 break
+            if rc == _COLAB_AUTH_PROMPT_RC:
+                auth_prompt_fails += 1
+                if auth_prompt_fails >= 2 or refresh_cmd is None:
+                    _raise_auth_prompt_error()
+                continue
             if (time.monotonic() - t0) < 15.0:
                 quick_fails += 1
                 if quick_fails >= 3:
@@ -1047,7 +1192,12 @@ def _run_colab(
     last_result: Optional[subprocess.CompletedProcess] = None
     for attempt in range(1, max(1, retries) + 1):
         try:
-            result = subprocess.run(cmd, check=False, timeout=cmd_timeout)
+            result = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                timeout=cmd_timeout,
+            )
         except subprocess.TimeoutExpired:
             result = subprocess.CompletedProcess(cmd, 124, stdout="", stderr="timed out")
         last_result = result
@@ -1440,6 +1590,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                         "--timeout",
                         "0",
                     ],
+                    refresh_cmd=[*base_cmd, "usage"] if cfg.auth == "oauth2" else None,
                 )
             except subprocess.CalledProcessError as exc:
                 exec_error = exc
@@ -1647,6 +1798,7 @@ def _probe_remote_state(base_cmd: list[str], session: str) -> Optional[dict[str,
         probe_file.write_text(probe_src, encoding="utf-8")
         res = subprocess.run(
             [*base_cmd, "exec", "-s", session, "-f", str(probe_file), "--timeout", "60"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -1723,6 +1875,7 @@ def tail(outputs_dir: Path, *, lines: int = 50, follow: bool = False) -> int:
             cmd_timeout = "60"
         res = subprocess.run(
             [*base_cmd, "exec", "-s", session, "-f", str(script), "--timeout", cmd_timeout],
+            stdin=subprocess.DEVNULL,
             check=False,
         )
     return int(res.returncode)
@@ -1735,6 +1888,7 @@ def kill(outputs_dir: Path) -> int:
     base_cmd = _base_cmd_from_receipt(receipt)
     res = subprocess.run(
         [*base_cmd, "stop", "-s", session],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
