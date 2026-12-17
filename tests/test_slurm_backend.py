@@ -215,6 +215,8 @@ def test_slurm_local_attached_run_secrets_volumes_and_rpc_return(tmp_path, capsy
     submitted_sbatch: dict[str, Path] = {}
 
     def fake_subprocess_run(cmd, **kwargs):
+        if cmd[0] == "bash" and "apptainer pull" in cmd[2]:
+            return _completed()
         if cmd[0] == "sbatch":
             sbatch_file = Path(cmd[2])
             submitted_sbatch["path"] = sbatch_file
@@ -261,6 +263,8 @@ def test_slurm_local_attached_run_secrets_volumes_and_rpc_return(tmp_path, capsy
 
     # Failure state in sacct raises RuntimeError
     def fake_fail_run(cmd, **kwargs):
+        if cmd[0] == "bash" and "apptainer pull" in cmd[2]:
+            return _completed()
         if cmd[0] == "sbatch":
             return _completed(stdout="999001\n")
         if cmd[0] == "squeue":
@@ -586,6 +590,8 @@ def test_slurm_partition_and_qos_routing_mixed_stages(tmp_path):
     submitted_scripts: dict[str, str] = {}
 
     def fake_run(cmd, **kwargs):
+        if cmd[0] == "bash" and "apptainer pull" in cmd[2]:
+            return _completed()
         if cmd[0] == "sbatch":
             p = Path(cmd[2])
             submitted_scripts["text"] = p.read_text(encoding="utf-8")
@@ -606,3 +612,269 @@ def test_slurm_partition_and_qos_routing_mixed_stages(tmp_path):
     receipt = json.loads((out_dir / ".runplz" / "run.json").read_text(encoding="utf-8"))
     assert receipt["partition"] == "bigmem"
     assert receipt["qos"] == "bigmem_access"
+
+
+def test_slurm_sif_cache_path_and_bypass_rules(tmp_path):
+    """#258: Deterministic .sif naming, collision safety, and explicit .sif bypass."""
+    with pytest.raises(ValueError, match="SlurmConfig.sif_cache_dir"):
+        SlurmConfig(sif_cache_dir="  ")
+
+    p1 = slurm.sif_cache_path("docker://org/a_b:1.0", "/shared/cache/")
+    p2 = slurm.sif_cache_path("docker://org/a/b:1.0", "/shared/cache")
+    assert p1.startswith("/shared/cache/") and p1.endswith(".sif")
+    assert p1 == slurm.sif_cache_path("docker://org/a_b:1.0", "/shared/cache")
+    assert p1 != p2
+
+    long_uri = "docker://gcr.io/" + "a" * 120 + ":v1"
+    p_long = slurm.sif_cache_path(long_uri, "/cache")
+    assert len(Path(p_long).name) <= 100 and p_long.endswith(".sif")
+
+    assert (
+        slurm.resolve_sif_cache_dir(SlurmConfig(), work_root="/scratch/runplz/")
+        == "/scratch/runplz/sif-cache"
+    )
+    assert (
+        slurm.resolve_sif_cache_dir(SlurmConfig(sif_cache_dir="/proj/sif/"), work_root="/scratch")
+        == "/proj/sif"
+    )
+
+    # Explicit .sif URI or non-apptainer runtime bypasses pull completely.
+    fn = mock.Mock(image=Image.from_registry("python:3.11-slim"), backend_config={})
+    with mock.patch.object(slurm.subprocess, "run") as mock_sub:
+        out_sif = slurm.ensure_cached_sif(
+            function=fn,
+            config=SlurmConfig(image_uri="/proj/images/tool.sif"),
+            work_root=str(tmp_path),
+            host=None,
+            ssh_opts=slurm.SshOptions(),
+        )
+        assert out_sif == "/proj/images/tool.sif"
+        out_doc = slurm.ensure_cached_sif(
+            function=fn,
+            config=SlurmConfig(runtime="docker"),
+            work_root=str(tmp_path),
+            host=None,
+            ssh_opts=slurm.SshOptions(),
+        )
+        assert out_doc == "python:3.11-slim"
+        assert not mock_sub.called
+
+    # Local fast-path: pre-existing non-empty .sif skips subprocess call.
+    cache_dir = tmp_path / "sif-cache"
+    cache_dir.mkdir()
+    existing = Path(slurm.sif_cache_path("docker://python:3.11-slim", str(cache_dir)))
+    existing.write_bytes(b"FAKE_SIF_CONTENT")
+    with mock.patch.object(slurm.subprocess, "run") as mock_sub:
+        resolved = slurm.ensure_cached_sif(
+            function=fn,
+            config=SlurmConfig(sif_cache_dir=str(cache_dir)),
+            work_root=str(tmp_path),
+            host=None,
+            ssh_opts=slurm.SshOptions(),
+        )
+        assert resolved == str(existing)
+        assert not mock_sub.called
+
+
+def test_slurm_sif_pull_script_atomic_lock_and_cleanup(tmp_path):
+    """Real bash execution of _build_sif_pull_script verifies atomic rename and cleanup."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    count_file = tmp_path / "pull_count.txt"
+    fake_apptainer = fake_bin / "apptainer"
+    fake_apptainer.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'echo x >> "{count_file}"\n'
+        'if [ "${FAIL_PULL:-0}" = "1" ]; then echo partial > "$3"; exit 1; fi\n'
+        'echo "REAL_SIF:$4" > "$3"\n',
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(0o755)
+
+    sif_path = str(tmp_path / "cache" / "python_3.11-slim-abc.sif")
+    script = slurm._build_sif_pull_script("apptainer", "docker://python:3.11-slim", sif_path)
+    env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+
+    # Failed pull cleans up temp file and leaves no partial .sif behind.
+    res_fail = subprocess.run(
+        ["bash", "-c", script],
+        env={**env, "FAIL_PULL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode != 0
+    assert not Path(sif_path).exists()
+    assert list((tmp_path / "cache").glob("*.tmp.*")) == []
+
+    # Successful pull writes atomically; second run hits cache fast-path without re-pulling.
+    res_ok = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    assert res_ok.returncode == 0
+    assert (
+        Path(sif_path).read_text(encoding="utf-8").strip() == "REAL_SIF:docker://python:3.11-slim"
+    )
+    assert list((tmp_path / "cache").glob("*.tmp.*")) == []
+
+    res_cached = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    assert res_cached.returncode == 0
+    # 1 failed pull + 1 successful pull = 2 lines (3rd invocation skipped pull).
+    assert len(count_file.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_slurm_map_pre_pulls_sif_once_before_fanout(tmp_path):
+    """#258: Concurrent fn.map() pre-pulls docker:// once and passes cached .sif to all shards."""
+    script = _make_script(tmp_path)
+    repo = script.parent
+    work_dir = tmp_path / "work"
+    sif_dir = tmp_path / "shared_sif"
+    out_dir = tmp_path / "map_out"
+
+    app = App(
+        "map-hpc",
+        slurm_config=SlurmConfig(
+            partition="general",
+            work_dir=str(work_dir),
+            sif_cache_dir=str(sif_dir),
+            poll_interval_s=0.01,
+        ),
+    )
+
+    @app.function(image=Image.from_registry("ajslee/gatk4:4.4.0.0"))
+    def call_chr(chrom: str):
+        return chrom
+
+    call_chr.module_file = str(script)
+    expected_sif = slurm.sif_cache_path("docker://ajslee/gatk4:4.4.0.0", str(sif_dir))
+
+    pull_calls = {"n": 0}
+    sbatch_contents: list[str] = []
+    job_counter = {"n": 0}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "bash" and "apptainer pull" in cmd[2]:
+            pull_calls["n"] += 1
+            Path(expected_sif).parent.mkdir(parents=True, exist_ok=True)
+            Path(expected_sif).write_bytes(b"SIF")
+            return _completed()
+        if cmd[0] == "sbatch":
+            job_counter["n"] += 1
+            sbatch_p = Path(cmd[2])
+            sbatch_contents.append(sbatch_p.read_text(encoding="utf-8"))
+            write_rpc_result(sbatch_p.parent / "out", f"ok-{job_counter['n']}")
+            return _completed(stdout=f"{1000 + job_counter['n']}\n")
+        if cmd[0] == "squeue":
+            return _completed(stdout="")
+        if cmd[0] == "sacct":
+            return _completed(stdout="COMPLETED|0:0\n")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    app.bind("slurm", outputs_dir=str(out_dir), repo_root=repo)
+    with mock.patch.object(slurm.subprocess, "run", side_effect=fake_run):
+        results = call_chr.map(["chr1", "chr2", "chr3", "chr4"], max_concurrency=4)
+
+    assert len(results) == 4
+    assert all(r.ok for r in results)
+    assert pull_calls["n"] == 1
+    assert len(sbatch_contents) == 4
+    for body in sbatch_contents:
+        assert expected_sif in body
+        assert "docker://ajslee/gatk4:4.4.0.0" not in body
+
+
+def test_prepare_fanout_generalizes_to_local_and_ssh(tmp_path):
+    """#258 cross-backend: local Docker and SSH Docker build once via prepare_fanout."""
+    from runplz.backends import local as local_backend
+    from runplz.backends import ssh as ssh_backend
+
+    script = _make_script(tmp_path)
+    repo = script.parent
+    img = Image.from_registry("python:3.11-slim")
+    app = App("fanout-gen")
+
+    @app.function(image=img)
+    def shard(x: int):
+        return x
+
+    shard.module_file = str(script)
+
+    # Local Docker builds once in prepare_fanout, then shards run with build=False.
+    app.bind("local", outputs_dir=str(tmp_path / "local_out"), repo_root=repo)
+    build_count = {"n": 0}
+    seen_build_flags: list[bool] = []
+
+    def fake_local_build(*args, **kwargs):
+        build_count["n"] += 1
+
+    def fake_local_run(app_obj, fn, args, kwargs, *, build=True, **kw):
+        seen_build_flags.append(build)
+        return args[0]
+
+    with (
+        mock.patch.object(local_backend, "_build_image", side_effect=fake_local_build),
+        mock.patch.object(local_backend, "run", side_effect=fake_local_run),
+    ):
+        res = shard.map([1, 2, 3], max_concurrency=3)
+    assert [r.value for r in res] == [1, 2, 3]
+    assert build_count["n"] == 1
+    assert seen_build_flags == [False, False, False]
+
+    # SSH Docker builds once in prepare_fanout and passes skip_image_build=True to shards.
+    app.bind("ssh", host="box.example.com", outputs_dir=str(tmp_path / "ssh_out"), repo_root=repo)
+    ssh_builds = {"n": 0}
+    seen_skip_flags: list[bool] = []
+
+    def fake_ssh_run(app_obj, fn, args, kwargs, *, skip_image_build=False, **kw):
+        seen_skip_flags.append(skip_image_build)
+        return args[0]
+
+    with (
+        mock.patch.object(ssh_backend, "wait_until_ssh_reachable"),
+        mock.patch.object(ssh_backend, "prepare_remote_run"),
+        mock.patch.object(ssh_backend, "ensure_remote_rsync"),
+        mock.patch.object(ssh_backend, "rsync_up"),
+        mock.patch.object(ssh_backend, "ensure_docker"),
+        mock.patch.object(
+            ssh_backend, "build_image", side_effect=lambda *a, **kw: ssh_builds.__setitem__("n", 1)
+        ),
+        mock.patch.object(ssh_backend, "run", side_effect=fake_ssh_run),
+    ):
+        ssh_res = shard.map([10, 20], max_concurrency=2)
+    assert [r.value for r in ssh_res] == [10, 20]
+    assert ssh_builds["n"] == 1
+    assert seen_skip_flags == [True, True]
+
+    # Additional edge cases: build=False on local, use_docker=False on SSH,
+    # dry_run / host / explicit .sif on Slurm, and bare URI in sif_cache_path.
+    with mock.patch.object(local_backend, "_print_reused_image") as mock_reuse:
+        assert local_backend.prepare_fanout(app, shard, build=False) == {
+            "build": False,
+            "_skip_reuse_notice": True,
+        }
+        assert mock_reuse.called
+
+    from runplz import SshConfig
+
+    app_native = App("native-ssh", ssh_config=SshConfig(use_docker=False))
+
+    @app_native.function(image=img)
+    def native_shard(x: int):
+        return x
+
+    native_shard.module_file = str(script)
+    assert ssh_backend.prepare_fanout(app_native, native_shard, host="box") == {}
+
+    assert slurm.sif_cache_path("python:3.11-slim", "/cache").endswith(".sif")
+    dry_slurm_app = App("dry-s", slurm_config=SlurmConfig(dry_run=True))
+    assert slurm.prepare_fanout(dry_slurm_app, shard) == {}
+
+    host_slurm_app = App(
+        "host-s", slurm_config=SlurmConfig(runtime="host", work_dir=str(tmp_path / "w"))
+    )
+    assert slurm.prepare_fanout(host_slurm_app, shard) == {"_work_root": str(tmp_path / "w")}
+
+    explicit_sif_app = App(
+        "sif-s",
+        slurm_config=SlurmConfig(image_uri="/proj/a.sif", work_dir=str(tmp_path / "w2")),
+    )
+    assert slurm.prepare_fanout(explicit_sif_app, shard) == {"_work_root": str(tmp_path / "w2")}

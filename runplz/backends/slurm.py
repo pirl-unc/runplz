@@ -11,6 +11,7 @@ from __future__ import annotations
 
 __all__ = [
     "run",
+    "prepare_fanout",
     "list_jobs",
     "status",
     "tail",
@@ -21,9 +22,13 @@ __all__ = [
     "format_slurm_time",
     "resolve_gres",
     "resolve_partition_and_qos",
+    "sif_cache_path",
+    "resolve_sif_cache_dir",
+    "ensure_cached_sif",
 ]
 
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -32,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -91,6 +97,9 @@ _TERMINAL_STATES = frozenset(
 )
 _ACTIVE_SQUEUE_STATES = frozenset({"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED"})
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_REMOTE_SIF_SCHEMES = ("docker://", "oci://", "oras://", "library://", "shub://")
+_SIF_LOCKS_GUARD = threading.Lock()
+_SIF_INPROCESS_LOCKS: dict[tuple[Optional[str], str], threading.Lock] = {}
 
 
 def _slug(name: str) -> str:
@@ -199,6 +208,135 @@ def _container_image_uri(function: Any, config: SlurmConfig) -> str:
     return base
 
 
+def _is_remote_container_uri(uri: str) -> bool:
+    """True when ``uri`` is a remote registry reference that must be pulled into a ``.sif``."""
+    lowered = uri.strip().lower()
+    return any(lowered.startswith(prefix) for prefix in _REMOTE_SIF_SCHEMES)
+
+
+def resolve_sif_cache_dir(config: SlurmConfig, *, work_root: str) -> str:
+    """Resolve the shared cluster directory used to store cached Apptainer ``.sif`` files (#258)."""
+    if config.sif_cache_dir:
+        return config.sif_cache_dir.rstrip("/")
+    return f"{work_root.rstrip('/')}/sif-cache"
+
+
+def sif_cache_path(image_uri: str, cache_dir: str) -> str:
+    """Return a deterministic, collision-free cached ``.sif`` path for ``image_uri`` (#258)."""
+    stripped = image_uri.strip()
+    if "://" in stripped:
+        _, remainder = stripped.split("://", 1)
+    else:
+        remainder = stripped
+    sanitized = re.sub(r"[^a-zA-Z0-9._-]+", "_", remainder).strip("._-") or "image"
+    if len(sanitized) > 80:
+        sanitized = sanitized[:80].rstrip("._-") or "image"
+    digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12]
+    return f"{cache_dir.rstrip('/')}/{sanitized}-{digest}.sif"
+
+
+def _build_sif_pull_script(runtime: str, image_uri: str, sif_path: str) -> str:
+    """Build an atomic, ``flock``-guarded shell script to pull ``image_uri`` into ``sif_path``."""
+    cache_dir = str(PurePosixPath(sif_path).parent)
+    lock_path = f"{sif_path}.lock"
+    q_dir = shlex.quote(cache_dir)
+    q_sif = shlex.quote(sif_path)
+    q_lock = shlex.quote(lock_path)
+    q_uri = shlex.quote(image_uri)
+    q_rt = shlex.quote(runtime)
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            f"mkdir -p {q_dir}",
+            f"if [ -s {q_sif} ]; then",
+            "  exit 0",
+            "fi",
+            f"exec 9>{q_lock}",
+            "if command -v flock >/dev/null 2>&1; then",
+            "  flock -x 9",
+            "fi",
+            f"if [ -s {q_sif} ]; then",
+            "  exit 0",
+            "fi",
+            f'tmp={q_sif}".tmp.$$.sif"',
+            "trap 'rm -f \"$tmp\"' EXIT",
+            f'{q_rt} pull --force "$tmp" {q_uri}',
+            f'mv -f "$tmp" {q_sif}',
+            "trap - EXIT",
+        ]
+    )
+
+
+def _inprocess_sif_lock(host: Optional[str], sif_path: str) -> threading.Lock:
+    key = (host, sif_path)
+    with _SIF_LOCKS_GUARD:
+        lock = _SIF_INPROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SIF_INPROCESS_LOCKS[key] = lock
+        return lock
+
+
+def ensure_cached_sif(
+    *,
+    function: Any,
+    config: SlurmConfig,
+    work_root: str,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+) -> str:
+    """Resolve and atomically pre-pull a remote container URI into a cached ``.sif`` (#258).
+
+    Explicit ``.sif`` or local filesystem paths are returned unchanged without
+    invoking ``apptainer pull``.
+    """
+    raw_uri = _container_image_uri(function, config)
+    if config.runtime not in ("apptainer", "singularity") or not _is_remote_container_uri(raw_uri):
+        return raw_uri
+    cache_dir = resolve_sif_cache_dir(config, work_root=work_root)
+    target_sif = sif_cache_path(raw_uri, cache_dir)
+    with _inprocess_sif_lock(host, target_sif):
+        if host is None:
+            local_p = Path(target_sif)
+            if local_p.is_file() and local_p.stat().st_size > 0:
+                return target_sif
+        script = _build_sif_pull_script(config.runtime, raw_uri, target_sif)
+        _exec_cluster(["bash", "-c", script], host=host, ssh_opts=ssh_opts)
+    return target_sif
+
+
+def prepare_fanout(
+    app: Any,
+    function: Any,
+    *,
+    host: Optional[str] = None,
+    **_,
+) -> dict[str, Any]:
+    """Pre-pull shared Apptainer/Singularity ``.sif`` once before ``.map()`` fan-out (#258)."""
+    config: SlurmConfig = resolve_backend_config(app, "slurm", function)
+    if config.dry_run:
+        return {}
+    effective_host = host if host is not None else config.host
+    ssh_opts = _ssh_options(config)
+    work_root = (
+        config.work_dir.rstrip("/")
+        if config.work_dir
+        else _resolve_work_root(config, host=effective_host, ssh_opts=ssh_opts)
+    )
+    prepared: dict[str, Any] = {"_work_root": work_root}
+    if config.runtime in ("apptainer", "singularity"):
+        raw_uri = _container_image_uri(function, config)
+        if _is_remote_container_uri(raw_uri):
+            prepared["resolved_image_uri"] = ensure_cached_sif(
+                function=function,
+                config=config,
+                work_root=work_root,
+                host=effective_host,
+                ssh_opts=ssh_opts,
+            )
+    return prepared
+
+
 def _format_env_exports(env: dict[str, str]) -> list[str]:
     return [f"export {k}={shlex.quote(str(v))}" for k, v in sorted(env.items())]
 
@@ -217,6 +355,7 @@ def render_sbatch_script(
     secret_names: Sequence[str] = (),
     secrets_file: Optional[str] = None,
     volume_binds: Sequence[tuple[str, str, bool]] = (),
+    image_uri_override: Optional[str] = None,
 ) -> str:
     """Render a self-contained Slurm ``sbatch`` submission script.
 
@@ -280,7 +419,7 @@ def render_sbatch_script(
 
     bootstrap_cmd = "python3 -m runplz._bootstrap"
     if runtime in ("apptainer", "singularity"):
-        image_uri = _container_image_uri(function, effective_config)
+        image_uri = image_uri_override or _container_image_uri(function, effective_config)
         parts = [runtime, "exec"]
         if gres:
             parts.append("--nv")
@@ -535,6 +674,8 @@ def run(
     host: Optional[str] = None,
     outputs_dir: str = "out",
     detach: Optional[bool] = None,
+    resolved_image_uri: Optional[str] = None,
+    _work_root: Optional[str] = None,
     **_,
 ) -> Optional[dict[str, Any]]:
     """Submit and run ``function`` as a Slurm batch job."""
@@ -556,15 +697,14 @@ def run(
 
     run_id = f"slurm-{_slug(function.name)}-{uuid.uuid4().hex[:8]}"
     job_name = f"{_JOB_NAME_PREFIX}{_slug(function.name)}-{run_id[-8:]}"
-    work_root = (
-        config.work_dir.rstrip("/")
-        if config.work_dir
-        else (
-            "$SCRATCH/runplz-slurm"
-            if config.dry_run
-            else _resolve_work_root(config, host=effective_host, ssh_opts=ssh_opts)
-        )
-    )
+    if _work_root:
+        work_root = _work_root.rstrip("/")
+    elif config.work_dir:
+        work_root = config.work_dir.rstrip("/")
+    elif config.dry_run:
+        work_root = "$SCRATCH/runplz-slurm"
+    else:
+        work_root = _resolve_work_root(config, host=effective_host, ssh_opts=ssh_opts)
     run_dir = f"{work_root}/{run_id}"
     repo_dir = f"{run_dir}/repo"
     remote_out = f"{run_dir}/out"
@@ -600,6 +740,22 @@ def run(
         outputs=output_dests,
     )
 
+    image_uri_override = resolved_image_uri
+    if (
+        not config.dry_run
+        and image_uri_override is None
+        and config.runtime in ("apptainer", "singularity")
+    ):
+        raw_uri = _container_image_uri(function, config)
+        if _is_remote_container_uri(raw_uri):
+            image_uri_override = ensure_cached_sif(
+                function=function,
+                config=config,
+                work_root=work_root,
+                host=effective_host,
+                ssh_opts=ssh_opts,
+            )
+
     sbatch_script = render_sbatch_script(
         job_name=job_name,
         run_dir=run_dir,
@@ -613,6 +769,7 @@ def run(
         secret_names=secret_names,
         secrets_file=secrets_file,
         volume_binds=volume_binds,
+        image_uri_override=image_uri_override,
     )
 
     if config.dry_run:

@@ -13,6 +13,7 @@ a Dockerfile on the fly, build from repo root as context).
 # rest is this driver's own testable surface.
 __all__ = [
     "run",
+    "prepare_fanout",
     "list_jobs",
     "IMAGE_TAG_DEFAULT",
 ]
@@ -36,6 +37,23 @@ from runplz.storage.runtime import (
 IMAGE_TAG_DEFAULT = "runplz-local"
 
 
+def prepare_fanout(
+    app,
+    function,
+    *,
+    image_tag: str = IMAGE_TAG_DEFAULT,
+    build: bool = True,
+    **_,
+) -> dict:
+    """Build or verify the local Docker image once before concurrent `.map()` fan-out (#258)."""
+    repo = app.require_repo_root(context="local.prepare_fanout()")
+    if build:
+        _build_image(function.image, repo, image_tag)
+    else:
+        _print_reused_image(image_tag)
+    return {"build": False, "_skip_reuse_notice": True}
+
+
 def run(
     app,
     function,
@@ -45,6 +63,7 @@ def run(
     image_tag: str = IMAGE_TAG_DEFAULT,
     build: bool = True,
     outputs_dir: str = "out",
+    _skip_reuse_notice: bool = False,
 ):
     repo = app.require_repo_root(context="local.run()")
     secret_env = resolve_runtime_secrets(function_secrets(function), fn_name=function.name)
@@ -54,7 +73,7 @@ def run(
 
     if build:
         _build_image(function.image, repo, image_tag)
-    else:
+    elif not _skip_reuse_notice:
         # --no-build: we're reusing whatever image was last tagged as
         # image_tag. Surface that explicitly so a stale image isn't silently
         # rerun (issue #21). docker image inspect gives us the created-at

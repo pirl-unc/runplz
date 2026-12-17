@@ -603,6 +603,7 @@ class SlurmConfig:
     gres: Optional[str] = None
     runtime: str = "apptainer"
     image_uri: Optional[str] = None
+    sif_cache_dir: Optional[str] = None
     work_dir: Optional[str] = None
     bind_paths: tuple[str, ...] = ()
     extra_sbatch_args: tuple[str, ...] = ()
@@ -623,6 +624,7 @@ class SlurmConfig:
             "gpu_qos",
             "gres",
             "image_uri",
+            "sif_cache_dir",
             "work_dir",
             "ssh_key_path",
         ):
