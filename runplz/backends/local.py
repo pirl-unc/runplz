@@ -138,7 +138,18 @@ def run(
     _print_cmd(cmd)
     run_env = {**os.environ, **secret_env} if secret_env else None
     try:
-        subprocess.run(cmd, check=True, env=run_env)
+        try:
+            subprocess.run(cmd, check=True, env=run_env)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode in (137, 124):
+                from runplz.errors import classify_failure
+
+                raise classify_failure(
+                    f"Local Docker run for {function.name!r} exited with code {exc.returncode}.",
+                    exit_code=exc.returncode,
+                    backend="local",
+                ) from exc
+            raise
         if stage_ctx is not None and stage_ctx.publish_targets:
             publish_volumes_after_run(stage_ctx)
     finally:

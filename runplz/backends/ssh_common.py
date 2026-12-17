@@ -3550,11 +3550,14 @@ def raise_for_runtime_cap(
             action=action,
             **event_fields,
         )
-    raise RuntimeError(
+    from runplz.errors import JobTimeoutError
+
+    raise JobTimeoutError(
         f"Remote run exceeded max_runtime_seconds={cap_s}; "
         f"issued remote cleanup: {issued}. "
         f"Raise or remove max_runtime_seconds if the job legitimately "
-        f"needs longer."
+        f"needs longer.",
+        backend_state="TIMEOUT",
     )
 
 
@@ -3968,7 +3971,14 @@ def dispatch_to_target(
         failure_tail=failure_tail,
     )
     if exit_code != 0:
-        raise RuntimeError(format_remote_failure(exit_code, failure_tail))
+        from runplz.errors import classify_failure
+
+        raise classify_failure(
+            format_remote_failure(exit_code, failure_tail),
+            exit_code=exit_code,
+            backend=backend,
+            stderr=failure_tail,
+        )
     return result
 
 
@@ -4001,6 +4011,7 @@ def run_on_provisioned_vm(
     ssh_ready_wait_seconds: int = 1800,
     refresh_callback: Optional[Callable[[], None]] = None,
     ssh_opts: Optional[SshOptions] = None,
+    classify_termination: Optional[Callable[[], Optional[str]]] = None,
 ) -> None:
     """Provision a box, run one function on it, then always tear it down.
 
@@ -4036,20 +4047,36 @@ def run_on_provisioned_vm(
                 max_wait_s=ssh_ready_wait_seconds,
                 refresh_callback=refresh_callback,
             )
-            dispatch_to_target(
-                app=app,
-                function=function,
-                args=args,
-                kwargs=kwargs,
-                target=target,
-                backend=backend,
-                outputs_dir=outputs_dir,
-                mode=mode,
-                max_runtime_seconds=max_runtime_seconds,
-                max_inactivity_seconds=max_inactivity_seconds,
-                inactivity_action=inactivity_action,
-                ssh_opts=ssh_opts,
-            )
+            try:
+                dispatch_to_target(
+                    app=app,
+                    function=function,
+                    args=args,
+                    kwargs=kwargs,
+                    target=target,
+                    backend=backend,
+                    outputs_dir=outputs_dir,
+                    mode=mode,
+                    max_runtime_seconds=max_runtime_seconds,
+                    max_inactivity_seconds=max_inactivity_seconds,
+                    inactivity_action=inactivity_action,
+                    ssh_opts=ssh_opts,
+                )
+            except Exception as exc:
+                from runplz.errors import JobFailureError, PreemptedError
+
+                if classify_termination is not None and not isinstance(exc, JobFailureError):
+                    try:
+                        reason = classify_termination()
+                    except Exception:
+                        reason = None
+                    if reason == "PREEMPTED":
+                        raise PreemptedError(
+                            f"{backend} instance {label!r} was preempted/reclaimed: {exc}",
+                            backend=backend,
+                            backend_state="PREEMPTED",
+                        ) from exc
+                raise
         finally:
             # Unconditional, including when provision() itself raised
             # partway. A create that failed *after* allocating the box is

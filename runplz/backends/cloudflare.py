@@ -1300,9 +1300,13 @@ def run(
 
             if time.monotonic() >= deadline:
                 _best_effort_post(worker, f"/runs/{run_id}/kill")
-                raise RuntimeError(
+                from runplz.errors import JobTimeoutError
+
+                raise JobTimeoutError(
                     f"Cloudflare job {function.name!r} (run {run_id}) exceeded "
-                    f"timeout of {effective_timeout}s and was terminated."
+                    f"timeout of {effective_timeout}s and was terminated.",
+                    backend="cloudflare",
+                    backend_state="TIMEOUT",
                 )
             time.sleep(poll_interval)
 
@@ -1333,8 +1337,12 @@ def run(
                     file=sys.stderr,
                     flush=True,
                 )
-            raise RuntimeError(
-                f"Cloudflare job {function.name!r} (run {run_id}) exited with code {exit_code}."
+            from runplz.errors import classify_failure
+
+            raise classify_failure(
+                f"Cloudflare job {function.name!r} (run {run_id}) exited with code {exit_code}.",
+                exit_code=exit_code,
+                backend="cloudflare",
             )
     finally:
         if started and config.on_finish == "destroy":

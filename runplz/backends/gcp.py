@@ -163,6 +163,36 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
 
+    def classify_termination() -> Optional[str]:
+        if not cfg.spot or not created["ok"]:
+            return None
+        r = subprocess.run(
+            [
+                "gcloud",
+                "compute",
+                "instances",
+                "describe",
+                name,
+                f"--project={cfg.project}",
+                f"--zone={cfg.zone}",
+                "--format=json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        try:
+            info = json.loads(r.stdout)
+        except (TypeError, ValueError):
+            return None
+        status = str(info.get("status", "")).upper() if isinstance(info, dict) else ""
+        if status in ("TERMINATED", "STOPPING", "STOPPED"):
+            return "PREEMPTED"
+        return None
+
     run_on_provisioned_vm(
         app=app,
         function=function,
@@ -181,6 +211,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         # Re-run config-ssh while waiting: the alias only resolves once the
         # instance has an external IP, which lags creation.
         refresh_callback=lambda: _config_ssh(cfg, quiet=True),
+        classify_termination=classify_termination if cfg.spot else None,
     )
 
 
