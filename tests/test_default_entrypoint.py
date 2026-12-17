@@ -77,10 +77,10 @@ def test_default_entrypoint_errors_with_helpful_message_on_multiple():
 
 
 # ---------------------------------------------------------------------------
-# min_gpus / num_gpus alias
+# min_gpus (legacy num_gpus alias removed in v5.0)
 
 
-def test_min_gpus_sets_num_gpus():
+def test_min_gpus_sets_gpu_count():
     app = App("demo")
 
     @app.function(image=Image.from_registry("ubuntu:22.04"), gpu="A100", min_gpus=4)
@@ -88,32 +88,15 @@ def test_min_gpus_sets_num_gpus():
         pass
 
     fn = app.functions["f"]
-    assert fn.num_gpus == 4
     assert fn.min_gpus == 4
+    assert not hasattr(fn, "num_gpus")
 
 
-def test_num_gpus_still_works_for_back_compat():
+def test_legacy_num_gpus_kwarg_is_rejected_in_v5():
     app = App("demo")
+    with pytest.raises(TypeError, match="num_gpus"):
 
-    @app.function(image=Image.from_registry("ubuntu:22.04"), gpu="A100", num_gpus=2)
-    def f():  # pragma: no cover
-        pass
-
-    fn = app.functions["f"]
-    assert fn.num_gpus == 2
-    assert fn.min_gpus == 2
-
-
-def test_min_gpus_and_num_gpus_conflict_raises():
-    app = App("demo")
-    with pytest.raises(ValueError, match="conflicting"):
-
-        @app.function(
-            image=Image.from_registry("ubuntu:22.04"),
-            gpu="A100",
-            min_gpus=4,
-            num_gpus=8,
-        )
+        @app.function(image=Image.from_registry("ubuntu:22.04"), gpu="A100", num_gpus=2)  # type: ignore[call-arg]
         def f():  # pragma: no cover
             pass
 
@@ -208,5 +191,5 @@ def test_modal_gpu_string_synthesizes_when_only_min_gpu_memory_set():
 
 
 def test_modal_gpu_string_passes_through_explicit_gpu():
-    s = _modal_gpu_string("A100-80GB", None, num_gpus=2)
+    s = _modal_gpu_string("A100-80GB", None, min_gpus=2)
     assert s == "A100-80GB:2"

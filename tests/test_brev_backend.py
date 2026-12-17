@@ -1879,7 +1879,7 @@ def test_create_instance_retries_http_500():
         min_memory=None,
         min_gpu_memory=None,
         min_disk=None,
-        num_gpus=1,
+        min_gpus=1,
     )
     img = Image.from_registry("ubuntu:22.04")
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
@@ -1920,7 +1920,7 @@ def test_create_instance_already_exists_treated_as_success():
         min_memory=None,
         min_gpu_memory=None,
         min_disk=None,
-        num_gpus=1,
+        min_gpus=1,
     )
     img = Image.from_registry("ubuntu:22.04")
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
@@ -1948,7 +1948,7 @@ def test_create_instance_already_exists_but_not_listed_raises():
         min_memory=None,
         min_gpu_memory=None,
         min_disk=None,
-        num_gpus=1,
+        min_gpus=1,
     )
     img = Image.from_registry("ubuntu:22.04")
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
@@ -2039,7 +2039,7 @@ def test_create_instance_reframes_cloudcredid_error():
         min_memory=None,
         min_gpu_memory=None,
         min_disk=None,
-        num_gpus=1,
+        min_gpus=1,
     )
     img = Image.from_registry("ubuntu:22.04")
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):

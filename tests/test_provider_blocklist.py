@@ -121,7 +121,7 @@ def test_user_pinned_instance_type_bypasses_blocklist():
         min_memory=None,
         min_gpu_memory=None,
         min_disk=None,
-        num_gpus=1,
+        min_gpus=1,
     )
     img = Image.from_registry("ubuntu:22.04")
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):

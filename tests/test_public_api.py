@@ -25,6 +25,8 @@ PUBLIC_MODULES = (
     + (
         "runplz.app",
         "runplz.config",
+        "runplz.errors",
+        "runplz.metrics",
         "runplz.image",
         "runplz.cli",
         "runplz.runs",
@@ -199,6 +201,7 @@ def test_old_private_module_paths_are_gone():
         "runplz.backends._cloud",
         "runplz.backends._docker",
         "runplz.backends._registry",
+        "runplz.backends._ssh_common",
         # _runs was never a wire name or an entry point, so it moved outright.
         "runplz._runs",
     ):
@@ -266,64 +269,33 @@ def test_emitted_bootstrap_path_is_the_legacy_one():
         )
 
 
-def test_ssh_common_compat_shim_still_resolves_public_names():
-    """`_ssh_common` predates 3.15.3 and must keep working."""
-    from runplz.backends import _ssh_common
+def test_v5_removed_3x_brev_shims_and_trimmed_storage_surface():
+    """5.0 dropped overdue 3.x brev shims and trimmed runplz.storage.__all__."""
+    from runplz import storage
+    from runplz.backends import brev
 
-    assert _ssh_common.dispatch_to_target is not None
-    assert _ssh_common.wait_until_ssh_reachable is not None
+    for removed in ("rsync_up", "_build_image", "_MOVED_TO_SSH_COMMON"):
+        assert not hasattr(brev, removed)
+
+    # storage.__all__ and dir(storage) stay focused on the user-facing surface.
+    assert len(storage.__all__) <= 25
+    assert set(dir(storage)) == set(storage.__all__)
+    # Plumbing symbols still resolve lazily from submodules without polluting dir().
+    assert storage.S3CompatibleProvider is not None
+    with pytest.raises(AttributeError):
+        getattr(storage, "_nonexistent_private")
+    with pytest.raises(AttributeError):
+        getattr(storage, "definitely_not_a_storage_symbol")
 
 
-def test_readme_documents_every_public_module():
-    """The README's Public API table is the user-facing half of PUBLIC_MODULES.
-
-    Promoting a module out of an underscore is invisible to the people it was
-    done for unless the table lists it — and the table is where the README
-    says semver coverage begins.
-    """
+def test_architecture_doc_documents_every_public_module():
+    """docs/architecture.md's Public API table is the user-facing half of PUBLIC_MODULES."""
     from pathlib import Path
 
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    table = readme.split("## Public API", 1)[1].split("\n## ", 1)[0]
+    arch = (Path(__file__).resolve().parents[1] / "docs" / "architecture.md").read_text()
+    table = arch.split("## Public API", 1)[1].split("\n## ", 1)[0]
     missing = [name for name in PUBLIC_MODULES if f"`{name}`" not in table]
-    assert not missing, "not in the README Public API table: " + ", ".join(missing)
-
-
-def test_brev_forwards_its_moved_names_to_ssh_common():
-    """The back-compat shim must be exercised, not just written.
-
-    Nothing else imports a moved name from brev, so a typo in
-    `_MOVED_TO_SSH_COMMON`, or a name that never existed on ssh_common,
-    would ship green — and the ImportError this shim exists to prevent
-    would surface only in a downstream repo.
-    """
-    import warnings
-
-    from runplz.backends import brev, ssh_common
-
-    assert brev._MOVED_TO_SSH_COMMON, "the compat set should not be empty"
-    for old_name, new_name in sorted(brev._MOVED_TO_SSH_COMMON.items()):
-        assert hasattr(ssh_common, new_name), (
-            f"brev forwards {old_name} to ssh_common.{new_name}, which does not exist"
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            assert getattr(brev, old_name) is getattr(ssh_common, new_name), old_name
-        assert caught, f"{old_name} forwarded without a DeprecationWarning"
-        assert issubclass(caught[0].category, DeprecationWarning), old_name
-
-    # The underscore spellings are the ones that were actually importable from
-    # brev before 3.20.0; forwarding only the new public names would have been
-    # backwards -- covering names nobody could have used while dropping the
-    # ones they could.
-    for stage in brev._STAGES_RENAMED_IN_3_20:
-        assert f"_{stage}" in brev._MOVED_TO_SSH_COMMON, stage
-
-    # dir() must agree with what actually resolves.
-    assert set(brev._MOVED_TO_SSH_COMMON) <= set(dir(brev))
-
-    with pytest.raises(AttributeError):
-        brev.definitely_not_a_real_name
+    assert not missing, "not in docs/architecture.md Public API table: " + ", ".join(missing)
 
 
 def test_moved_private_modules_are_gone_on_purpose():
@@ -353,23 +325,14 @@ def test_legacy_shim_dir_lists_the_target_module():
 
 
 @pytest.mark.parametrize("name", PUBLIC_MODULES)
-def test_readme_rows_name_no_dead_exports(name):
-    """A backticked symbol in a module's row must still be in its __all__.
-
-    Scoped deliberately: rows are allowed to summarize rather than enumerate,
-    so this does not demand every export appear. What it does catch is the
-    README naming a symbol that was renamed or removed — the drift that makes
-    the table actively wrong rather than merely incomplete.
-
-    (The previous version of this test ended in `or len(row) > 40`, which is
-    true of every row in the table, so it asserted nothing at all.)
-    """
+def test_architecture_doc_rows_name_no_dead_exports(name):
+    """A backticked symbol in a module's row must still be in its __all__."""
     import importlib
     from pathlib import Path
 
     importlib.import_module(name)  # a row for an unimportable module is worse
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    table = readme.split("## Public API", 1)[1].split("\n## ", 1)[0]
+    arch = (Path(__file__).resolve().parents[1] / "docs" / "architecture.md").read_text()
+    table = arch.split("## Public API", 1)[1].split("\n## ", 1)[0]
     row = next((ln for ln in table.splitlines() if f"`{name}`" in ln), None)
     assert row, f"{name} has no row in the Public API table"
 

@@ -49,81 +49,6 @@ __all__ = [
     "BREV_RETRY_POLICY",
 ]
 
-# Names that lived on this module from 3.5 until 3.20.0. brev never called
-# them -- they were aliases of the shared layer -- so they are gone from
-# brev's own imports, but they were plain public names on a public module,
-# and a minor bump should not ImportError on `from runplz.backends.brev
-# import rsync_up`. Forwarded with a warning; drop in 4.0.
-# What `runplz.backends.brev` actually re-exported up to 3.19.1, mapped to
-# where each lives now. Eleven were underscore-spelled here (they were
-# ssh_common's private stage names, re-exported for the test suite); those
-# are the ones a downstream `mock.patch("runplz.backends.brev._stream_and_wait")`
-# or `from ... import _prepare_remote_run` would have used, so they are the
-# ones that must keep resolving. Both spellings are accepted: the public one
-# because it is what the name is called now, the underscore one because it
-# is what was actually importable. Drop in 4.0.
-_STAGES_RENAMED_IN_3_20 = (
-    "build_image",
-    "check_preconditions",
-    "ensure_docker",
-    "ensure_remote_rsync",
-    "fetch_failure_tail",
-    "prepare_remote_run",
-    "remote_has_nvidia",
-    "run_container_detached",
-    "run_container_mode",
-    "run_native",
-    "stream_and_wait",
-)
-_MOVED_TO_SSH_COMMON = {
-    # unchanged spelling, moved module
-    name: name
-    for name in (
-        "FAILURE_TAIL_LINES",
-        "build_remote_run_manifest",
-        "container_running",
-        "make_container_name",
-        "make_remote_run_context",
-        "raise_for_runtime_cap",
-        "render_image_ops_script",
-        "rsync_down",
-        "rsync_up",
-        "run_local",
-        "ssh_capture",
-        "ssh_exec",
-        "wait_until_ssh_reachable",
-    )
-}
-# `_build_image` -> `build_image`, and accept the new spelling too.
-_MOVED_TO_SSH_COMMON.update({f"_{name}": name for name in _STAGES_RENAMED_IN_3_20})
-_MOVED_TO_SSH_COMMON.update({name: name for name in _STAGES_RENAMED_IN_3_20})
-
-
-def __getattr__(name):
-    target = _MOVED_TO_SSH_COMMON.get(name)
-    if target is not None:
-        import warnings
-
-        renamed = "" if target == name else f" and was renamed to {target!r}"
-        warnings.warn(
-            f"runplz.backends.brev.{name} moved to runplz.backends.ssh_common "
-            f"in 3.20.0{renamed}; import it from there. "
-            f"This alias goes away in 4.0.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        from runplz.backends import ssh_common
-
-        return getattr(ssh_common, target)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__():
-    # Without this the forwarded names resolve but are invisible to dir(),
-    # inspect.getmembers and tab completion, so anyone auditing what still
-    # works concludes the aliases are already gone.
-    return sorted(set(globals()) | set(_MOVED_TO_SSH_COMMON))
-
 
 # Brev instance names must be slug-ish. Lowercase, ASCII, hyphen-separated.
 # Some providers cap names around 30-40 chars; keep the generated part short
@@ -996,18 +921,16 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     # constraint (min_gpu_memory, multi-GPU). This is what makes
     # `min_gpu_memory=24` without `gpu=` actually search GPU instances
     # rather than silently falling through to a CPU box.
+    min_gpus = getattr(function, "min_gpus", 1) or 1
     needs_gpu_search = (
-        function.gpu is not None
-        or function.min_gpu_memory is not None
-        or (getattr(function, "num_gpus", 1) or 1) > 1
+        function.gpu is not None or function.min_gpu_memory is not None or min_gpus > 1
     )
     mode = "gpu" if needs_gpu_search else "cpu"
     cmd = ["brev", "search", mode, "--json", "--sort", "price"]
     if function.gpu:
         cmd += ["--gpu-name", _brev_gpu_name(function.gpu)]
-    num_gpus = getattr(function, "num_gpus", 1) or 1
-    if num_gpus > 1:
-        cmd += ["--min-gpus", str(num_gpus)]
+    if min_gpus > 1:
+        cmd += ["--min-gpus", str(min_gpus)]
     if function.min_gpu_memory is not None:
         cmd += ["--min-vram", str(function.min_gpu_memory)]
     if function.min_cpu is not None:

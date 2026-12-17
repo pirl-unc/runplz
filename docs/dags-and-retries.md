@@ -1,0 +1,101 @@
+# DAG Waves, Retries, Telemetry & Preconditions
+
+## Parallel fan-out: `.map()` and `.starmap()`
+
+Fan out one function across many inputs concurrently, isolating each shard under `<outputs_dir>/shard-0000/`, `shard-0001/`, etc.:
+
+```python
+results = process_shard.map(
+    items,
+    max_concurrency=16,
+    return_exceptions=False,     # True returns failed ShardResult(error=...) instead of raising MapError
+    retries=2,
+)
+values = [r.value for r in results]
+```
+
+Backends run an automatic one-time `prepare_fanout()` hook before spawning worker threads (e.g. Slurm atomically pre-pulls the Apptainer `.sif` once with `flock`; Local/SSH Docker builds the image once).
+
+## Heterogeneous concurrent waves: `.spawn()` and `runplz.gather()`
+
+Launch distinct functions (e.g. GPU stages on a GPU partition/VM alongside CPU stages on CPU nodes) simultaneously and synchronize when the wave completes:
+
+```python
+import runplz
+
+@app.local_entrypoint()
+def main():
+    f_gpu = gpu_stage.spawn("sample-1")
+    f_cpu = cpu_stage.spawn("sample-1")
+    gpu_out, cpu_out = runplz.gather(f_gpu, f_cpu)  # also accepts a list/generator of futures
+    print(f_gpu.metrics_summary(), f_cpu.metrics_summary())
+```
+
+- Each `.spawn()` call receives its own isolated outputs subdirectory (`<outputs_dir>/spawn-<slug>-<id8>`, or custom relative `outputs_subdir=...`).
+- `runplz.gather(...)` **always waits for every sibling future before raising** so active cloud VMs or Slurm jobs are never orphaned mid-teardown. If 1 future fails, `gather()` re-raises that exact exception; if 2+ fail, it raises `GatherError` (with `.futures` and `.failures`). Pass `return_exceptions=True` to collect exceptions alongside values.
+- `RemoteFuture` supports `.get(timeout=...)`, `.result(timeout=...)`, `.done()`, `.running()`, `.exception()`, `.cancel()`, `.cancelled()`, `.outputs_dir`, `.attempts`, `.metrics`, and `.metrics_summary()`.
+
+## `Retries` and automatic OOM / timeout escalation
+
+Pass a plain integer for simple retries (`retries=2`) or `Retries(...)` for exponential backoff and automatic resource escalation:
+
+```python
+from runplz import Retries
+
+@app.function(
+    image=image,
+    min_memory=16,
+    timeout=1800,
+    retries=Retries(
+        max_retries=3,
+        delay=2.0,
+        backoff=2.0,
+        memory_multiplier=2.0,   # scales min_memory on OutOfMemoryError (16 -> 32 -> 64 GB)
+        max_memory=128,          # upper cap in GB
+        timeout_multiplier=1.5,  # scales timeout (+ max_runtime_seconds) on JobTimeoutError
+    ),
+)
+def heavy_stage(sample: str): ...
+```
+
+`retries=` works identically on `@app.function(...)`, `fn.with_options(retries=...)`, `fn.remote(..., retries=...)`, `fn.spawn(..., retries=...)`, `fn.map(..., retries=...)`, and `fn.starmap(..., retries=...)`.
+
+### Typed failure hierarchy
+
+All backends classify failures into four subclasses of `RuntimeError` (so default retries automatically catch them without duplicating per-backend logic):
+
+- `JobFailureError` — base class carrying `.backend`, `.exit_code`, `.backend_state`, `.reason`.
+- `OutOfMemoryError` — Slurm `OUT_OF_MEMORY` / exit 137, Docker/Modal/Colab/Cloudflare/SSH OOM (exit 137 / OOM-killer). Escalates `min_memory` on retry.
+- `JobTimeoutError` — Slurm `TIMEOUT` / `DEADLINE`, runtime cap, exit 124. Escalates `timeout` (and `max_runtime_seconds` when configured) on retry.
+- `PreemptedError` — Slurm `PREEMPTED` / `NODE_FAIL`, GCP/AWS Spot instance reclamation. Retries cleanly without inflating resources.
+
+## Per-call overrides with `Function.with_options(...)`
+
+Return a thread-safe, non-mutating clone of any decorated function with adjusted resources, retries, or `backend_config`:
+
+```python
+big_align = align.with_options(min_memory=128, backend_config={"slurm": {"partition": "bigmem"}})
+big_align.remote("large-sample")
+```
+
+## Resource metrics telemetry
+
+Every completed or failed run records resource metrics in `<outputs_dir>/.runplz/run.json` (combining in-container `rusage` + `nvidia-smi` telemetry from `bootstrap.py` with scheduler accounting such as multi-step Slurm `sacct` `MaxRSS` / `TotalCPU` / `ElapsedRaw`):
+- CLI: `runplz status --outputs-dir <dir>` prints the metrics line (`wall=... | peak_rss=... | cpu=... | peak_vram=...`).
+- Python: inspect `ShardResult.metrics` / `.metrics_summary()` from `.map()` or `RemoteFuture.metrics` / `.metrics_summary()` from `.spawn()`.
+
+## Remote preconditions
+
+Fail fast before bootstrap on misprovisioned SSH/Brev/GCP/AWS/Colab boxes:
+
+```python
+@app.function(
+    image=image,
+    gpu="A100",
+    min_gpus=8,
+    preconditions={"shm_gb": 32, "disk_free_gb": 50, "gpu_count": 8, "gpu_memory_gb": 80},
+)
+def train(): ...
+```
+
+Below the declared minimum prints a warning; below 50% raises `PreconditionFailed` before launching the container.

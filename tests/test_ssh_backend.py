@@ -367,13 +367,13 @@ def _probe_output(nproc=None, mem_kb=None, gpus=None):
     return "\n".join(lines)
 
 
-def _fn(min_cpu=None, min_memory=None, gpu=None, min_gpu_memory=None, num_gpus=1):
+def _fn(min_cpu=None, min_memory=None, gpu=None, min_gpu_memory=None, min_gpus=1):
     return types.SimpleNamespace(
         min_cpu=min_cpu,
         min_memory=min_memory,
         gpu=gpu,
         min_gpu_memory=min_gpu_memory,
-        num_gpus=num_gpus,
+        min_gpus=min_gpus,
     )
 
 
@@ -424,13 +424,13 @@ def test_spec_probe_warns_on_insufficient_vram(capsys):
     assert "16.0 GB" in out
 
 
-def test_spec_probe_warns_when_num_gpus_exceeds_available(capsys):
-    """3.6: num_gpus=4 on a box with 1 GPU → warn."""
+def test_spec_probe_warns_when_min_gpus_exceeds_available(capsys):
+    """min_gpus=4 on a box with 1 GPU → warn."""
     probe = _probe_output(nproc=16, mem_kb=128 * 1024 * 1024, gpus=[("NVIDIA A100 80GB", 81920)])
     with mock.patch("runplz.backends.ssh.ssh_capture", return_value=probe):
-        ssh._warn_on_spec_mismatch("box", _fn(gpu="A100", num_gpus=4))
+        ssh._warn_on_spec_mismatch("box", _fn(gpu="A100", min_gpus=4))
     out = capsys.readouterr().out
-    assert "num_gpus=4" in out
+    assert "min_gpus=4" in out
     assert "1 GPU" in out
 
 

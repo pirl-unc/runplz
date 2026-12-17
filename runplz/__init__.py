@@ -1,8 +1,9 @@
 """runplz — tiny Modal-shaped job harness.
 
-One Python decoration, eight backends (local Docker, Brev, SSH, GCP, AWS, Modal, Colab, Cloudflare).
-Smallest working script — a single `@app.function` is enough; runplz
-auto-runs it as the entrypoint when there's exactly one:
+One Python decoration, nine backends (local Docker, Brev, SSH, GCP, AWS,
+Modal, Colab, Cloudflare, Slurm). Smallest working script — a single
+``@app.function`` is enough; runplz auto-runs it as the entrypoint when
+there's exactly one:
 
     # jobs/train.py
     from runplz import App, Image
@@ -21,21 +22,27 @@ Run it from the CLI:
 
     runplz local jobs/train.py                       # docker on your machine
     runplz brev  jobs/train.py                       # ephemeral GPU box
-    runplz brev  --instance my-box jobs/train.py     # attach to existing brev box
     runplz ssh   --host gpu.example.com jobs/train.py
     runplz gcp   jobs/train.py                       # ephemeral GCE VM
     runplz aws   jobs/train.py                       # ephemeral EC2 instance
     runplz modal jobs/train.py
+    runplz slurm jobs/train.py                       # HPC Slurm batch job
 
 Multi-step driver? Add an explicit ``@app.local_entrypoint()`` and call
-``.remote()`` yourself. The two entry points are the CLI (above) and
-``App.bind(backend, ...)`` from any Python script / notebook. See
-``runplz ps`` / ``runplz tail`` / ``runplz status`` for follow-along
-operations on long-running runs.
+``.remote()``, ``.map()``, or ``.spawn()`` + ``gather()``.
 """
 
 from runplz import storage
-from runplz.app import App, Function, GatherError, MapError, RemoteFuture, ShardResult, gather
+from runplz.app import (
+    App,
+    Function,
+    GatherError,
+    MapError,
+    RemoteFuture,
+    Retries,
+    ShardResult,
+    gather,
+)
 from runplz.config import (
     AwsConfig,
     BrevConfig,
@@ -58,6 +65,7 @@ from runplz.version import __version__
 __all__ = [
     "App",
     "Function",
+    "Retries",
     "ShardResult",
     "MapError",
     "RemoteFuture",

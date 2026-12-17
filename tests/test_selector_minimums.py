@@ -60,7 +60,7 @@ def test_a_selection_never_returns_less_than_was_asked_for():
                     min_cpu=min_cpu or None,
                     min_memory=min_memory or None,
                     gpu=label,
-                    num_gpus=max(count, 1),
+                    min_gpus=max(count, 1),
                 )
                 try:
                     got = p.select_machine(
@@ -80,7 +80,7 @@ def test_the_sweep_actually_exercises_the_refusal_path():
     assertions would hold vacuously and a clamp would sail through."""
     refused = 0
     for cloud, offerings, count, label in _catalogue():
-        function = _function(min_cpu=100000, gpu=label, num_gpus=max(count, 1))
+        function = _function(min_cpu=100000, gpu=label, min_gpus=max(count, 1))
         with pytest.raises(p.CloudCliError):
             p.select_machine(function, offerings, cloud=cloud, gpus=count, gpu_label=label)
         refused += 1

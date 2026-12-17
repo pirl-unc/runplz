@@ -12,6 +12,7 @@ Args passed to .remote(...) must be JSON-serializable. No closures, no locals.
 __all__ = [
     "App",
     "Function",
+    "Retries",
     "ShardResult",
     "MapError",
     "RemoteFuture",
@@ -36,12 +37,11 @@ import sys
 import threading
 import time
 import uuid
-import warnings
 import weakref
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from runplz.backends import registry
 from runplz.config import (
@@ -64,18 +64,105 @@ _DEFAULT_MAP_MAX_CONCURRENCY = 32
 _DEFAULT_SPAWN_MAX_CONCURRENCY = 64
 _DEFAULT_SHARD_SUBDIR_TEMPLATE = "shard-{index:04d}"
 _SPAWN_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
-_RETRY_CONTROL_KWARGS = frozenset(
-    {
-        "retries",
-        "retry_delay",
-        "retry_backoff",
-        "retry_on",
-        "retry_memory_multiplier",
-        "max_memory",
-        "retry_timeout_multiplier",
-    }
-)
-_SPAWN_CONTROL_KWARGS = _RETRY_CONTROL_KWARGS | frozenset({"outputs_subdir"})
+_RETRY_CONTROL_KWARGS = frozenset({"retries"})
+_SPAWN_CONTROL_KWARGS = frozenset({"retries", "outputs_subdir"})
+
+
+@dataclass(frozen=True)
+class Retries:
+    """Retry and automatic OOM/timeout resource-escalation policy.
+
+    Pass a plain ``int`` (e.g. ``retries=2``) for defaults, or ``Retries(...)``
+    to customize backoff, retried exception classes, or automatic memory /
+    timeout escalation after :class:`OutOfMemoryError` or :class:`JobTimeoutError`.
+    """
+
+    max_retries: int = 0
+    delay: float = 2.0
+    backoff: float = 2.0
+    on: Optional[tuple[type[BaseException], ...]] = None
+    memory_multiplier: float = 2.0
+    max_memory: Optional[float] = None
+    timeout_multiplier: float = 1.5
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError(
+                f"Retries(max_retries=...) must be a non-negative int; got {self.max_retries!r}."
+            )
+        if (
+            isinstance(self.delay, bool)
+            or not isinstance(self.delay, (int, float))
+            or self.delay < 0
+        ):
+            raise ValueError(
+                f"Retries(delay=...) must be a non-negative number; got {self.delay!r}."
+            )
+        if (
+            isinstance(self.backoff, bool)
+            or not isinstance(self.backoff, (int, float))
+            or self.backoff < 1.0
+        ):
+            raise ValueError(f"Retries(backoff=...) must be >= 1.0; got {self.backoff!r}.")
+        if (
+            isinstance(self.memory_multiplier, bool)
+            or not isinstance(self.memory_multiplier, (int, float))
+            or self.memory_multiplier < 1.0
+        ):
+            raise ValueError(
+                f"Retries(memory_multiplier=...) must be >= 1.0; got {self.memory_multiplier!r}."
+            )
+        if (
+            isinstance(self.timeout_multiplier, bool)
+            or not isinstance(self.timeout_multiplier, (int, float))
+            or self.timeout_multiplier < 1.0
+        ):
+            raise ValueError(
+                f"Retries(timeout_multiplier=...) must be >= 1.0; got {self.timeout_multiplier!r}."
+            )
+        if self.max_memory is not None and (
+            isinstance(self.max_memory, bool)
+            or not isinstance(self.max_memory, (int, float))
+            or self.max_memory <= 0
+        ):
+            raise ValueError(
+                f"Retries(max_memory=...) must be a positive number (GB) or None; "
+                f"got {self.max_memory!r}."
+            )
+        if self.on is not None and (
+            not isinstance(self.on, tuple)
+            or not self.on
+            or not all(isinstance(t, type) and issubclass(t, BaseException) for t in self.on)
+        ):
+            raise ValueError(
+                f"Retries(on=...) must be a non-empty tuple of exception classes; got {self.on!r}."
+            )
+
+    def exception_types(self) -> tuple[type[BaseException], ...]:
+        if self.on is not None:
+            return self.on
+        from runplz.storage.errors import StorageTransientError
+
+        return (RuntimeError, OSError, StorageTransientError)
+
+
+def _coerce_retries(
+    value: Any,
+    *,
+    label: str,
+    base: Optional[Retries] = None,
+) -> Retries:
+    if isinstance(value, Retries):
+        return value
+    if not isinstance(value, bool) and isinstance(value, int):
+        if base is not None:
+            return replace(base, max_retries=value)
+        return Retries(max_retries=value)
+    raise ValueError(f"{label}(retries=...) must be a non-negative int or Retries; got {value!r}.")
 
 
 @dataclass(frozen=True)
@@ -320,109 +407,51 @@ class Function:
         min_cpu: Optional[float] = None,
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
+        min_gpus: Optional[int] = None,
         min_disk: Optional[float] = None,
         local_nvme_gb: Optional[float] = None,
-        num_gpus: int = 1,
-        min_gpus: Optional[int] = None,
         preconditions: Optional[dict] = None,
         volumes: Optional[dict] = None,
         outputs: Any = None,
         secrets: Optional[Iterable[str]] = None,
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
-        retries: int = 0,
-        retry_delay: float = 2.0,
-        retry_backoff: float = 2.0,
-        retry_on: Optional[tuple[type[BaseException], ...]] = None,
-        retry_memory_multiplier: float = 2.0,
-        max_memory: Optional[float] = None,
-        retry_timeout_multiplier: float = 1.5,
+        retries: Union[int, Retries] = 0,
     ):
-        # min_gpus is the canonical name going forward (parallels min_cpu /
-        # min_memory / min_gpu_memory). num_gpus is the legacy alias — kept
-        # so existing scripts don't break. Setting both with conflicting
-        # values is rejected so we never silently drop one.
         fn_name: str = getattr(fn, "__name__")
-        num_gpus = _coalesce_min_gpus(fn_name, min_gpus=min_gpus, num_gpus=num_gpus)
+        resolved_min_gpus = 1 if min_gpus is None else min_gpus
         _validate_resources(
             fn_name=fn_name,
             gpu=gpu,
             min_cpu=min_cpu,
             min_memory=min_memory,
             min_gpu_memory=min_gpu_memory,
+            min_gpus=resolved_min_gpus,
             min_disk=min_disk,
             local_nvme_gb=local_nvme_gb,
-            num_gpus=num_gpus,
             timeout=timeout,
         )
         self.app = app
         self.fn = fn
         self.image = image
-        # {mount_path: volume_name}. Durable storage the backend mounts into
-        # the container, for outputs too large or too long-lived to come back
-        # through the normal return path. Names, not live volume objects: the
-        # Modal backend generates an entrypoint file and shells to `modal run`,
-        # so nothing constructed in this process crosses into it.
         self.volumes = _validate_volumes(fn_name, volumes)
         self.outputs = _validate_outputs(fn_name, outputs)
         # Resource requests — all minimums. Units: vCPUs (float OK), GB for
-        # everything memory/disk-related. Each backend picks a matching
-        # instance (Modal: direct; Brev: via `brev search`).
-        #
-        # `gpu`: exact GPU name (one of Modal's accepted labels). Common:
-        #   - "T4"            Turing,   16 GB,   sm_75
-        #   - "L4"            Ada,      24 GB,   sm_89
-        #   - "L40S"          Ada,      48 GB,   sm_89
-        #   - "A10" / "A10G"  Ampere,   24 GB,   sm_86
-        #   - "A100-40GB"     Ampere,   40 GB,   sm_80
-        #   - "A100-80GB"     Ampere,   80 GB,   sm_80
-        #   - "H100"          Hopper,   80 GB,   sm_90
-        #   - "H200"          Hopper,  141 GB,   sm_90
-        #   - "V100"          Volta,    16 GB,   sm_70
+        # everything memory/disk-related.
         self.gpu = gpu
-        self.min_cpu = min_cpu  # vCPUs (float for fractional on Modal)
-        self.min_memory = min_memory  # GB of RAM
-        self.min_gpu_memory = min_gpu_memory  # GB of VRAM per GPU
-        self.min_disk = min_disk  # GB of disk
+        self.min_cpu = min_cpu
+        self.min_memory = min_memory
+        self.min_gpu_memory = min_gpu_memory
+        self.min_gpus = resolved_min_gpus
+        self.min_disk = min_disk
         self.local_nvme_gb = (
             float(local_nvme_gb) if local_nvme_gb is not None else None
         )  # GB of fast local scratch exposed via RUNPLZ_SCRATCH (#266)
-        # Minimum number of GPUs. Maps to `brev search --min-gpus N`, Modal's
-        # `gpu="A100-80GB:4"` count-suffix syntax, and the SSH backend's
-        # spec-mismatch probe. Default 1 means "give me one of whatever
-        # `gpu=...` asks for" when `gpu` is set. With gpu=None and no
-        # min_gpu_memory, this is ignored (we don't allocate GPU-less
-        # multi-GPU boxes). The legacy `num_gpus` attribute is kept as
-        # an alias so existing dispatch code (brev / modal) keeps working.
-        self.num_gpus = num_gpus
-        self.min_gpus = num_gpus
         self.timeout = timeout
         self.env = _normalize_env(fn_name, env)
         self.secrets = _validate_secrets(fn_name, secrets, env_keys=self.env.keys())
-        # Preconditions: declarative remote-state requirements probed *after*
-        # rsync_up but *before* bootstrap, so a misprovisioned box (small
-        # /dev/shm, full disk, missing GPU) fails fast instead of wasting
-        # paid GPU minutes on a doomed run. See runplz/backends/ssh_common.py
-        # `check_preconditions`. v1 keys: shm_gb, disk_free_gb, gpu_count,
-        # gpu_memory_gb. Issue #56.
         self.preconditions = _normalize_preconditions(fn_name, preconditions)
         self.backend_config = validate_backend_config_overrides(fn_name, backend_config)
-        _validate_retry_policy(
-            f"@app.function({fn_name})",
-            retries=retries,
-            retry_delay=retry_delay,
-            retry_backoff=retry_backoff,
-            retry_on=retry_on,
-            retry_memory_multiplier=retry_memory_multiplier,
-            max_memory=max_memory,
-            retry_timeout_multiplier=retry_timeout_multiplier,
-        )
-        self.retries = retries
-        self.retry_delay = float(retry_delay)
-        self.retry_backoff = float(retry_backoff)
-        self.retry_on = retry_on
-        self.retry_memory_multiplier = float(retry_memory_multiplier)
-        self.max_memory = float(max_memory) if max_memory is not None else None
-        self.retry_timeout_multiplier = float(retry_timeout_multiplier)
+        self.retries = _coerce_retries(retries, label=f"@app.function({fn_name})")
         self.name = fn_name
         self.module_file = str(Path(inspect.getfile(fn)).resolve())
 
@@ -439,10 +468,9 @@ class Function:
             "min_cpu",
             "min_memory",
             "min_gpu_memory",
+            "min_gpus",
             "min_disk",
             "local_nvme_gb",
-            "num_gpus",
-            "min_gpus",
             "timeout",
             "env",
             "preconditions",
@@ -451,12 +479,6 @@ class Function:
             "secrets",
             "backend_config",
             "retries",
-            "retry_delay",
-            "retry_backoff",
-            "retry_on",
-            "retry_memory_multiplier",
-            "max_memory",
-            "retry_timeout_multiplier",
         }
         unknown = sorted(set(overrides) - allowed)
         if unknown:
@@ -470,20 +492,15 @@ class Function:
             for backend_name, field_map in extra_bc.items():
                 merged_bc.setdefault(backend_name, {}).update(field_map)
 
-        has_min_gpus = "min_gpus" in overrides
-        has_num_gpus = "num_gpus" in overrides
-        if has_min_gpus and has_num_gpus:
-            min_gpus_arg = overrides["min_gpus"]
-            num_gpus_arg = overrides["num_gpus"]
-        elif has_min_gpus:
-            min_gpus_arg = overrides["min_gpus"]
-            num_gpus_arg = 1
-        elif has_num_gpus:
-            min_gpus_arg = None
-            num_gpus_arg = overrides["num_gpus"]
-        else:
-            min_gpus_arg = None
-            num_gpus_arg = self.num_gpus
+        retries_arg = (
+            _coerce_retries(
+                overrides["retries"],
+                label=f"{self.name}.with_options",
+                base=self.retries,
+            )
+            if "retries" in overrides
+            else self.retries
+        )
 
         clone = Function(
             self.app,
@@ -493,10 +510,9 @@ class Function:
             min_cpu=overrides.get("min_cpu", self.min_cpu),
             min_memory=overrides.get("min_memory", self.min_memory),
             min_gpu_memory=overrides.get("min_gpu_memory", self.min_gpu_memory),
+            min_gpus=overrides.get("min_gpus", self.min_gpus),
             min_disk=overrides.get("min_disk", self.min_disk),
             local_nvme_gb=overrides.get("local_nvme_gb", self.local_nvme_gb),
-            num_gpus=num_gpus_arg,
-            min_gpus=min_gpus_arg,
             timeout=overrides.get("timeout", self.timeout),
             env=dict(overrides.get("env", self.env)),
             preconditions=dict(overrides.get("preconditions", self.preconditions)),
@@ -504,17 +520,7 @@ class Function:
             outputs=overrides.get("outputs", self.outputs),
             secrets=overrides.get("secrets", self.secrets),
             backend_config=merged_bc,
-            retries=overrides.get("retries", self.retries),
-            retry_delay=overrides.get("retry_delay", self.retry_delay),
-            retry_backoff=overrides.get("retry_backoff", self.retry_backoff),
-            retry_on=overrides.get("retry_on", self.retry_on),
-            retry_memory_multiplier=overrides.get(
-                "retry_memory_multiplier", self.retry_memory_multiplier
-            ),
-            max_memory=overrides.get("max_memory", self.max_memory),
-            retry_timeout_multiplier=overrides.get(
-                "retry_timeout_multiplier", self.retry_timeout_multiplier
-            ),
+            retries=retries_arg,
         )
         clone.module_file = self.module_file
         return clone
@@ -524,14 +530,12 @@ class Function:
         current_fn: "Function",
         exc: BaseException,
         *,
-        retry_memory_multiplier: float,
-        max_memory: Optional[float],
-        retry_timeout_multiplier: float,
+        policy: Retries,
     ) -> "Function":
         """Return a thread-safe Function clone with resources escalated for ``exc`` (#257)."""
         if isinstance(exc, OutOfMemoryError):
             if current_fn.min_memory is None:
-                if retry_memory_multiplier > 1.0:
+                if policy.memory_multiplier > 1.0:
                     print(
                         f"[runplz] {current_fn.name}: OutOfMemoryError retry cannot scale memory "
                         "because min_memory is unset; set min_memory=... on @app.function(...) "
@@ -540,21 +544,21 @@ class Function:
                         flush=True,
                     )
                 return current_fn
-            if retry_memory_multiplier <= 1.0:
+            if policy.memory_multiplier <= 1.0:
                 return current_fn
-            next_mem = round(float(current_fn.min_memory) * float(retry_memory_multiplier), 4)
-            if max_memory is not None:
-                next_mem = min(next_mem, float(max_memory))
+            next_mem = round(float(current_fn.min_memory) * float(policy.memory_multiplier), 4)
+            if policy.max_memory is not None:
+                next_mem = min(next_mem, float(policy.max_memory))
             if next_mem == current_fn.min_memory:
                 return current_fn
             return current_fn.with_options(min_memory=next_mem)
 
         if isinstance(exc, JobTimeoutError):
-            if retry_timeout_multiplier <= 1.0:
+            if policy.timeout_multiplier <= 1.0:
                 return current_fn
             next_timeout = max(
                 current_fn.timeout + 1,
-                math.ceil(current_fn.timeout * float(retry_timeout_multiplier)),
+                math.ceil(current_fn.timeout * float(policy.timeout_multiplier)),
             )
             extra_opts: dict[str, Any] = {"timeout": next_timeout}
             backend = self.app._backend
@@ -562,7 +566,7 @@ class Function:
                 cfg = resolve_backend_config(self.app, backend, current_fn)
                 cap = getattr(cfg, "max_runtime_seconds", None)
                 if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-                    next_cap = max(cap + 1, math.ceil(cap * float(retry_timeout_multiplier)))
+                    next_cap = max(cap + 1, math.ceil(cap * float(policy.timeout_multiplier)))
                     extra_opts["backend_config"] = {backend: {"max_runtime_seconds": next_cap}}
             return current_fn.with_options(**extra_opts)
 
@@ -574,29 +578,24 @@ class Function:
         pos: list[Any],
         kw: dict[str, Any],
         *,
+        policy: Retries,
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
         clean_dir_on_retry: Optional[Path] = None,
         on_attempt: Optional[Callable[[int], None]] = None,
-        retries: int,
-        retry_delay: float,
-        retry_backoff: float,
-        retry_types: tuple[type[BaseException], ...],
-        retry_memory_multiplier: float,
-        max_memory: Optional[float],
-        retry_timeout_multiplier: float,
     ) -> tuple[Any, int]:
         """Run one dispatch with retry backoff and typed resource escalation (#257)."""
+        retry_types = policy.exception_types()
         attempt_fn: Function = self
-        for attempt in range(1, retries + 2):
+        for attempt in range(1, policy.max_retries + 2):
             if on_attempt is not None:
                 on_attempt(attempt)
             if attempt > 1:
                 if clean_dir_on_retry is not None and clean_dir_on_retry.exists():
                     shutil.rmtree(clean_dir_on_retry, ignore_errors=True)
-                if retry_delay > 0:
+                if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
-                    time.sleep(retry_delay * (retry_backoff ** (attempt - 2)) * jitter)
+                    time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
             try:
                 val = self.app._dispatch(
                     attempt_fn,
@@ -608,14 +607,8 @@ class Function:
                 )
                 return val, attempt
             except Exception as exc:
-                if isinstance(exc, retry_types) and attempt <= retries:
-                    next_fn = self._escalate_for_retry(
-                        attempt_fn,
-                        exc,
-                        retry_memory_multiplier=retry_memory_multiplier,
-                        max_memory=max_memory,
-                        retry_timeout_multiplier=retry_timeout_multiplier,
-                    )
+                if isinstance(exc, retry_types) and attempt <= policy.max_retries:
+                    next_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                     resource_note = ""
                     if next_fn.min_memory != attempt_fn.min_memory:
                         resource_note = (
@@ -623,8 +616,9 @@ class Function:
                         )
                     elif next_fn.timeout != attempt_fn.timeout:
                         resource_note = f" (timeout {attempt_fn.timeout} -> {next_fn.timeout}s)"
+                    total_attempts = policy.max_retries + 1
                     print(
-                        f"[runplz] retrying {self.name} (attempt {attempt + 1}/{retries + 1}) "
+                        f"[runplz] retrying {self.name} (attempt {attempt + 1}/{total_attempts}) "
                         f"after {type(exc).__name__}{resource_note}: {exc}",
                         file=sys.stderr,
                         flush=True,
@@ -656,81 +650,35 @@ class Function:
         return self.fn(*args, **kwargs)
 
     def remote(self, *args, **kwargs):
-        # Extract per-call retry overrides when they do not collide with explicit
-        # parameters of the wrapped user function (#257).
-        retry_overrides, user_kwargs = self._split_call_kwargs(kwargs, _RETRY_CONTROL_KWARGS)
-
+        controls, user_kwargs = self._split_call_kwargs(kwargs, _RETRY_CONTROL_KWARGS)
         _ensure_json_safe(args, user_kwargs)
-        eff_retries = retry_overrides.get("retries", self.retries)
-        eff_delay = retry_overrides.get("retry_delay", self.retry_delay)
-        eff_backoff = retry_overrides.get("retry_backoff", self.retry_backoff)
-        eff_retry_on = retry_overrides.get("retry_on", self.retry_on)
-        eff_mem_mult = retry_overrides.get("retry_memory_multiplier", self.retry_memory_multiplier)
-        eff_max_mem = retry_overrides.get("max_memory", self.max_memory)
-        eff_timeout_mult = retry_overrides.get(
-            "retry_timeout_multiplier", self.retry_timeout_multiplier
+        policy = (
+            _coerce_retries(controls["retries"], label=f"{self.name}.remote", base=self.retries)
+            if "retries" in controls
+            else self.retries
         )
-        retry_types = _validate_retry_policy(
-            f"{self.name}.remote",
-            retries=eff_retries,
-            retry_delay=eff_delay,
-            retry_backoff=eff_backoff,
-            retry_on=eff_retry_on,
-            retry_memory_multiplier=eff_mem_mult,
-            max_memory=eff_max_mem,
-            retry_timeout_multiplier=eff_timeout_mult,
-        )
-        if eff_retries == 0 or self.app._is_detached_dispatch(self.app._backend_kwargs, self):
+        if policy.max_retries == 0 or self.app._is_detached_dispatch(
+            self.app._backend_kwargs, self
+        ):
             return self.app._dispatch(self, list(args), user_kwargs)
-        val, _ = self._execute_with_retries(
-            list(args),
-            user_kwargs,
-            retries=eff_retries,
-            retry_delay=float(eff_delay),
-            retry_backoff=float(eff_backoff),
-            retry_types=retry_types,
-            retry_memory_multiplier=float(eff_mem_mult),
-            max_memory=float(eff_max_mem) if eff_max_mem is not None else None,
-            retry_timeout_multiplier=float(eff_timeout_mult),
-        )
+        val, _ = self._execute_with_retries(list(args), user_kwargs, policy=policy)
         return val
 
     def spawn(self, *args, **kwargs) -> RemoteFuture:
         """Dispatch this function asynchronously on the bound backend (#265).
 
         Returns a :class:`RemoteFuture` immediately so multiple heterogeneous
-        stages (e.g. GPU + CPU functions across different partitions or cloud
-        instance types) can run concurrently and synchronize via
-        ``future.get()`` or :func:`gather`.
-
-        Each spawned run receives its own isolated outputs subdirectory under
-        ``<outputs_dir>/spawn-<slug>-<id>`` (or a custom relative
-        ``outputs_subdir=...``) and inherits full retry, memory/timeout
-        escalation, and receipt metrics telemetry across every backend.
+        stages can run concurrently and synchronize via ``future.get()`` or
+        :func:`gather`.
         """
         controls, user_kwargs = self._split_call_kwargs(kwargs, _SPAWN_CONTROL_KWARGS)
         _ensure_json_safe(args, user_kwargs)
-
-        eff_retries = controls.get("retries", self.retries)
-        eff_delay = controls.get("retry_delay", self.retry_delay)
-        eff_backoff = controls.get("retry_backoff", self.retry_backoff)
-        eff_retry_on = controls.get("retry_on", self.retry_on)
-        eff_mem_mult = controls.get("retry_memory_multiplier", self.retry_memory_multiplier)
-        eff_max_mem = controls.get("max_memory", self.max_memory)
-        eff_timeout_mult = controls.get("retry_timeout_multiplier", self.retry_timeout_multiplier)
-        retry_types = _validate_retry_policy(
-            f"{self.name}.spawn",
-            retries=eff_retries,
-            retry_delay=eff_delay,
-            retry_backoff=eff_backoff,
-            retry_on=eff_retry_on,
-            retry_memory_multiplier=eff_mem_mult,
-            max_memory=eff_max_mem,
-            retry_timeout_multiplier=eff_timeout_mult,
+        policy = (
+            _coerce_retries(controls["retries"], label=f"{self.name}.spawn", base=self.retries)
+            if "retries" in controls
+            else self.retries
         )
 
-        # Fail fast before launching a background thread: validate backend
-        # binding, repo containment, and isolated outputs subdirectory.
         _, repo_root = self.app._validate_dispatch_target(self, call_label="spawn(...)")
         backend_kwargs_snapshot = dict(self.app._backend_kwargs)
         base_out = str(backend_kwargs_snapshot.get("outputs_dir", "out"))
@@ -757,7 +705,7 @@ class Function:
             from runplz.metrics import read_receipt_metrics
 
             try:
-                if eff_retries == 0 or self.app._is_detached_dispatch(
+                if policy.max_retries == 0 or self.app._is_detached_dispatch(
                     backend_kwargs_snapshot, self
                 ):
                     state.attempts = 1
@@ -772,17 +720,11 @@ class Function:
                 val, attempts = self._execute_with_retries(
                     list(pos_list),
                     dict(kw_copy),
+                    policy=policy,
                     outputs_dir_override=spawn_out_rel,
                     backend_kwargs_override=backend_kwargs_snapshot,
                     clean_dir_on_retry=spawn_out_abs,
                     on_attempt=lambda a: setattr(state, "attempts", a),
-                    retries=eff_retries,
-                    retry_delay=float(eff_delay),
-                    retry_backoff=float(eff_backoff),
-                    retry_types=retry_types,
-                    retry_memory_multiplier=float(eff_mem_mult),
-                    max_memory=float(eff_max_mem) if eff_max_mem is not None else None,
-                    retry_timeout_multiplier=float(eff_timeout_mult),
                 )
                 state.attempts = attempts
                 return val
@@ -806,13 +748,7 @@ class Function:
         max_concurrency: Optional[int] = None,
         return_exceptions: bool = False,
         outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
-        retries: Optional[int] = None,
-        retry_delay: Optional[float] = None,
-        retry_backoff: Optional[float] = None,
-        retry_on: Optional[tuple[type[BaseException], ...]] = None,
-        retry_memory_multiplier: Optional[float] = None,
-        max_memory: Optional[float] = None,
-        retry_timeout_multiplier: Optional[float] = None,
+        retries: Optional[Union[int, Retries]] = None,
     ) -> list[ShardResult]:
         """Fan out calls concurrently across the bound backend, Modal-style.
 
@@ -823,26 +759,17 @@ class Function:
         if not iterables:
             raise ValueError(f"{self.name}.map() requires at least one iterable.")
         calls = [(tuple(pos), {}) for pos in zip(*iterables)]
+        policy = (
+            _coerce_retries(retries, label=f"{self.name}.map", base=self.retries)
+            if retries is not None
+            else self.retries
+        )
         return self._fanout(
             calls,
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
             outputs_subdir_template=outputs_subdir_template,
-            retries=self.retries if retries is None else retries,
-            retry_delay=self.retry_delay if retry_delay is None else retry_delay,
-            retry_backoff=self.retry_backoff if retry_backoff is None else retry_backoff,
-            retry_on=self.retry_on if retry_on is None else retry_on,
-            retry_memory_multiplier=(
-                self.retry_memory_multiplier
-                if retry_memory_multiplier is None
-                else retry_memory_multiplier
-            ),
-            max_memory=self.max_memory if max_memory is None else max_memory,
-            retry_timeout_multiplier=(
-                self.retry_timeout_multiplier
-                if retry_timeout_multiplier is None
-                else retry_timeout_multiplier
-            ),
+            policy=policy,
             method_name="map",
         )
 
@@ -853,13 +780,7 @@ class Function:
         max_concurrency: Optional[int] = None,
         return_exceptions: bool = False,
         outputs_subdir_template: str = _DEFAULT_SHARD_SUBDIR_TEMPLATE,
-        retries: Optional[int] = None,
-        retry_delay: Optional[float] = None,
-        retry_backoff: Optional[float] = None,
-        retry_on: Optional[tuple[type[BaseException], ...]] = None,
-        retry_memory_multiplier: Optional[float] = None,
-        max_memory: Optional[float] = None,
-        retry_timeout_multiplier: Optional[float] = None,
+        retries: Optional[Union[int, Retries]] = None,
     ) -> list[ShardResult]:
         """Fan out calls where each element is an args tuple/list or a kwargs dict."""
         calls: list[tuple[tuple, dict]] = []
@@ -873,26 +794,17 @@ class Function:
                     f"{self.name}.starmap() item {idx} must be a tuple/list of args or a "
                     f"dict of kwargs; got {type(item).__name__}."
                 )
+        policy = (
+            _coerce_retries(retries, label=f"{self.name}.starmap", base=self.retries)
+            if retries is not None
+            else self.retries
+        )
         return self._fanout(
             calls,
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
             outputs_subdir_template=outputs_subdir_template,
-            retries=self.retries if retries is None else retries,
-            retry_delay=self.retry_delay if retry_delay is None else retry_delay,
-            retry_backoff=self.retry_backoff if retry_backoff is None else retry_backoff,
-            retry_on=self.retry_on if retry_on is None else retry_on,
-            retry_memory_multiplier=(
-                self.retry_memory_multiplier
-                if retry_memory_multiplier is None
-                else retry_memory_multiplier
-            ),
-            max_memory=self.max_memory if max_memory is None else max_memory,
-            retry_timeout_multiplier=(
-                self.retry_timeout_multiplier
-                if retry_timeout_multiplier is None
-                else retry_timeout_multiplier
-            ),
+            policy=policy,
             method_name="starmap",
         )
 
@@ -903,13 +815,7 @@ class Function:
         max_concurrency: Optional[int],
         return_exceptions: bool,
         outputs_subdir_template: str,
-        retries: int,
-        retry_delay: float,
-        retry_backoff: float,
-        retry_on: Optional[tuple[type[BaseException], ...]],
-        retry_memory_multiplier: float,
-        max_memory: Optional[float],
-        retry_timeout_multiplier: float,
+        policy: Retries,
         method_name: str,
     ) -> list[ShardResult]:
         if max_concurrency is not None and (
@@ -931,16 +837,7 @@ class Function:
                 f"{self.name}.{method_name}(outputs_subdir_template=...) must be a non-empty "
                 "format string."
             )
-        retry_types = _validate_retry_policy(
-            f"{self.name}.{method_name}",
-            retries=retries,
-            retry_delay=retry_delay,
-            retry_backoff=retry_backoff,
-            retry_on=retry_on,
-            retry_memory_multiplier=retry_memory_multiplier,
-            max_memory=max_memory,
-            retry_timeout_multiplier=retry_timeout_multiplier,
-        )
+        retry_types = policy.exception_types()
 
         # Fail fast before dispatching a single shard: validate binding, repo
         # containment, JSON-serializability of every shard's arguments, and
@@ -999,13 +896,13 @@ class Function:
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
             attempt_fn: Function = self
             last_exc: Optional[BaseException] = None
-            for attempt in range(1, retries + 2):
+            for attempt in range(1, policy.max_retries + 2):
                 if attempt > 1:
                     if shard_out_abs.exists():
                         shutil.rmtree(shard_out_abs, ignore_errors=True)
-                    if retry_delay > 0:
+                    if policy.delay > 0:
                         jitter = 0.75 + 0.5 * random.random()
-                        time.sleep(retry_delay * (retry_backoff ** (attempt - 2)) * jitter)
+                        time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
                 try:
                     val = self.app._dispatch(
                         attempt_fn,
@@ -1026,14 +923,8 @@ class Function:
                     )
                 except Exception as exc:
                     last_exc = exc
-                    if isinstance(exc, retry_types) and attempt <= retries:
-                        attempt_fn = self._escalate_for_retry(
-                            attempt_fn,
-                            exc,
-                            retry_memory_multiplier=retry_memory_multiplier,
-                            max_memory=max_memory,
-                            retry_timeout_multiplier=retry_timeout_multiplier,
-                        )
+                    if isinstance(exc, retry_types) and attempt <= policy.max_retries:
+                        attempt_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                         continue
                     return ShardResult(
                         index=idx,
@@ -1050,7 +941,7 @@ class Function:
                 kwargs=dict(kw),
                 outputs_dir=shard_out_abs,
                 error=last_exc,
-                attempts=retries + 1,
+                attempts=policy.max_retries + 1,
                 metrics=read_receipt_metrics(shard_out_abs),
             )
 
@@ -1174,24 +1065,17 @@ class App:
         min_cpu: Optional[float] = None,
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
+        min_gpus: Optional[int] = None,
         min_disk: Optional[float] = None,
         local_nvme_gb: Optional[float] = None,
-        num_gpus: int = 1,
-        min_gpus: Optional[int] = None,
         timeout: int = 60 * 60,
         env: Optional[dict] = None,
-        preconditions: Optional[dict] = None,
+        secrets: Optional[Iterable[str]] = None,
         volumes: Optional[dict] = None,
         outputs: Any = None,
-        secrets: Optional[Iterable[str]] = None,
+        preconditions: Optional[dict] = None,
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
-        retries: int = 0,
-        retry_delay: float = 2.0,
-        retry_backoff: float = 2.0,
-        retry_on: Optional[tuple[type[BaseException], ...]] = None,
-        retry_memory_multiplier: float = 2.0,
-        max_memory: Optional[float] = None,
-        retry_timeout_multiplier: float = 1.5,
+        retries: Union[int, Retries] = 0,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -1202,24 +1086,17 @@ class App:
                 min_cpu=min_cpu,
                 min_memory=min_memory,
                 min_gpu_memory=min_gpu_memory,
+                min_gpus=min_gpus,
                 min_disk=min_disk,
                 local_nvme_gb=local_nvme_gb,
-                num_gpus=num_gpus,
-                min_gpus=min_gpus,
                 timeout=timeout,
                 env=env or {},
-                preconditions=preconditions,
+                secrets=secrets,
                 volumes=volumes,
                 outputs=outputs,
-                secrets=secrets,
+                preconditions=preconditions,
                 backend_config=backend_config,
                 retries=retries,
-                retry_delay=retry_delay,
-                retry_backoff=retry_backoff,
-                retry_on=retry_on,
-                retry_memory_multiplier=retry_memory_multiplier,
-                max_memory=max_memory,
-                retry_timeout_multiplier=retry_timeout_multiplier,
             )
             self.functions[f.name] = f
             return f
@@ -1259,7 +1136,7 @@ class App:
 
         Args:
           backend: one of `runplz.backends.registry.names()` — local, brev,
-            modal, ssh, gcp, aws, colab, cloudflare.
+            modal, ssh, gcp, aws, colab, cloudflare, slurm.
           instance: optional for `backend="brev"` (omit for ephemeral); rejected for others.
           host: required for `backend="ssh"`; rejected for others. The
             ssh endpoint (hostname, user@host, or an ssh config alias).
@@ -1385,46 +1262,6 @@ class App:
         # A standing choice: it outlives any single bind(), unlike a
         # bind(repo_root=...) argument.
         self._repo_root_assigned = resolved
-
-    @property
-    def _entrypoint(self):
-        """Deprecated alias for :attr:`entrypoint` (renamed in 3.20.0).
-
-        Kept because the failure without it is silent, not loud: a script
-        doing `app._entrypoint = driver` would leave `entrypoint` unset, and
-        the CLI would synthesize a default from the single @app.function and
-        dispatch *that* instead — a different job, no error.
-        """
-        return self.entrypoint
-
-    @_entrypoint.setter
-    def _entrypoint(self, value) -> None:
-        warnings.warn(
-            "App._entrypoint was renamed to App.entrypoint in 3.20.0; "
-            "assign that instead. This alias goes away in 4.0.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.entrypoint = value
-
-    @property
-    def _repo_root(self) -> Optional[Path]:
-        """Deprecated alias for :attr:`repo_root` (renamed in 3.20.0).
-
-        Assigning the old name used to write the field directly, which now
-        also means skipping the validation the public setter added.
-        """
-        return self._repo_root_value
-
-    @_repo_root.setter
-    def _repo_root(self, value) -> None:
-        warnings.warn(
-            "App._repo_root was renamed to App.repo_root in 3.20.0; assign "
-            "that instead. This alias goes away in 4.0.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.repo_root = value
 
     def require_repo_root(self, *, context: str = "dispatch") -> Path:
         """Return `repo_root`, or raise if it is unset.
@@ -1572,73 +1409,6 @@ class App:
         return None
 
 
-def _validate_retry_policy(
-    label: str,
-    *,
-    retries: Any,
-    retry_delay: Any,
-    retry_backoff: Any,
-    retry_on: Any,
-    retry_memory_multiplier: Any,
-    max_memory: Any,
-    retry_timeout_multiplier: Any,
-) -> tuple[type[BaseException], ...]:
-    """Validate retry and resource-escalation parameters identically for .remote() and .map()."""
-    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-        raise ValueError(f"{label}(retries=...) must be a non-negative int; got {retries!r}.")
-    if (
-        isinstance(retry_delay, bool)
-        or not isinstance(retry_delay, (int, float))
-        or retry_delay < 0
-    ):
-        raise ValueError(
-            f"{label}(retry_delay=...) must be a non-negative number; got {retry_delay!r}."
-        )
-    if (
-        isinstance(retry_backoff, bool)
-        or not isinstance(retry_backoff, (int, float))
-        or retry_backoff < 1.0
-    ):
-        raise ValueError(f"{label}(retry_backoff=...) must be >= 1.0; got {retry_backoff!r}.")
-    if (
-        isinstance(retry_memory_multiplier, bool)
-        or not isinstance(retry_memory_multiplier, (int, float))
-        or retry_memory_multiplier < 1.0
-    ):
-        raise ValueError(
-            f"{label}(retry_memory_multiplier=...) must be >= 1.0; got {retry_memory_multiplier!r}."
-        )
-    if (
-        isinstance(retry_timeout_multiplier, bool)
-        or not isinstance(retry_timeout_multiplier, (int, float))
-        or retry_timeout_multiplier < 1.0
-    ):
-        raise ValueError(
-            f"{label}(retry_timeout_multiplier=...) must be >= 1.0; "
-            f"got {retry_timeout_multiplier!r}."
-        )
-    if max_memory is not None and (
-        isinstance(max_memory, bool) or not isinstance(max_memory, (int, float)) or max_memory <= 0
-    ):
-        raise ValueError(
-            f"{label}(max_memory=...) must be a positive number (GB) or None; got {max_memory!r}."
-        )
-    if retry_on is None:
-        from runplz.storage.errors import StorageTransientError
-
-        return (RuntimeError, OSError, StorageTransientError)
-    if (
-        not isinstance(retry_on, tuple)
-        or not retry_on
-        or not all(isinstance(t, type) and issubclass(t, BaseException) for t in retry_on)
-    ):
-        raise ValueError(
-            f"{label}(retry_on=...) must be a non-empty tuple of exception classes; "
-            f"got {retry_on!r}."
-        )
-    return retry_on
-
-
 def _validate_shard_subdir(subdir: str) -> str:
     cleaned = subdir.strip()
     if not cleaned:
@@ -1745,9 +1515,9 @@ def _validate_resources(
     min_cpu: Optional[float],
     min_memory: Optional[float],
     min_gpu_memory: Optional[float],
+    min_gpus: int,
     min_disk: Optional[float],
     local_nvme_gb: Optional[float] = None,
-    num_gpus: int,
     timeout: int,
 ):
     if gpu is not None and (not isinstance(gpu, str) or not gpu.strip()):
@@ -1766,20 +1536,19 @@ def _validate_resources(
             raise ValueError(
                 f"@app.function({fn_name}): {label} must be > 0 when set; got {value!r}."
             )
-    if not isinstance(num_gpus, int) or num_gpus < 1:
+    if isinstance(min_gpus, bool) or not isinstance(min_gpus, int) or min_gpus < 1:
         raise ValueError(
-            f"@app.function({fn_name}): min_gpus / num_gpus must be a positive int; "
-            f"got {num_gpus!r}."
+            f"@app.function({fn_name}): min_gpus must be a positive int; got {min_gpus!r}."
         )
     # Multi-GPU without an explicit model is fine *if* the user has at least
     # told the selector what kind of GPU to look for (via min_gpu_memory).
     # Otherwise the request is too vague — refuse to provision random GPUs.
-    if num_gpus > 1 and gpu is None and min_gpu_memory is None:
+    if min_gpus > 1 and gpu is None and min_gpu_memory is None:
         raise ValueError(
-            f"@app.function({fn_name}): min_gpus={num_gpus} without gpu=... "
+            f"@app.function({fn_name}): min_gpus={min_gpus} without gpu=... "
             "needs at least min_gpu_memory= so the selector can filter sensibly."
         )
-    if not isinstance(timeout, int) or timeout <= 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ValueError(
             f"@app.function({fn_name}): timeout must be a positive int (seconds); got {timeout!r}."
         )
@@ -1789,28 +1558,6 @@ def _validate_resources(
 # change: list it here so user-supplied values are validated, then teach
 # `check_preconditions` how to probe and compare it.
 PRECONDITION_KEYS = ("shm_gb", "disk_free_gb", "gpu_count", "gpu_memory_gb")
-
-
-def _coalesce_min_gpus(fn_name: str, *, min_gpus: Optional[int], num_gpus: int) -> int:
-    """Reconcile the new ``min_gpus`` and the legacy ``num_gpus`` kwargs.
-
-    `num_gpus` defaults to 1; treat that default as "unset" so a user passing
-    only `min_gpus=4` doesn't trip a spurious conflict. If both are passed
-    explicitly with different values, refuse silently picking one — the user
-    is asking for two different things.
-    """
-    if min_gpus is None:
-        return num_gpus
-    if not isinstance(min_gpus, int) or min_gpus < 1:
-        raise ValueError(
-            f"@app.function({fn_name}): min_gpus must be a positive int; got {min_gpus!r}."
-        )
-    if num_gpus != 1 and num_gpus != min_gpus:
-        raise ValueError(
-            f"@app.function({fn_name}): conflicting min_gpus={min_gpus} and "
-            f"num_gpus={num_gpus}. Pass only one (prefer min_gpus going forward)."
-        )
-    return min_gpus
 
 
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

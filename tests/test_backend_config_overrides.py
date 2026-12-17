@@ -310,10 +310,9 @@ def test_function_with_options_merges_and_does_not_mutate(tmp_path):
     assert work.backend_config == {"slurm": {"partition": "general", "qos": "normal"}}
     assert app.functions["work"] is work
 
-    # min_gpus / num_gpus work cleanly via with_options
+    # min_gpus works cleanly via with_options
     gpu_clone = work.with_options(gpu="A100", min_gpus=2)
     assert gpu_clone.min_gpus == 2
-    assert gpu_clone.num_gpus == 2
 
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         work.with_options(bogus_opt=123)

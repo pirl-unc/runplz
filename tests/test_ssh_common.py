@@ -132,11 +132,9 @@ def test_select_source_paths_recurses_into_initialized_submodules(tmp_path):
     )
 
 
-def test_private_module_path_remains_a_compatibility_import():
-    from runplz.backends import _ssh_common
-
-    assert _ssh_common.rsync_up is ssh_common.rsync_up
-    assert _ssh_common.select_source_paths is ssh_common.select_source_paths
+def test_private_ssh_common_shim_removed_in_v5():
+    with pytest.raises(ImportError):
+        from runplz.backends import _ssh_common  # noqa: F401
 
 
 @pytest.mark.parametrize("value", ["relative/path", "$HOME/$(touch pwned)", "/tmp/a b"])
