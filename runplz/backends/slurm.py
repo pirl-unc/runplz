@@ -75,11 +75,11 @@ from runplz.storage.collection import (
 )
 from runplz.storage.runtime import (
     build_bootstrap_env,
+    function_local_nvme_gb,
     function_outputs,
-    function_secrets,
     function_volumes,
+    resolve_dispatch_secrets,
     resolve_host_bind_mount,
-    resolve_runtime_secrets,
     validate_outputs,
 )
 from runplz.storage.volumes import resolve_volumes
@@ -377,6 +377,12 @@ def render_sbatch_script(
     effective_config = apply_backend_config_overrides(config, "slurm", function)
     gres = resolve_gres(function, effective_config)
     partition, qos = resolve_partition_and_qos(function, effective_config)
+    nvme_gb = function_local_nvme_gb(function)
+    effective_gres = gres
+    if nvme_gb is not None and effective_config.scratch_directive == "gres":
+        tmp_gres = f"tmp:{max(1, math.ceil(nvme_gb))}G"
+        effective_gres = f"{gres},{tmp_gres}" if gres else tmp_gres
+
     lines = [
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={job_name}",
@@ -396,8 +402,10 @@ def render_sbatch_script(
     min_mem = getattr(function, "min_memory", None)
     if min_mem is not None:
         lines.append(f"#SBATCH --mem={max(1, math.ceil(float(min_mem) * 1024))}M")
-    if gres:
-        lines.append(f"#SBATCH --gres={gres}")
+    if nvme_gb is not None and effective_config.scratch_directive == "tmp":
+        lines.append(f"#SBATCH --tmp={max(1, math.ceil(nvme_gb * 1024))}M")
+    if effective_gres:
+        lines.append(f"#SBATCH --gres={effective_gres}")
     for extra in effective_config.extra_sbatch_args:
         lines.append(f"#SBATCH {extra}")
 
@@ -424,7 +432,15 @@ def render_sbatch_script(
     run_env = dict(env)
     run_env["RUNPLZ_SCRIPT"] = container_script
     run_env["RUNPLZ_OUT"] = container_out
+    if nvme_gb is not None and runtime in ("apptainer", "singularity", "docker"):
+        run_env.setdefault("RUNPLZ_SCRATCH", "/scratch")
     lines.extend(_format_env_exports(run_env))
+    if nvme_gb is not None:
+        fallback_scratch = f"{run_dir}/scratch"
+        lines.append(f'_RUNPLZ_SCRATCH_HOST="${{SLURM_TMPDIR:-${{TMPDIR:-{fallback_scratch}}}}}"')
+        lines.append('mkdir -p "$_RUNPLZ_SCRATCH_HOST"')
+        if runtime == "host" and "RUNPLZ_SCRATCH" not in run_env:
+            lines.append('export RUNPLZ_SCRATCH="$_RUNPLZ_SCRATCH_HOST"')
     lines.append("")
     lines.append(f"mkdir -p {shlex.quote(out_dir)}")
 
@@ -443,8 +459,12 @@ def render_sbatch_script(
             binds.append(extra_bind)
         for b in binds:
             parts.extend(["--bind", b])
-        parts.append(image_uri)
-        lines.append(f"{shlex.join(parts)} {bootstrap_cmd}")
+        scratch_bind_flag = (
+            ' --bind "$_RUNPLZ_SCRATCH_HOST:/scratch"' if nvme_gb is not None else ""
+        )
+        lines.append(
+            f"{shlex.join(parts)}{scratch_bind_flag} {shlex.quote(image_uri)} {bootstrap_cmd}"
+        )
     elif runtime == "docker":
         image_uri = _container_image_uri(function, effective_config)
         parts = ["docker", "run", "--rm"]
@@ -458,8 +478,10 @@ def render_sbatch_script(
             parts.extend(["-v", extra_bind])
         for key in sorted(set(run_env) | set(secret_names)):
             parts.extend(["-e", key])
-        parts.append(image_uri)
-        lines.append(f"{shlex.join(parts)} {bootstrap_cmd}")
+        scratch_vol_flag = ' -v "$_RUNPLZ_SCRATCH_HOST:/scratch"' if nvme_gb is not None else ""
+        lines.append(
+            f"{shlex.join(parts)}{scratch_vol_flag} {shlex.quote(image_uri)} {bootstrap_cmd}"
+        )
     else:
         lines.append(f"cd {shlex.quote(repo_dir)}")
         lines.append(bootstrap_cmd)
@@ -855,8 +877,7 @@ def run(
     resolved_volumes = resolve_volumes("slurm", function_volumes(function))
     output_dests = function_outputs(function)
     validate_outputs(output_dests)
-    secret_names = function_secrets(function)
-    resolved_secrets = resolve_runtime_secrets(secret_names)
+    secret_names, resolved_secrets = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
 
     run_id = f"slurm-{_slug(function.name)}-{uuid.uuid4().hex[:8]}"
     job_name = f"{_JOB_NAME_PREFIX}{_slug(function.name)}-{run_id[-8:]}"
@@ -901,6 +922,7 @@ def run(
         run_id=run_id,
         staged_volumes=staged_or_published,
         outputs=output_dests,
+        storage_schemes=[rv.source.scheme for rv in resolved_volumes],
     )
 
     image_uri_override = resolved_image_uri

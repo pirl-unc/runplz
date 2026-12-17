@@ -15,6 +15,7 @@ ssh wait until it times out.
 """
 
 import json
+import math
 import subprocess
 
 from runplz.backends.listing import JobRecord
@@ -344,7 +345,18 @@ def build_run_instances_command(
     if cfg.iam_instance_profile:
         cmd += ["--iam-instance-profile", f"Name={cfg.iam_instance_profile}"]
 
-    volume_gb = cfg.volume_gb or getattr(function, "min_disk", None)
+    from runplz.storage.runtime import function_local_nvme_gb
+
+    nvme_gb = function_local_nvme_gb(function)
+    min_disk = getattr(function, "min_disk", None)
+    if not isinstance(min_disk, (int, float)) or isinstance(min_disk, bool):
+        min_disk = None
+    if cfg.volume_gb:
+        volume_gb = cfg.volume_gb
+    elif min_disk and nvme_gb:
+        volume_gb = math.ceil(float(min_disk) + float(nvme_gb))
+    else:
+        volume_gb = min_disk or nvme_gb
     # The mapping is what pins DeleteOnTermination, so on_finish="delete"
     # takes the disk rather than leaving a billed EBS volume behind.
     #

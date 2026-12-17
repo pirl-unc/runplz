@@ -15,6 +15,7 @@ you, and a VPC with no inbound 22 will simply hang the ssh wait.
 """
 
 import json
+import math
 import subprocess
 from typing import Optional
 
@@ -44,6 +45,7 @@ __all__ = [
     "ssh_alias",
     "resolve_shape",
     "build_create_command",
+    "local_ssd_count_for",
     "apply_on_finish",
     "list_jobs",
 ]
@@ -274,6 +276,24 @@ def _accelerator_value(accelerator: Optional[str], count: int) -> Optional[str]:
     return f"type={accelerator},count={count}"
 
 
+_GCP_LOCAL_SSD_PARTITION_GB = 375
+_GCP_VALID_LOCAL_SSD_COUNTS = (1, 2, 3, 4, 5, 6, 7, 8, 16, 24)
+
+
+def local_ssd_count_for(local_nvme_gb: float) -> int:
+    """Map requested GB of fast local NVMe scratch to GCE 375 GB Local SSD partitions (#266)."""
+    needed = max(1, math.ceil(float(local_nvme_gb) / _GCP_LOCAL_SSD_PARTITION_GB))
+    for allowed in _GCP_VALID_LOCAL_SSD_COUNTS:
+        if allowed >= needed:
+            return allowed
+    max_gb = _GCP_VALID_LOCAL_SSD_COUNTS[-1] * _GCP_LOCAL_SSD_PARTITION_GB
+    raise ValueError(
+        f"local_nvme_gb={local_nvme_gb!r} exceeds GCE's maximum Local SSD attachment "
+        f"({max_gb} GB across {_GCP_VALID_LOCAL_SSD_COUNTS[-1]}x{_GCP_LOCAL_SSD_PARTITION_GB} GB "
+        f"NVMe partitions)."
+    )
+
+
 def build_create_command(cfg, function, *, name, machine_type, accelerator) -> list:
     """Assemble the `gcloud compute instances create` argv."""
     cmd = [
@@ -303,6 +323,12 @@ def build_create_command(cfg, function, *, name, machine_type, accelerator) -> l
         cmd.append(f"--boot-disk-size={int(disk_gb)}GB")
     if cfg.boot_disk_type:
         cmd.append(f"--boot-disk-type={cfg.boot_disk_type}")
+    from runplz.storage.runtime import function_local_nvme_gb
+
+    nvme_gb = function_local_nvme_gb(function)
+    if nvme_gb is not None:
+        for _ in range(local_ssd_count_for(nvme_gb)):
+            cmd.append("--local-ssd=interface=NVME")
     if cfg.network:
         cmd.append(f"--network={cfg.network}")
     if cfg.subnet:

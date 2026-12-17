@@ -26,9 +26,12 @@ __all__ = [
     "validate_outputs",
     "function_outputs",
     "function_volumes",
+    "function_local_nvme_gb",
     "normalize_secrets",
     "function_secrets",
     "resolve_runtime_secrets",
+    "resolve_dispatch_secrets",
+    "resolve_object_store_endpoint",
     "required_secret_env_vars",
     "collect_runtime_profiles",
     "rehydrate_runtime_profiles",
@@ -287,6 +290,17 @@ def function_volumes(function: Any) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def function_local_nvme_gb(function: Any) -> Optional[float]:
+    """Safely extract declared ``local_nvme_gb`` from a Function or test double (#266).
+
+    Guards against ``bool`` and truthy ``unittest.mock.Mock`` attributes.
+    """
+    raw = getattr(function, "local_nvme_gb", None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return None
+
+
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -447,6 +461,207 @@ def rehydrate_runtime_profiles(raw_json: str) -> list[StorageProfile]:
     return rehydrated
 
 
+_NON_SECRET_STORAGE_ENV_BY_SCHEME: dict[str, tuple[str, ...]] = {
+    "r2": ("R2_ENDPOINT_URL", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCOUNT_ID"),
+    "s3": ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_REGION", "AWS_DEFAULT_REGION"),
+    "b2": ("B2_REGION",),
+}
+
+
+def resolve_object_store_endpoint(
+    scheme: str,
+    profile: Optional[StorageProfile] = None,
+    *,
+    account_id: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Resolve custom object-store endpoint URL from profile or standard env vars (#266).
+
+    Shared across Modal ``CloudBucketMount``, Colab FUSE mounts, and Cloudflare
+    R2/S3 mounts so ``R2_ENDPOINT_URL``, ``R2_ACCOUNT_ID``, ``CLOUDFLARE_ACCOUNT_ID``,
+    ``AWS_ENDPOINT_URL_S3``, ``AWS_ENDPOINT_URL``, and inline ``endpoint_url=...``
+    behave identically across every backend.
+    """
+    if profile is not None and profile.endpoint:
+        return profile.endpoint.rstrip("/")
+    source = os.environ if environ is None else environ
+    norm = (scheme or "").strip().lower()
+    if norm == "r2":
+        r2_ep = source.get("R2_ENDPOINT_URL", "").strip().rstrip("/")
+        if r2_ep:
+            return r2_ep
+        acct = (
+            (account_id or "").strip()
+            or source.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            or source.get("R2_ACCOUNT_ID", "").strip()
+        )
+        if acct:
+            return f"https://{acct}.r2.cloudflarestorage.com"
+        return None
+    if norm == "s3":
+        s3_ep = (
+            (source.get("AWS_ENDPOINT_URL_S3") or source.get("AWS_ENDPOINT_URL") or "")
+            .strip()
+            .rstrip("/")
+        )
+        return s3_ep or None
+    if norm == "b2":
+        reg = source.get("B2_REGION", "").strip()
+        if reg:
+            return f"https://s3.{reg}.backblazeb2.com"
+        return None
+    return None
+
+
+def _collect_storage_refs_from_value(val: Any, out: list[StorageRef]) -> None:
+    if isinstance(val, StorageRef):
+        out.append(val)
+    elif isinstance(val, VolumeSpec):
+        out.append(val.source)
+    elif isinstance(val, OutputDestination):
+        out.append(val.target)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _collect_storage_refs_from_value(v, out)
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            _collect_storage_refs_from_value(item, out)
+
+
+def _collect_function_storage_refs(
+    function: Any,
+    *,
+    args: Sequence[Any] = (),
+    kwargs: Optional[Mapping[str, Any]] = None,
+) -> list[StorageRef]:
+    refs: list[StorageRef] = []
+    for raw_vol in function_volumes(function).values():
+        if isinstance(raw_vol, VolumeSpec):
+            refs.append(raw_vol.source)
+        elif isinstance(raw_vol, StorageRef):
+            refs.append(raw_vol)
+        elif isinstance(raw_vol, str) and "://" in raw_vol:
+            try:
+                refs.append(parse_ref(raw_vol))
+            except Exception:
+                pass
+    for dest in function_outputs(function):
+        refs.append(dest.target)
+    if args:
+        _collect_storage_refs_from_value(args, refs)
+    if kwargs:
+        _collect_storage_refs_from_value(dict(kwargs), refs)
+    return refs
+
+
+def _read_compact_authorized_user_adc(path_str: str) -> Optional[str]:
+    """Read an ``authorized_user`` Google ADC JSON file as a compact single-line string."""
+    try:
+        data = json.loads(Path(path_str).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("type") != "authorized_user":
+        return None
+    if not (data.get("client_id") and data.get("client_secret") and data.get("refresh_token")):
+        return None
+    return json.dumps(data, separators=(",", ":"))
+
+
+def resolve_dispatch_secrets(
+    function: Any,
+    *,
+    args: Sequence[Any] = (),
+    kwargs: Optional[Mapping[str, Any]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Resolve required explicit ``secrets=`` plus best-effort storage credentials (#266).
+
+    Explicitly declared ``@app.function(secrets=...)`` keys are required and fail
+    fast if unset. For non-anonymous object-store references (``r2://``, ``s3://``,
+    ``b2://``, ``gs://``, or ``https://`` with ``auth_header_env``) declared via
+    ``volumes=``, ``outputs=``, or RPC args, matching credentials present in the
+    submitter environment are automatically forwarded through the backend's
+    redacted secret channel (never baked into images, ``run.json``, or argv).
+    Missing ambient storage credentials are NOT an error so cloud workers can
+    continue using EC2/GCE IAM metadata servers.
+    """
+    fn_name = str(getattr(function, "name", "function"))
+    source = os.environ if environ is None else environ
+    explicit_names = function_secrets(function)
+    resolved = resolve_runtime_secrets(explicit_names, fn_name=fn_name, environ=source)
+
+    raw_env = getattr(function, "env", None)
+    user_env_keys = set(raw_env.keys()) if isinstance(raw_env, Mapping) else set()
+    refs = _collect_function_storage_refs(function, args=args, kwargs=kwargs)
+
+    def _forward_if_present(var: str) -> bool:
+        if not var or var in resolved or var in user_env_keys:
+            return var in resolved
+        val = source.get(var, "")
+        if val:
+            resolved[var] = val
+            return True
+        return False
+
+    for ref in refs:
+        prof: Optional[StorageProfile] = None
+        if ref.profile:
+            try:
+                prof = get_profile(ref.profile)
+            except Exception:
+                prof = None
+        if prof is not None and prof.anonymous:
+            continue
+
+        scheme = prof.scheme if prof is not None else ref.scheme
+        if scheme in ("r2", "s3", "b2"):
+            prefixes: list[str] = []
+            if prof is not None and prof.credentials_env_prefix:
+                prefixes.append(prof.credentials_env_prefix)
+            elif scheme == "r2":
+                prefixes.extend(["R2_", "AWS_"])
+            elif scheme == "b2":
+                prefixes.extend(["B2_", "AWS_"])
+            else:
+                prefixes.append("AWS_")
+            for prefix in prefixes:
+                ak_k = f"{prefix}ACCESS_KEY_ID"
+                sk_k = f"{prefix}SECRET_ACCESS_KEY"
+                tok_k = f"{prefix}SESSION_TOKEN"
+                if source.get(ak_k) and source.get(sk_k):
+                    _forward_if_present(ak_k)
+                    _forward_if_present(sk_k)
+                    _forward_if_present(tok_k)
+                    break
+        elif scheme == "gs":
+            forwarded_gcs = False
+            if prof is not None and prof.credentials_env_prefix:
+                forwarded_gcs = _forward_if_present(f"{prof.credentials_env_prefix}ACCESS_TOKEN")
+            for var in (
+                "GCS_ACCESS_TOKEN",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+                "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+            ):
+                if _forward_if_present(var):
+                    forwarded_gcs = True
+            if (
+                not forwarded_gcs
+                and "GOOGLE_APPLICATION_CREDENTIALS_JSON" not in user_env_keys
+                and source.get("GOOGLE_APPLICATION_CREDENTIALS")
+            ):
+                compact = _read_compact_authorized_user_adc(
+                    source["GOOGLE_APPLICATION_CREDENTIALS"]
+                )
+                if compact:
+                    resolved["GOOGLE_APPLICATION_CREDENTIALS_JSON"] = compact
+        elif scheme in ("https", "http") and prof is not None:
+            auth_var = dict(prof.options).get("auth_header_env")
+            if auth_var:
+                _forward_if_present(auth_var)
+
+    return tuple(resolved.keys()), resolved
+
+
 def build_bootstrap_env(
     *,
     script_path: str,
@@ -458,6 +673,8 @@ def build_bootstrap_env(
     run_id: Optional[str] = None,
     staged_volumes: Sequence[ResolvedVolume] = (),
     outputs: Sequence[OutputDestination] = (),
+    scratch_path: Optional[str] = None,
+    storage_schemes: Iterable[str] = (),
 ) -> dict[str, str]:
     """Assemble the canonical ``runplz._bootstrap`` environment dict for any backend."""
     env: dict[str, str] = {
@@ -467,6 +684,26 @@ def build_bootstrap_env(
         "RUNPLZ_ARGS": json.dumps(encode_rpc_value(list(args))),
         "RUNPLZ_KWARGS": json.dumps(encode_rpc_value(dict(kwargs))),
     }
+    if scratch_path:
+        env["RUNPLZ_SCRATCH"] = scratch_path
+
+    # Forward non-secret storage endpoint/region configuration for referenced
+    # object-store schemes when present in submitter env (user_env overrides below).
+    active_schemes: set[str] = {str(s).lower() for s in storage_schemes if s}
+    for rv in staged_volumes:
+        active_schemes.add(rv.source.scheme)
+    for dest in outputs:
+        active_schemes.add(dest.target.scheme)
+    rpc_refs: list[StorageRef] = []
+    _collect_storage_refs_from_value((args, kwargs), rpc_refs)
+    for r in rpc_refs:
+        active_schemes.add(r.scheme)
+    for scheme in sorted(active_schemes):
+        for var in _NON_SECRET_STORAGE_ENV_BY_SCHEME.get(scheme, ()):
+            val = os.environ.get(var, "").strip()
+            if val:
+                env[var] = val
+
     if user_env:
         for k, v in user_env.items():
             env[str(k)] = str(v)

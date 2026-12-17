@@ -386,12 +386,22 @@ def select_instance_type(function: Any, config: Any) -> str:
             f"Cloudflare Containers' per-instance maximum of {_MAX_DISK_GB:g} GB disk."
         )
 
+    from runplz.storage.runtime import function_local_nvme_gb
+
+    nvme_gb = function_local_nvme_gb(function)
+    if nvme_gb is not None and nvme_gb > _MAX_DISK_GB:
+        raise ValueError(
+            f"@app.function({function.name}): local_nvme_gb={nvme_gb} GB exceeds "
+            f"Cloudflare Containers' per-instance maximum of {_MAX_DISK_GB:g} GB disk."
+        )
+
     if config.instance_type is not None:
         return config.instance_type
 
     req_cpu = function.min_cpu
     req_mem = function.min_memory
-    req_disk = function.min_disk
+    disk_candidates = [d for d in (function.min_disk, nvme_gb) if d is not None]
+    req_disk = max(disk_candidates) if disk_candidates else None
     if req_cpu is None and req_mem is None and req_disk is None:
         return _DEFAULT_INSTANCE_TYPE
 
@@ -1068,11 +1078,10 @@ def _prepare_cloudflare_volumes(
             if bucket not in r2_buckets:
                 r2_buckets.insert(0, bucket)
         if use_fuse or rv.target != CONTAINER_OUT:
-            endpoint = None
-            if rv.source.profile:
-                endpoint = get_profile(rv.source.profile).endpoint
-            elif rv.source.scheme == "r2" and account_id:
-                endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+            from runplz.storage.runtime import resolve_object_store_endpoint
+
+            prof = get_profile(rv.source.profile) if rv.source.profile else None
+            endpoint = resolve_object_store_endpoint(rv.source.scheme, prof, account_id=account_id)
             fuse_mounts.append(
                 {
                     "target": rv.target,
@@ -1135,14 +1144,13 @@ def run(
 
     from runplz.storage.runtime import (
         build_bootstrap_env,
+        function_local_nvme_gb,
         function_outputs,
-        function_secrets,
-        resolve_runtime_secrets,
+        resolve_dispatch_secrets,
     )
 
-    secret_names = function_secrets(function)
-    secret_env = (
-        {} if config.dry_run else resolve_runtime_secrets(secret_names, fn_name=function.name)
+    _, secret_env = (
+        ((), {}) if config.dry_run else resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
     )
     outputs = function_outputs(function)
 
@@ -1155,6 +1163,10 @@ def run(
         user_env=function.env,
         staged_volumes=staged_volumes,
         outputs=outputs,
+        scratch_path="/tmp/runplz-scratch"
+        if function_local_nvme_gb(function) is not None
+        else None,
+        storage_schemes=[rv.source.scheme for rv in staged_volumes],
     )
 
     if config.dry_run:

@@ -321,6 +321,7 @@ class Function:
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
         min_disk: Optional[float] = None,
+        local_nvme_gb: Optional[float] = None,
         num_gpus: int = 1,
         min_gpus: Optional[int] = None,
         preconditions: Optional[dict] = None,
@@ -349,6 +350,7 @@ class Function:
             min_memory=min_memory,
             min_gpu_memory=min_gpu_memory,
             min_disk=min_disk,
+            local_nvme_gb=local_nvme_gb,
             num_gpus=num_gpus,
             timeout=timeout,
         )
@@ -381,6 +383,9 @@ class Function:
         self.min_memory = min_memory  # GB of RAM
         self.min_gpu_memory = min_gpu_memory  # GB of VRAM per GPU
         self.min_disk = min_disk  # GB of disk
+        self.local_nvme_gb = (
+            float(local_nvme_gb) if local_nvme_gb is not None else None
+        )  # GB of fast local scratch exposed via RUNPLZ_SCRATCH (#266)
         # Minimum number of GPUs. Maps to `brev search --min-gpus N`, Modal's
         # `gpu="A100-80GB:4"` count-suffix syntax, and the SSH backend's
         # spec-mismatch probe. Default 1 means "give me one of whatever
@@ -435,6 +440,7 @@ class Function:
             "min_memory",
             "min_gpu_memory",
             "min_disk",
+            "local_nvme_gb",
             "num_gpus",
             "min_gpus",
             "timeout",
@@ -488,6 +494,7 @@ class Function:
             min_memory=overrides.get("min_memory", self.min_memory),
             min_gpu_memory=overrides.get("min_gpu_memory", self.min_gpu_memory),
             min_disk=overrides.get("min_disk", self.min_disk),
+            local_nvme_gb=overrides.get("local_nvme_gb", self.local_nvme_gb),
             num_gpus=num_gpus_arg,
             min_gpus=min_gpus_arg,
             timeout=overrides.get("timeout", self.timeout),
@@ -1168,6 +1175,7 @@ class App:
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
         min_disk: Optional[float] = None,
+        local_nvme_gb: Optional[float] = None,
         num_gpus: int = 1,
         min_gpus: Optional[int] = None,
         timeout: int = 60 * 60,
@@ -1195,6 +1203,7 @@ class App:
                 min_memory=min_memory,
                 min_gpu_memory=min_gpu_memory,
                 min_disk=min_disk,
+                local_nvme_gb=local_nvme_gb,
                 num_gpus=num_gpus,
                 min_gpus=min_gpus,
                 timeout=timeout,
@@ -1737,6 +1746,7 @@ def _validate_resources(
     min_memory: Optional[float],
     min_gpu_memory: Optional[float],
     min_disk: Optional[float],
+    local_nvme_gb: Optional[float] = None,
     num_gpus: int,
     timeout: int,
 ):
@@ -1747,9 +1757,12 @@ def _validate_resources(
         "min_memory": min_memory,
         "min_gpu_memory": min_gpu_memory,
         "min_disk": min_disk,
+        "local_nvme_gb": local_nvme_gb,
     }
     for label, value in positive.items():
-        if value is not None and value <= 0:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
+        ):
             raise ValueError(
                 f"@app.function({fn_name}): {label} must be > 0 when set; got {value!r}."
             )

@@ -20,7 +20,9 @@ __all__ = [
 
 
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -29,10 +31,10 @@ from runplz.backends import docker
 from runplz.backends.listing import JobRecord
 from runplz.storage.runtime import (
     build_bootstrap_env,
+    function_local_nvme_gb,
     function_outputs,
-    function_secrets,
     function_volumes,
-    resolve_runtime_secrets,
+    resolve_dispatch_secrets,
 )
 
 IMAGE_TAG_DEFAULT = "runplz-local"
@@ -79,7 +81,7 @@ def run(
     _skip_reuse_notice: bool = False,
 ):
     repo = app.require_repo_root(context="local.run()")
-    secret_env = resolve_runtime_secrets(function_secrets(function), fn_name=function.name)
+    _, secret_env = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
 
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
@@ -110,6 +112,11 @@ def run(
     run_id = (
         stage_ctx.run_id if stage_ctx is not None else (uuid.uuid4().hex[:12] if outputs else None)
     )
+    scratch_host = (
+        tempfile.mkdtemp(prefix="runplz-scratch-")
+        if function_local_nvme_gb(function) is not None
+        else None
+    )
     container_env = build_bootstrap_env(
         script_path=script_in_container,
         function_name=function.name,
@@ -119,6 +126,8 @@ def run(
         user_env=function.env,
         run_id=run_id,
         outputs=outputs,
+        scratch_path="/scratch" if scratch_host is not None else None,
+        storage_schemes=[rv.source.scheme for rv in resolved_volumes],
     )
 
     container_suffix = uuid.uuid4().hex[:8]
@@ -134,6 +143,8 @@ def run(
         cmd += ["-v", f"{repo}:/workspace"]
     if not out_mounted_explicitly:
         cmd += ["-v", f"{host_out}:/out"]
+    if scratch_host is not None:
+        cmd += ["-v", f"{scratch_host}:/scratch:rw"]
     if stage_ctx is not None:
         for host_path, target_path, access in stage_ctx.bind_mounts:
             mode_flag = "ro" if access == "ro" else "rw"
@@ -168,6 +179,8 @@ def run(
     finally:
         if stage_ctx is not None:
             stage_ctx.cleanup()
+        if scratch_host is not None:
+            shutil.rmtree(scratch_host, ignore_errors=True)
 
 
 def _build_image(image, repo: Path, tag: str):
