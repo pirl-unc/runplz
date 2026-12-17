@@ -156,7 +156,9 @@ __all__ = [
     "validate_outputs",
     "normalize_secrets",
     "resolve_runtime_secrets",
+    "resolve_dispatch_secrets",
     "required_secret_env_vars",
+    "function_local_nvme_gb",
     "collect_runtime_profiles",
     "rehydrate_runtime_profiles",
     "build_bootstrap_env",
@@ -272,11 +274,13 @@ from runplz.storage.runtime import (
     collect_runtime_profiles,
     decode_rpc_value,
     encode_rpc_value,
+    function_local_nvme_gb,
     normalize_outputs,
     normalize_secrets,
     read_rpc_result,
     rehydrate_runtime_profiles,
     required_secret_env_vars,
+    resolve_dispatch_secrets,
     resolve_runtime_secrets,
     validate_outputs,
     write_rpc_result,
@@ -316,16 +320,65 @@ from runplz.storage.volumes import (
 )
 
 
+def _register_inline_endpoint_profile(
+    parsed_ref: StorageRef,
+    endpoint_url: str,
+) -> str:
+    """Register a deterministic non-secret profile for an inline ``endpoint_url=`` (#266)."""
+    import hashlib
+
+    ep = endpoint_url.strip().rstrip("/") if isinstance(endpoint_url, str) else ""
+    if not ep:
+        raise StorageConfigError("endpoint_url must be a non-empty http(s):// URL string.")
+    scheme = parsed_ref.scheme
+    if scheme not in ("s3", "r2", "b2", "gs"):
+        raise StorageConfigError(
+            f"endpoint_url=... is only supported for object-store URIs (s3://, r2://, b2://, "
+            f"gs://); got {parsed_ref.uri!r}."
+        )
+    digest = hashlib.sha256(f"{scheme}:{ep}".encode("utf-8")).hexdigest()[:12]
+    prof_name = f"auto-{scheme}-{digest}"
+    if scheme == "r2":
+        prof = r2_profile(prof_name, endpoint_url=ep)
+    elif scheme == "s3":
+        prof = s3_profile(prof_name, endpoint_url=ep)
+    elif scheme == "b2":
+        prof = b2_profile(prof_name, region="auto", endpoint_url=ep)
+    else:
+        prof = gcs_profile(prof_name, endpoint_url=ep)
+    register_profile(prof, replace=True)
+    return prof_name
+
+
 def ref(
     target: Union[str, Path, StorageRef],
     *,
     profile: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     kind: Optional[str] = None,
     version: Optional[str] = None,
     digest: Optional[str] = None,
 ) -> StorageRef:
     """Create a validated, serializable :class:`StorageRef`."""
-    return parse_ref(target, profile=profile, kind=kind, version=version, digest=digest)
+    if endpoint_url is not None and profile is not None:
+        raise StorageConfigError(
+            "Pass either profile=... or endpoint_url=..., not both on the same storage ref."
+        )
+    parsed = parse_ref(target, profile=profile, kind=kind, version=version, digest=digest)
+    if endpoint_url is not None:
+        if parsed.profile is not None:
+            raise StorageConfigError(
+                "Cannot override an existing StorageRef.profile with endpoint_url=... ."
+            )
+        auto_prof = _register_inline_endpoint_profile(parsed, endpoint_url)
+        return parse_ref(
+            parsed,
+            profile=auto_prof,
+            kind=kind,
+            version=version,
+            digest=digest,
+        )
+    return parsed
 
 
 def volume(
@@ -338,10 +391,11 @@ def volume(
     allow_fallback: bool = False,
     target_path: Optional[str] = None,
     profile: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     kind: Optional[str] = None,
 ) -> VolumeSpec:
     """Create a validated, serializable :class:`VolumeSpec` from a ref, path, or URI."""
-    resolved_ref = ref(source, profile=profile, kind=kind)
+    resolved_ref = ref(source, profile=profile, endpoint_url=endpoint_url, kind=kind)
     return VolumeSpec(
         source=resolved_ref,
         access=access,
@@ -361,6 +415,7 @@ def output(
     exclude: Sequence[str] = (),
     collection_profile: Optional[str] = None,
     profile: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     required: bool = True,
     retention: str = "retain",
     conflict_policy: str = "fail",
@@ -368,7 +423,7 @@ def output(
     volume_id: Optional[str] = None,
 ) -> OutputDestination:
     """Create a validated, serializable :class:`OutputDestination` from a ref, path, or URI."""
-    resolved_ref = ref(target, profile=profile, kind="prefix")
+    resolved_ref = ref(target, profile=profile, endpoint_url=endpoint_url, kind="prefix")
     return OutputDestination(
         name=name,
         target=resolved_ref,

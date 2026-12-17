@@ -386,14 +386,13 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
 
     from runplz.storage.runtime import (
         build_bootstrap_env,
+        function_local_nvme_gb,
         function_outputs,
-        function_secrets,
         function_volumes,
-        resolve_runtime_secrets,
+        resolve_dispatch_secrets,
     )
 
-    secret_names = function_secrets(function)
-    resolve_runtime_secrets(secret_names, fn_name=function.name)
+    secret_names, secret_env = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
     volumes = function_volumes(function)
     modal_volumes_arg, staged_volumes, modal_out_volume_name, out_on_volume = (
         _prepare_modal_volumes(volumes, fn_name=function.name)
@@ -409,6 +408,10 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         user_env=function.env,
         staged_volumes=staged_volumes,
         outputs=outputs,
+        scratch_path="/tmp/runplz-scratch"
+        if function_local_nvme_gb(function) is not None
+        else None,
+        storage_schemes=[rv.source.scheme for rv in staged_volumes],
     )
     detached = modal_cfg.detach if detach is None else detach
     if not isinstance(detached, bool):
@@ -475,9 +478,13 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         f"{entry_file.name}::main",
     ]
     print("+ " + " ".join(cmd), flush=True)
+    extra_secret_env = {k: v for k, v in secret_env.items() if os.environ.get(k) != v}
     try:
         try:
-            subprocess.run(cmd, check=True)
+            if extra_secret_env:
+                subprocess.run(cmd, check=True, env={**os.environ, **extra_secret_env})
+            else:
+                subprocess.run(cmd, check=True)
         except subprocess.CalledProcessError as exc:
             if detached:
                 print(
@@ -580,10 +587,11 @@ def _prepare_modal_volumes(volumes: dict, *, fn_name: str):
                 if rv.target == CONTAINER_OUT:
                     modal_out_volume_name = vol_name
             else:
+                from runplz.storage.runtime import resolve_object_store_endpoint
+
                 bucket, _, prefix = rv.source.location.lstrip("/").partition("/")
-                endpoint = None
-                if rv.source.profile:
-                    endpoint = get_profile(rv.source.profile).endpoint
+                prof = get_profile(rv.source.profile) if rv.source.profile else None
+                endpoint = resolve_object_store_endpoint(rv.source.scheme, prof)
                 modal_mounts[rv.target] = {
                     "kind": "cloud_bucket",
                     "bucket": bucket,

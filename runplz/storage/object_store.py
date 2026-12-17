@@ -93,6 +93,8 @@ _ECS_CREDS_BASE = "http://169.254.170.2"
 _GCE_METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
+_GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_R2_HOST_SUFFIX = ".r2.cloudflarestorage.com"
 _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _VALID_ADDRESSING_STYLES = ("virtual", "path")
 
@@ -487,30 +489,67 @@ def _profile_transfer_options(
     return tuple(opts)
 
 
+def _coalesce_endpoint(
+    endpoint: Optional[str],
+    endpoint_url: Optional[str],
+    *,
+    label: str,
+) -> Optional[str]:
+    ep = endpoint.strip().rstrip("/") if isinstance(endpoint, str) and endpoint.strip() else None
+    ep_url = (
+        endpoint_url.strip().rstrip("/")
+        if isinstance(endpoint_url, str) and endpoint_url.strip()
+        else None
+    )
+    if endpoint is not None and ep is None:
+        raise StorageConfigError(f"{label}: endpoint must be a non-empty URL string.")
+    if endpoint_url is not None and ep_url is None:
+        raise StorageConfigError(f"{label}: endpoint_url must be a non-empty URL string.")
+    if ep and ep_url and ep != ep_url:
+        raise StorageConfigError(
+            f"{label}: conflicting endpoint={ep!r} and endpoint_url={ep_url!r}."
+        )
+    chosen = ep or ep_url
+    if chosen is not None:
+        parsed = urllib.parse.urlsplit(chosen)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise StorageConfigError(
+                f"{label}: endpoint must be an http(s):// URL; got {chosen!r}."
+            )
+    return chosen
+
+
 def s3_profile(
     name: str,
     *,
     region: str = "us-east-1",
     endpoint: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     anonymous: bool = False,
-    addressing_style: str = "virtual",
+    addressing_style: Optional[str] = None,
     credentials_env_prefix: Optional[str] = None,
     engine: Optional[str] = None,
     max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create an Amazon S3 or custom S3-compatible :class:`StorageProfile`."""
-    if addressing_style not in _VALID_ADDRESSING_STYLES:
+    resolved_endpoint = _coalesce_endpoint(endpoint, endpoint_url, label="s3_profile()")
+    resolved_style = (
+        addressing_style
+        if addressing_style is not None
+        else ("path" if resolved_endpoint else "virtual")
+    )
+    if resolved_style not in _VALID_ADDRESSING_STYLES:
         raise StorageConfigError(
-            f"addressing_style must be one of {_VALID_ADDRESSING_STYLES}; got {addressing_style!r}."
+            f"addressing_style must be one of {_VALID_ADDRESSING_STYLES}; got {resolved_style!r}."
         )
     return StorageProfile(
         name=name,
         provider="s3",
         scheme="s3",
-        endpoint=endpoint.rstrip("/") if endpoint else None,
+        endpoint=resolved_endpoint,
         region=region,
         anonymous=anonymous,
-        addressing_style=addressing_style,
+        addressing_style=resolved_style,
         credentials_env_prefix=credentials_env_prefix,
         options=_profile_transfer_options(engine=engine, max_concurrency=max_concurrency),
     )
@@ -519,8 +558,9 @@ def s3_profile(
 def r2_profile(
     name: str,
     *,
-    account_id: str,
+    account_id: Optional[str] = None,
     endpoint: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: str = "R2_",
     engine: Optional[str] = None,
@@ -528,17 +568,24 @@ def r2_profile(
 ) -> StorageProfile:
     """Create a Cloudflare R2 :class:`StorageProfile` (S3-compatible, zero egress)."""
     acct = account_id.strip() if isinstance(account_id, str) else ""
-    if not acct:
-        raise StorageConfigError("r2_profile() requires a non-empty account_id.")
-    resolved_endpoint = (
-        endpoint.rstrip("/") if endpoint else f"https://{acct}.r2.cloudflarestorage.com"
-    )
+    explicit_endpoint = _coalesce_endpoint(endpoint, endpoint_url, label="r2_profile()")
+    if not acct and explicit_endpoint:
+        host = (urllib.parse.urlsplit(explicit_endpoint).hostname or "").lower()
+        if host.endswith(_R2_HOST_SUFFIX):
+            candidate = host[: -len(_R2_HOST_SUFFIX)].strip(".")
+            if candidate and "." not in candidate:
+                acct = candidate
+    if not acct and not explicit_endpoint:
+        raise StorageConfigError(
+            "r2_profile() requires either account_id=... or endpoint_url=... ."
+        )
+    resolved_endpoint = explicit_endpoint or f"https://{acct}{_R2_HOST_SUFFIX}"
     return StorageProfile(
         name=name,
         provider="r2",
         scheme="r2",
         endpoint=resolved_endpoint,
-        account_id=acct,
+        account_id=acct or None,
         region="auto",
         anonymous=anonymous,
         addressing_style="path",
@@ -552,6 +599,7 @@ def b2_profile(
     *,
     region: str,
     endpoint: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: str = "B2_",
     engine: Optional[str] = None,
@@ -561,7 +609,8 @@ def b2_profile(
     reg = region.strip() if isinstance(region, str) else ""
     if not reg:
         raise StorageConfigError("b2_profile() requires a non-empty region (e.g. 'us-west-004').")
-    resolved_endpoint = endpoint.rstrip("/") if endpoint else f"https://s3.{reg}.backblazeb2.com"
+    explicit_endpoint = _coalesce_endpoint(endpoint, endpoint_url, label="b2_profile()")
+    resolved_endpoint = explicit_endpoint or f"https://s3.{reg}.backblazeb2.com"
     return StorageProfile(
         name=name,
         provider="b2",
@@ -580,17 +629,19 @@ def gcs_profile(
     *,
     project: Optional[str] = None,
     endpoint: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
     anonymous: bool = False,
     credentials_env_prefix: Optional[str] = None,
     engine: Optional[str] = None,
     max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
     """Create a Google Cloud Storage :class:`StorageProfile`."""
+    explicit_endpoint = _coalesce_endpoint(endpoint, endpoint_url, label="gcs_profile()")
     return StorageProfile(
         name=name,
         provider="gcs",
         scheme="gs",
-        endpoint=endpoint.rstrip("/") if endpoint else "https://storage.googleapis.com",
+        endpoint=explicit_endpoint or "https://storage.googleapis.com",
         project=project,
         anonymous=anonymous,
         credentials_env_prefix=credentials_env_prefix,
@@ -946,13 +997,18 @@ class S3CompatibleProvider(StorageProvider):
             return f"https://s3.{region}.amazonaws.com", region, style
 
         if scheme == "r2":
-            acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            r2_ep = os.environ.get("R2_ENDPOINT_URL", "").strip().rstrip("/")
+            if r2_ep:
+                return r2_ep, "auto", "path"
+            acct = (
+                os.environ.get("CLOUDFLARE_ACCOUNT_ID") or os.environ.get("R2_ACCOUNT_ID") or ""
+            ).strip()
             if not acct:
                 raise StorageConfigError(
-                    "r2:// requires either a named r2_profile(account_id=...) or "
-                    "CLOUDFLARE_ACCOUNT_ID in the environment."
+                    "r2:// requires a named r2_profile(...), R2_ENDPOINT_URL, "
+                    "CLOUDFLARE_ACCOUNT_ID, or R2_ACCOUNT_ID in the environment."
                 )
-            return f"https://{acct}.r2.cloudflarestorage.com", "auto", "path"
+            return f"https://{acct}{_R2_HOST_SUFFIX}", "auto", "path"
 
         if scheme == "b2":
             reg = os.environ.get("B2_REGION", "").strip()
@@ -965,6 +1021,13 @@ class S3CompatibleProvider(StorageProvider):
         region = (
             os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
         ).strip()
+        custom_s3_ep = (
+            (os.environ.get("AWS_ENDPOINT_URL_S3") or os.environ.get("AWS_ENDPOINT_URL") or "")
+            .strip()
+            .rstrip("/")
+        )
+        if custom_s3_ep:
+            return custom_s3_ep, region, "path"
         return f"https://s3.{region}.amazonaws.com", region, "virtual"
 
     def _object_url(
@@ -1573,6 +1636,103 @@ class S3CompatibleProvider(StorageProvider):
 # ---------------------------------------------------------------------------
 
 
+def _load_adc_authorized_user(
+    *,
+    allow_default_path: bool,
+) -> Optional[dict[str, str]]:
+    """Load Google Application Default Credentials JSON for ``authorized_user`` refresh (#266)."""
+    raw_json = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON", "").strip()
+    data: Optional[dict[str, Any]] = None
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            return None
+    else:
+        cred_path_str = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        if not cred_path_str and allow_default_path:
+            default_adc = (
+                Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+            )
+            if default_adc.is_file():
+                cred_path_str = str(default_adc)
+        if cred_path_str:
+            try:
+                parsed = json.loads(Path(cred_path_str).expanduser().read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    data = parsed
+            except (OSError, ValueError):
+                return None
+
+    if not data or data.get("type") != "authorized_user":
+        return None
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    refresh_token = str(data.get("refresh_token") or "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None
+    return {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+    }
+
+
+def _resolve_gcs_adc_token(
+    transport: TransportFn,
+    *,
+    allow_default_path: bool,
+) -> Optional[str]:
+    """Exchange Google ADC ``authorized_user`` refresh token for an OAuth2 bearer token (#266)."""
+    adc = _load_adc_authorized_user(allow_default_path=allow_default_path)
+    if adc is None:
+        return None
+    cache_key = (
+        "gcs:adc:"
+        + hashlib.sha256(f"{adc['client_id']}:{adc['refresh_token']}".encode("utf-8")).hexdigest()[
+            :16
+        ]
+    )
+    now = time.time()
+    with _METADATA_CACHE_LOCK:
+        cached = _METADATA_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "client_id": adc["client_id"],
+            "client_secret": adc["client_secret"],
+            "refresh_token": adc["refresh_token"],
+        }
+    ).encode("utf-8")
+    try:
+        resp = transport(
+            "POST",
+            _GOOGLE_OAUTH_TOKEN_URL,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            form,
+            _HTTP_TIMEOUT_S,
+        )
+        if resp.status != 200:
+            return None
+        payload = json.loads(resp.body.decode("utf-8"))
+        token = str(payload.get("access_token") or "").strip()
+        if not token:
+            return None
+        expires_in = float(payload.get("expires_in") or 900.0)
+        buffer_s = min(_METADATA_REFRESH_BUFFER_S, max(0.0, expires_in) / 2.0)
+        expiry = time.time() + max(1.0, expires_in - buffer_s)
+        with _METADATA_CACHE_LOCK:
+            _METADATA_CACHE[cache_key] = (expiry, token)
+        return token
+    except Exception:
+        return None
+
+
 def _resolve_gcs_token(
     profile: Optional[StorageProfile],
     *,
@@ -1588,9 +1748,15 @@ def _resolve_gcs_token(
         tok = os.environ.get(var, "").strip()
         if tok:
             return tok
-    allow_gce_metadata = (
-        profile is None or not profile.credentials_env_prefix
-    ) and _metadata_auth_enabled(metadata_transport)
+    allow_default_auth = profile is None or not profile.credentials_env_prefix
+    if allow_default_auth:
+        adc_tok = _resolve_gcs_adc_token(
+            metadata_transport or urllib_transport,
+            allow_default_path=_metadata_auth_enabled(metadata_transport),
+        )
+        if adc_tok is not None:
+            return adc_tok
+    allow_gce_metadata = allow_default_auth and _metadata_auth_enabled(metadata_transport)
     if allow_gce_metadata:
         meta_tok = _resolve_gcs_metadata_token(metadata_transport or urllib_transport)
         if meta_tok is not None:
@@ -1598,6 +1764,7 @@ def _resolve_gcs_token(
     label = f"profile {profile.name!r}" if profile else "gs://"
     raise StoragePermissionError(
         f"No bearer token found for private GCS {label} (checked {', '.join(env_names)}"
+        + (", Google ADC" if allow_default_auth else "")
         + (", GCE metadata" if allow_gce_metadata else "")
         + "). Private profiles never silently retry anonymously."
     )

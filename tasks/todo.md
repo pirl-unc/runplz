@@ -28,4 +28,4 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#259](https://github.com/pirl-unc/runplz/issues/259): Unified peak RSS, CPU time, walltime, and GPU VRAM telemetry in job receipts across all backends.
 - [x] [#257](https://github.com/pirl-unc/runplz/issues/257): Typed failure taxonomy + OOM/timeout/preemption retries with memory & timeout escalation on `.remote()` and `.map()` across backends.
 - [x] [#265](https://github.com/pirl-unc/runplz/issues/265) / [#267](https://github.com/pirl-unc/runplz/issues/267): Non-blocking `Function.spawn()` / `RemoteFuture` / `runplz.gather()` for concurrent heterogeneous DAG waves across all backends + Slurm `outputs_dir` relative-to-`repo_root` parity fix.
-- [ ] [#266](https://github.com/pirl-unc/runplz/issues/266): First-class Cloudflare R2 / custom S3 endpoint support, safe credential forwarding, and `local_nvme_gb` / `RUNPLZ_SCRATCH` across backends.
+- [x] [#266](https://github.com/pirl-unc/runplz/issues/266): First-class Cloudflare R2 / custom S3 endpoint support, safe credential forwarding (including GCS ADC), and `local_nvme_gb` / `RUNPLZ_SCRATCH` across all backends.

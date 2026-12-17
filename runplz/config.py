@@ -583,6 +583,7 @@ class CloudflareConfig:
 
 
 _VALID_SLURM_RUNTIMES = ("apptainer", "singularity", "docker", "host")
+_VALID_SLURM_SCRATCH_DIRECTIVES = ("tmp", "gres", "none")
 
 
 @dataclass(frozen=True)
@@ -601,6 +602,7 @@ class SlurmConfig:
     qos: Optional[str] = None
     gpu_qos: Optional[str] = None
     gres: Optional[str] = None
+    scratch_directive: str = "tmp"
     runtime: str = "apptainer"
     image_uri: Optional[str] = None
     sif_cache_dir: Optional[str] = None
@@ -636,6 +638,11 @@ class SlurmConfig:
         if self.runtime not in _VALID_SLURM_RUNTIMES:
             raise ValueError(
                 f"SlurmConfig.runtime must be one of {_VALID_SLURM_RUNTIMES}; got {self.runtime!r}."
+            )
+        if self.scratch_directive not in _VALID_SLURM_SCRATCH_DIRECTIVES:
+            raise ValueError(
+                f"SlurmConfig.scratch_directive must be one of "
+                f"{_VALID_SLURM_SCRATCH_DIRECTIVES}; got {self.scratch_directive!r}."
             )
         for tuple_field in ("bind_paths", "extra_sbatch_args", "exclude"):
             tval = getattr(self, tuple_field)

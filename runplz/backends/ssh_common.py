@@ -47,6 +47,9 @@ __all__ = [
     # because these are the seams the test suite patches.
     "prepare_remote_run",
     "ensure_remote_rsync",
+    "prepare_local_nvme_scratch",
+    "REMOTE_SCRATCH_HOST_DIR",
+    "CONTAINER_SCRATCH_DIR",
     "check_preconditions",
     "PreconditionFailed",
     "ensure_docker",
@@ -150,6 +153,8 @@ REMOTE_RUNS_DIR = "runplz-runs"
 REMOTE_LATEST_LINK = "runplz-latest"
 REMOTE_META_DIRNAME = ".runplz"
 REMOTE_IMAGE_TAG = "runplz-train:remote"
+REMOTE_SCRATCH_HOST_DIR = "/mnt/runplz-scratch"
+CONTAINER_SCRATCH_DIR = "/scratch"
 
 # Per-run control files inside the meta dir. The pid is what every probe
 # keys off; the container file names the docker container in VM+docker mode,
@@ -1588,6 +1593,7 @@ def _shell_bootstrap_exports(
     kwargs,
     remote_run: Optional[RemoteRunContext],
     staged_volumes=(),
+    scratch_path: Optional[str] = None,
 ) -> str:
     """Render shell ``export KEY=...`` statements for shared runtime + user env.
 
@@ -1606,6 +1612,7 @@ def _shell_bootstrap_exports(
         run_id=remote_run.run_id if remote_run is not None else None,
         staged_volumes=staged_volumes,
         outputs=function_outputs(function),
+        scratch_path=scratch_path,
     )
     parts: list[str] = []
     for key, val in env.items():
@@ -1613,6 +1620,90 @@ def _shell_bootstrap_exports(
             continue
         parts.append(f"export {key}={shlex.quote(str(val))};")
     return " ".join(parts)
+
+
+def _render_nvme_scratch_setup_script() -> str:
+    """Idempotent remote shell script that mounts local NVMe SSDs or falls back to /tmp (#266)."""
+    mount_dir = shlex.quote(REMOTE_SCRATCH_HOST_DIR)
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            f"MOUNT_DIR={mount_dir}",
+            'if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then',
+            (
+                '  sudo chmod 1777 "$MOUNT_DIR" 2>/dev/null '
+                '|| chmod 1777 "$MOUNT_DIR" 2>/dev/null || true'
+            ),
+            '  printf "%s\\n" "$MOUNT_DIR"',
+            "  exit 0",
+            "fi",
+            "DEVS=()",
+            "for d in /dev/disk/by-id/google-local-nvme-ssd-*; do",
+            '  if [ -b "$d" ]; then',
+            '    DEVS+=("$(readlink -f "$d")")',
+            "  fi",
+            "done",
+            'if [ "${#DEVS[@]}" -eq 0 ] && command -v lsblk >/dev/null 2>&1; then',
+            "  while IFS= read -r line; do",
+            '    [ -n "$line" ] && DEVS+=("$line")',
+            (
+                "  done < <(lsblk -nrpo NAME,TYPE,MOUNTPOINT,FSTYPE 2>/dev/null "
+                '| awk \'$2=="disk" && $1 ~ /^\\/dev\\/nvme/ '
+                '&& $3=="" && $4=="" {print $1}\')'
+            ),
+            "fi",
+            'if [ "${#DEVS[@]}" -gt 0 ] && command -v sudo >/dev/null 2>&1; then',
+            '  sudo mkdir -p "$MOUNT_DIR"',
+            '  TARGET_DEV="${DEVS[0]}"',
+            '  if [ "${#DEVS[@]}" -gt 1 ] && command -v mdadm >/dev/null 2>&1; then',
+            "    if [ ! -b /dev/md0 ]; then",
+            (
+                "      sudo mdadm --create /dev/md0 --level=0 "
+                '--raid-devices="${#DEVS[@]}" --force "${DEVS[@]}" '
+                ">/dev/null 2>&1 || true"
+            ),
+            "    fi",
+            "    if [ -b /dev/md0 ]; then",
+            '      TARGET_DEV="/dev/md0"',
+            "    fi",
+            "  fi",
+            '  if ! sudo blkid "$TARGET_DEV" >/dev/null 2>&1; then',
+            '    sudo mkfs.ext4 -F "$TARGET_DEV" >/dev/null 2>&1',
+            "  fi",
+            '  sudo mount -o discard,defaults "$TARGET_DEV" "$MOUNT_DIR"',
+            '  sudo chmod 1777 "$MOUNT_DIR"',
+            '  printf "%s\\n" "$MOUNT_DIR"',
+            "  exit 0",
+            "fi",
+            'FALLBACK_DIR="${TMPDIR:-/tmp}/runplz-scratch"',
+            'mkdir -p "$FALLBACK_DIR"',
+            'printf "%s\\n" "$FALLBACK_DIR"',
+        ]
+    )
+
+
+def prepare_local_nvme_scratch(
+    target: str,
+    *,
+    remote_run: Optional[RemoteRunContext] = None,
+    ssh_opts: Optional[SshOptions] = None,
+) -> str:
+    """Format/mount any unmounted local NVMe SSD on ``target`` and return the host scratch path."""
+    script = _render_nvme_scratch_setup_script()
+    r = retry_on_transport_failure(
+        lambda: ssh_capture(target, f"bash -c {shlex.quote(script)}", ssh_opts=ssh_opts),
+        label=f"prepare local NVMe scratch on {target}",
+    )
+    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    scratch_host = lines[-1] if lines else "/tmp/runplz-scratch"
+    _record_remote_event(
+        target,
+        remote_run,
+        "local_scratch_ready",
+        ssh_opts=ssh_opts,
+        scratch_dir=scratch_host,
+    )
+    return scratch_host
 
 
 def _stage_remote_secrets_file(
@@ -1658,6 +1749,7 @@ def run_container_mode(
     ssh_opts=None,
     staged_volumes=(),
     secrets_file_shell: Optional[str] = None,
+    scratch_path: Optional[str] = None,
 ):
     """Container-mode dispatch: the box IS the user's image. Apply Image
     DSL ops inline over ssh, then invoke the bootstrap. No docker-in-
@@ -1683,6 +1775,7 @@ def run_container_mode(
         kwargs=kwargs,
         remote_run=remote_run,
         staged_volumes=staged_volumes,
+        scratch_path=scratch_path,
     )
     secret_source = (
         f'. "{secrets_file_shell}"; rm -f "{secrets_file_shell}"; ' if secrets_file_shell else ""
@@ -1732,6 +1825,7 @@ def run_native(
     ssh_opts=None,
     staged_volumes=(),
     secrets_file_shell: Optional[str] = None,
+    scratch_path: Optional[str] = None,
 ):
     """Native dispatch: install python+torch+user code in a venv on the
     remote and run the bootstrap directly (no docker)."""
@@ -1766,6 +1860,7 @@ def run_native(
         kwargs=kwargs,
         remote_run=remote_run,
         staged_volumes=staged_volumes,
+        scratch_path=scratch_path,
     )
     # Launch detached and stream with reconnect tolerance — same pattern
     # as ``run_container_mode``. See that function's docstring for the
@@ -1881,6 +1976,7 @@ def run_container_detached(
     staged_volumes=(),
     bind_mounts=(),
     secrets_file_shell: Optional[str] = None,
+    scratch_path: Optional[str] = None,
 ):
     from runplz.storage.runtime import build_bootstrap_env, function_outputs
 
@@ -1894,6 +1990,7 @@ def run_container_detached(
         run_id=remote_run.run_id if remote_run is not None else None,
         staged_volumes=staged_volumes,
         outputs=function_outputs(function),
+        scratch_path=scratch_path,
     )
     env_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in runtime_env.items())
     bind_flags = " ".join(f"-v {shlex.quote(spec)}" for spec in bind_mounts)
@@ -3727,13 +3824,13 @@ def dispatch_to_target(
     """
     repo = app.require_repo_root(context="dispatch_to_target()")
     from runplz.storage.runtime import (
+        function_local_nvme_gb,
         function_outputs,
-        function_secrets,
         function_volumes,
-        resolve_runtime_secrets,
+        resolve_dispatch_secrets,
     )
 
-    secret_env = resolve_runtime_secrets(function_secrets(function), fn_name=function.name)
+    _, secret_env = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
 
@@ -3819,6 +3916,14 @@ def dispatch_to_target(
                 ssh_opts=ssh_opts,
             )
 
+        scratch_host_dir: Optional[str] = None
+        if function_local_nvme_gb(function) is not None:
+            scratch_host_dir = prepare_local_nvme_scratch(
+                target, remote_run=remote_run, ssh_opts=ssh_opts
+            )
+            if mode == "docker":
+                bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
+
         if mode == "container":
             exit_code = run_container_mode(
                 target=target,
@@ -3833,6 +3938,7 @@ def dispatch_to_target(
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
                 secrets_file_shell=secrets_file_shell,
+                scratch_path=scratch_host_dir,
             )
         elif mode == "docker":
             ensure_docker(target, ssh_opts=ssh_opts)
@@ -3854,6 +3960,7 @@ def dispatch_to_target(
                 staged_volumes=staged_volumes,
                 bind_mounts=bind_mounts,
                 secrets_file_shell=secrets_file_shell,
+                scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
             )
             exit_code = stream_and_wait(
                 target,
@@ -3879,6 +3986,7 @@ def dispatch_to_target(
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
                 secrets_file_shell=secrets_file_shell,
+                scratch_path=scratch_host_dir,
             )
         # On the success path a failed sync is a real error: the run produced
         # results and we could not collect them. When declarative outputs= are

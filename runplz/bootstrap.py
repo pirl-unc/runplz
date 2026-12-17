@@ -15,6 +15,8 @@ Environment contract — backends MUST set these:
 `RUNPLZ_FUNCTION`    function name, matching an `@app.function` in it
 `RUNPLZ_OUT`         outputs directory; **user code reads this** and it is
                      documented in the README as public API
+`RUNPLZ_SCRATCH`     optional fast local scratch directory provisioned when
+                     ``@app.function(local_nvme_gb=...)`` is declared (#266)
 `RUNPLZ_ARGS`        JSON list of positional args (optional, default `[]`)
 `RUNPLZ_KWARGS`      JSON dict of keyword args (optional, default `{}`)
 ===================  =====================================================
@@ -147,6 +149,10 @@ def main():
         from runplz.storage.publication import OutputDestination
 
         output_dests = [OutputDestination.from_dict(item) for item in json.loads(raw_outputs)]
+
+    raw_scratch = os.environ.get("RUNPLZ_SCRATCH", "").strip()
+    if raw_scratch:
+        Path(raw_scratch).mkdir(parents=True, exist_ok=True)
 
     # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None

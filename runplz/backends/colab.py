@@ -1133,18 +1133,15 @@ def build_colab_mount_specs(resolved_volumes, cfg) -> tuple[list[dict[str, Any]]
                     )
                 )
                 continue
+            from runplz.storage.runtime import resolve_object_store_endpoint
+
             loc = rv.source.location.lstrip("/")
             bucket, _, prefix = loc.partition("/")
-            endpoint = None
-            region = None
-            anonymous = False
-            cred_prefix = None
-            if rv.source.profile:
-                prof = get_profile(rv.source.profile)
-                endpoint = prof.endpoint
-                region = prof.region
-                anonymous = prof.anonymous
-                cred_prefix = prof.credentials_env_prefix
+            prof = get_profile(rv.source.profile) if rv.source.profile else None
+            endpoint = resolve_object_store_endpoint(scheme, prof)
+            region = prof.region if prof is not None else None
+            anonymous = prof.anonymous if prof is not None else False
+            cred_prefix = prof.credentials_env_prefix if prof is not None else None
             mount_specs.append(
                 {
                     "kind": "fuse",
@@ -1194,15 +1191,16 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
     rel_script = Path(function.module_file).resolve().relative_to(repo)
     from runplz.storage.runtime import (
         build_bootstrap_env,
+        function_local_nvme_gb,
         function_outputs,
-        function_secrets,
         function_volumes,
-        resolve_runtime_secrets,
+        resolve_dispatch_secrets,
     )
     from runplz.storage.volumes import resolve_volumes
 
-    secret_names = function_secrets(function)
-    secret_env = {} if cfg.dry_run else resolve_runtime_secrets(secret_names, fn_name=function.name)
+    _, secret_env = (
+        ((), {}) if cfg.dry_run else resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
+    )
     raw_volumes = function_volumes(function)
     resolved_volumes = resolve_volumes("colab", raw_volumes, fn_name=function.name)
     mount_specs, staged_volumes = build_colab_mount_specs(resolved_volumes, cfg)
@@ -1216,6 +1214,10 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
         user_env=function.env,
         staged_volumes=staged_volumes,
         outputs=outputs,
+        scratch_path="/tmp/runplz-scratch"
+        if function_local_nvme_gb(function) is not None
+        else None,
+        storage_schemes=[rv.source.scheme for rv in resolved_volumes],
     )
     image_ops = [
         {"kind": op.kind, "args": list(op.args), "kwargs": op.kwargs_dict()}
