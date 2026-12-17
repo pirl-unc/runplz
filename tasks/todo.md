@@ -24,6 +24,6 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#252](https://github.com/pirl-unc/runplz/issues/252): Colab `--detach` and `status`/`tail`/`kill`/`collect` lifecycle parity.
 - [x] [#253](https://github.com/pirl-unc/runplz/issues/253): Colab Google Drive and cloud FUSE (`rclone`/`gcsfuse`) mount support.
 - [x] [#256](https://github.com/pirl-unc/runplz/issues/256) / [#260](https://github.com/pirl-unc/runplz/issues/260): Per-function backend config overrides across all backends + Slurm GPU/CPU partition/QoS auto-routing + `#SBATCH` directive placement fix.
-- [ ] [#258](https://github.com/pirl-unc/runplz/issues/258): Shared `prepare_fanout()` hook + Slurm Apptainer/Singularity `.sif` pre-pull/locking + Local/SSH image build deduplication.
+- [x] [#258](https://github.com/pirl-unc/runplz/issues/258): Shared `prepare_fanout()` hook + Slurm Apptainer/Singularity `.sif` pre-pull/locking + Local/SSH image build deduplication.
 - [ ] [#259](https://github.com/pirl-unc/runplz/issues/259): Unified peak RSS, CPU time, walltime, and GPU VRAM telemetry in job receipts across all backends.
 - [ ] [#257](https://github.com/pirl-unc/runplz/issues/257): Typed failure taxonomy + OOM/timeout/preemption retries with memory & timeout escalation on `.remote()` and `.map()` across backends.

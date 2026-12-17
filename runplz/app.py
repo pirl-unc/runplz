@@ -396,7 +396,9 @@ class Function:
         # Fail fast before dispatching a single shard: validate binding, repo
         # containment, JSON-serializability of every shard's arguments, and
         # distinct safe output subdirectories.
-        _, repo_root = self.app._validate_dispatch_target(self, call_label=f"{method_name}(...)")
+        module, repo_root = self.app._validate_dispatch_target(
+            self, call_label=f"{method_name}(...)"
+        )
         base_out = str(self.app._backend_kwargs.get("outputs_dir", "out"))
 
         shard_specs: list[tuple[int, tuple, dict, str, Path]] = []
@@ -426,6 +428,16 @@ class Function:
         if not shard_specs:
             return []
 
+        # Allow the backend to run shared one-time fan-out preparation (e.g.
+        # Slurm Apptainer .sif pre-pull, local/SSH Docker image build) before
+        # worker threads start concurrently (#258).
+        fanout_kwargs = dict(self.app._backend_kwargs)
+        prepare_fn = getattr(module, "prepare_fanout", None)
+        if callable(prepare_fn):
+            prepared = prepare_fn(self.app, self, **fanout_kwargs)
+            if isinstance(prepared, dict):
+                fanout_kwargs.update(prepared)
+
         workers = (
             min(max_concurrency, len(shard_specs))
             if max_concurrency is not None
@@ -448,6 +460,7 @@ class Function:
                         list(pos),
                         dict(kw),
                         outputs_dir_override=shard_out_rel,
+                        backend_kwargs_override=fanout_kwargs,
                     )
                     return ShardResult(
                         index=idx,
@@ -874,11 +887,16 @@ class App:
         kwargs: dict,
         *,
         outputs_dir_override: Optional[str] = None,
+        backend_kwargs_override: Optional[Mapping[str, Any]] = None,
     ):
         from runplz.storage.runtime import clear_rpc_result, read_rpc_result
 
         module, _ = self._validate_dispatch_target(function)
-        call_kwargs = dict(self._backend_kwargs)
+        call_kwargs = (
+            dict(backend_kwargs_override)
+            if backend_kwargs_override is not None
+            else dict(self._backend_kwargs)
+        )
         if outputs_dir_override is not None:
             call_kwargs["outputs_dir"] = outputs_dir_override
         outputs_dir = call_kwargs.get("outputs_dir", "out")

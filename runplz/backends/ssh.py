@@ -22,9 +22,16 @@ from runplz.backends import docker
 from runplz.backends.listing import JobRecord
 from runplz.backends.ssh_common import (
     SshOptions,
+    build_image,
+    build_remote_run_manifest,
     dispatch_to_target,
+    ensure_docker,
+    ensure_remote_rsync,
+    make_remote_run_context,
     orchestrator_signal_cleanup,
     parse_probe_sections,
+    prepare_remote_run,
+    rsync_up,
     ssh_capture,
     ssh_cmd_opts,
     wait_until_ssh_reachable,
@@ -35,11 +42,55 @@ from runplz.config import resolve_backend_config
 # rest is this driver's own testable surface.
 __all__ = [
     "run",
+    "prepare_fanout",
     "list_jobs",
 ]
 
 
-def run(app, function, args, kwargs, *, host: str, outputs_dir: str = "out"):
+def prepare_fanout(app, function, *, host: str, outputs_dir: str = "out", **_) -> dict:
+    """Build the remote Docker image once before concurrent SSH `.map()` fan-out (#258)."""
+    cfg = resolve_backend_config(app, "ssh", function)
+    if not cfg.use_docker:
+        return {}
+    repo = app.require_repo_root(context="ssh.prepare_fanout()")
+    target, port = _build_ssh_target(host, user=cfg.user, port=cfg.port)
+    ssh_opts = SshOptions(port=port, identity_file=cfg.ssh_key_path)
+    wait_until_ssh_reachable(target, ssh_opts=ssh_opts, max_wait_s=cfg.ssh_ready_wait_seconds)
+    remote_run = make_remote_run_context(
+        backend="ssh",
+        target=target,
+        function_name=f"{function.name}-fanout-prep",
+    )
+    prepare_remote_run(
+        target,
+        remote_run,
+        manifest=build_remote_run_manifest(
+            remote_run=remote_run,
+            repo=repo,
+            outputs_dir=outputs_dir,
+            args=[],
+            kwargs={},
+            env=function.env,
+        ),
+        ssh_opts=ssh_opts,
+    )
+    ensure_remote_rsync(target, ssh_opts=ssh_opts)
+    rsync_up(repo, target, outputs_dir=outputs_dir, remote_run=remote_run, ssh_opts=ssh_opts)
+    ensure_docker(target, ssh_opts=ssh_opts)
+    build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+    return {"skip_image_build": True}
+
+
+def run(
+    app,
+    function,
+    args,
+    kwargs,
+    *,
+    host: str,
+    outputs_dir: str = "out",
+    skip_image_build: bool = False,
+):
     cfg = resolve_backend_config(app, "ssh", function)
     target, port = _build_ssh_target(host, user=cfg.user, port=cfg.port)
     ssh_opts = SshOptions(port=port, identity_file=cfg.ssh_key_path)
@@ -63,6 +114,7 @@ def run(app, function, args, kwargs, *, host: str, outputs_dir: str = "out"):
             max_inactivity_seconds=cfg.max_inactivity_seconds,
             inactivity_action=cfg.inactivity_action,
             ssh_opts=ssh_opts,
+            skip_image_build=skip_image_build,
         )
 
 

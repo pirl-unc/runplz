@@ -3684,6 +3684,7 @@ def dispatch_to_target(
     max_inactivity_seconds: Optional[int] = None,
     inactivity_action: str = "diagnose",
     ssh_opts: Optional[SshOptions] = None,
+    skip_image_build: bool = False,
 ) -> DispatchResult:
     """Run one function on an already-reachable box, start to finish.
 
@@ -3819,7 +3820,8 @@ def dispatch_to_target(
             ensure_docker(target, ssh_opts=ssh_opts)
             gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
             container_name = make_container_name(function.name)
-            build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+            if not skip_image_build:
+                build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
             run_container_detached(
                 target=target,
                 container_name=container_name,
