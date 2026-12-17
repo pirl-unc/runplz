@@ -915,20 +915,39 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     Returns `[]` on no match. When n == 1, returns a single-element list
     (or []).
     """
+    from runplz.backends.provisioning import gpu_candidates
     from runplz.selector import pick_machines
+
+    # Ordered GPU fallback list (#272): search each tier in priority order and
+    # concatenate unique ranked types so `_create_instance` fails over cleanly.
+    gpu_list = gpu_candidates(getattr(function, "gpu", None))
+    if len(gpu_list) > 1:
+        merged: list[str] = []
+        per_tier = max(1, n)
+        for gpu_name in gpu_list:
+            sub_fn = (
+                function.with_options(gpu=gpu_name)
+                if hasattr(function, "with_options")
+                else (type("_FnProxy", (), {**vars(function), "gpu": gpu_name})())
+            )
+            for candidate in _pick_instance_types(
+                sub_fn, n=per_tier, exclude_providers=exclude_providers
+            ):
+                if candidate not in merged:
+                    merged.append(candidate)
+        return merged[: max(n, len(gpu_list))]
 
     # gpu mode whenever the user named a model OR set any GPU-shaped
     # constraint (min_gpu_memory, multi-GPU). This is what makes
     # `min_gpu_memory=24` without `gpu=` actually search GPU instances
     # rather than silently falling through to a CPU box.
     min_gpus = getattr(function, "min_gpus", 1) or 1
-    needs_gpu_search = (
-        function.gpu is not None or function.min_gpu_memory is not None or min_gpus > 1
-    )
+    single_gpu = gpu_list[0] if gpu_list else None
+    needs_gpu_search = single_gpu is not None or function.min_gpu_memory is not None or min_gpus > 1
     mode = "gpu" if needs_gpu_search else "cpu"
     cmd = ["brev", "search", mode, "--json", "--sort", "price"]
-    if function.gpu:
-        cmd += ["--gpu-name", _brev_gpu_name(function.gpu)]
+    if single_gpu:
+        cmd += ["--gpu-name", _brev_gpu_name(single_gpu)]
     if min_gpus > 1:
         cmd += ["--min-gpus", str(min_gpus)]
     if function.min_gpu_memory is not None:

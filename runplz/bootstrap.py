@@ -17,6 +17,9 @@ Environment contract — backends MUST set these:
                      documented in the README as public API
 `RUNPLZ_SCRATCH`     optional fast local scratch directory provisioned when
                      ``@app.function(local_nvme_gb=...)`` is declared (#266)
+`RUNPLZ_GPU`         allocated GPU tier/model (e.g. ``A100``, ``L4``, ``T4``),
+                     populated from the backend or probed via ``nvidia-smi`` (#272)
+`RUNPLZ_GPU_VRAM_GB` total VRAM in GB of the allocated GPU when available (#272)
 `RUNPLZ_ARGS`        JSON list of positional args (optional, default `[]`)
 `RUNPLZ_KWARGS`      JSON dict of keyword args (optional, default `{}`)
 ===================  =====================================================
@@ -59,6 +62,8 @@ __all__ = ["main"]
 import importlib.util
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -95,6 +100,67 @@ def _add_script_dir_to_path(script_path: str) -> None:
     script_dir = str(Path(script_path).resolve().parent)
     if script_dir not in sys.path:
         sys.path.append(script_dir)
+
+
+_GPU_TIER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bB200\b", re.IGNORECASE), "B200"),
+    (re.compile(r"\bH200\b", re.IGNORECASE), "H200"),
+    (re.compile(r"\bH100\b", re.IGNORECASE), "H100"),
+    (re.compile(r"\bA100\b", re.IGNORECASE), "A100"),
+    (re.compile(r"\bL40S\b", re.IGNORECASE), "L40S"),
+    (re.compile(r"\bL40\b", re.IGNORECASE), "L40"),
+    (re.compile(r"\bL4\b", re.IGNORECASE), "L4"),
+    (re.compile(r"\bA10G\b", re.IGNORECASE), "A10G"),
+    (re.compile(r"\bA10\b", re.IGNORECASE), "A10"),
+    (re.compile(r"\bV100\b", re.IGNORECASE), "V100"),
+    (re.compile(r"\bT4\b", re.IGNORECASE), "T4"),
+    (re.compile(r"RTX\s+PRO\s+6000", re.IGNORECASE), "G4"),
+)
+
+
+def _normalize_gpu_name(raw_name: str) -> str:
+    cleaned = raw_name.strip()
+    for pat, label in _GPU_TIER_PATTERNS:
+        if pat.search(cleaned):
+            return label
+    return cleaned
+
+
+def _populate_gpu_env() -> None:
+    """Expose ``RUNPLZ_GPU`` and ``RUNPLZ_GPU_VRAM_GB`` in the worker env (#272).
+
+    Uses ``os.environ.setdefault`` so an explicit value provided by the backend
+    is preserved, while still filling in whichever field is missing via a
+    best-effort ``nvidia-smi`` probe across all backends.
+    """
+    if os.environ.get("RUNPLZ_GPU") and os.environ.get("RUNPLZ_GPU_VRAM_GB"):
+        return
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if res.returncode != 0:
+        return
+    for raw_line in (res.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or "," not in line:
+            continue
+        raw_name, raw_mib = (part.strip() for part in line.split(",", 1))
+        if raw_name:
+            os.environ.setdefault("RUNPLZ_GPU", _normalize_gpu_name(raw_name))
+        try:
+            vram_gb = round(float(raw_mib) / 1024.0, 1)
+            if vram_gb > 0:
+                os.environ.setdefault("RUNPLZ_GPU_VRAM_GB", f"{vram_gb:g}")
+        except ValueError:
+            pass
+        break
 
 
 def main():
@@ -153,6 +219,8 @@ def main():
     raw_scratch = os.environ.get("RUNPLZ_SCRATCH", "").strip()
     if raw_scratch:
         Path(raw_scratch).mkdir(parents=True, exist_ok=True)
+
+    _populate_gpu_env()
 
     # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None

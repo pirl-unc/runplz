@@ -39,7 +39,10 @@ __all__ = [
     "GCP_CPU_SHAPES",
     "GCP_GPUS",
     "AWS_GPUS",
+    "gpu_candidates",
     "resolve_gpu_label",
+    "resolve_gpu_labels",
+    "is_capacity_error",
     "gpu_count",
     "select_machine",
     # Giving the machine back.
@@ -720,29 +723,80 @@ def select_machine(
     )
 
 
-def resolve_gpu_label(function, table: dict) -> Optional[str]:
-    """Pick the GPU label to provision for, honouring min_gpu_memory.
+def gpu_candidates(gpu) -> list[str]:
+    """Normalize a single GPU string or ordered fallback sequence into a list of SKU strings."""
+    if gpu is None:
+        return []
+    if isinstance(gpu, str):
+        cleaned = gpu.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(gpu, (list, tuple)):
+        out: list[str] = []
+        for item in gpu:
+            cleaned = str(item).strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+        return out
+    cleaned = str(gpu).strip()
+    return [cleaned] if cleaned else []
 
-    `gpu=` wins when set. Otherwise `min_gpu_memory` selects the smallest
-    GPU in the table that fits, so `min_gpu_memory=40` doesn't silently
-    land on a T4 that cannot hold the model.
+
+def is_capacity_error(err: str, cloud: str) -> bool:
+    """True when a cloud CLI failure indicates deterministic GPU/capacity exhaustion (#272)."""
+    low = (err or "").lower()
+    if cloud == "gcp":
+        return any(
+            pat in low for pat in ("zone_resource_pool_exhausted", "resource_exhausted", "stockout")
+        )
+    if cloud == "aws":
+        return any(
+            pat in low
+            for pat in ("insufficientinstancecapacity", "instancecapacity", "spotmaxprice")
+        )
+    return False
+
+
+def _resolve_single_gpu_in_table(raw_label: str, table: dict, need_vram) -> Optional[str]:
+    label = raw_label.split(":", 1)[0].rstrip("!").strip()
+    if label in table:
+        return label
+    # Portable aliases like bare "A100" -> "A100-40GB" / "A100-80GB".
+    if label.upper() == "A100":
+        prefer = "A100-80GB" if (need_vram is not None and float(need_vram) > 40) else "A100-40GB"
+        if prefer in table:
+            return prefer
+    for key in table:
+        if key.lower() == label.lower():
+            return key
+    return None
+
+
+def resolve_gpu_labels(function, table: dict) -> list[str]:
+    """Return ordered provider GPU labels matching ``function.gpu`` or ``min_gpu_memory`` (#272).
+
+    For a single explicit string, raises ``CloudCliError`` if it has no mapping.
+    For an ordered fallback list, preserves priority order and skips models not
+    offered by this cloud as long as at least one candidate maps cleanly.
     """
-    if getattr(function, "gpu", None):
-        label = function.gpu
-        # Modal-style "A100-80GB:4" count suffix — the count is carried by
-        # min_gpus, so strip it here.
-        label = label.split(":", 1)[0]
-        if label not in table:
+    raw_gpu = getattr(function, "gpu", None)
+    need_vram = getattr(function, "min_gpu_memory", None)
+    candidates = gpu_candidates(raw_gpu)
+    if candidates:
+        resolved: list[str] = []
+        for cand in candidates:
+            mapped = _resolve_single_gpu_in_table(cand, table, need_vram)
+            if mapped is not None and mapped not in resolved:
+                resolved.append(mapped)
+        if not resolved:
             raise CloudCliError(
-                f"gpu={function.gpu!r} has no mapping for this cloud. "
+                f"gpu={raw_gpu!r} has no mapping for this cloud. "
                 f"Known: {', '.join(sorted(table))}. "
                 f"Pass an explicit machine type to use a shape runplz "
                 f"doesn't know about."
             )
-        return label
-    need_vram = getattr(function, "min_gpu_memory", None)
+        return resolved
     if not need_vram:
-        return None
+        return []
     fitting = sorted(
         (entry.vram_gb, name) for name, entry in table.items() if entry.vram_gb >= need_vram
     )
@@ -751,7 +805,18 @@ def resolve_gpu_label(function, table: dict) -> Optional[str]:
             f"min_gpu_memory={need_vram} GB exceeds every GPU runplz knows "
             f"for this cloud (largest: {max(e.vram_gb for e in table.values())} GB)."
         )
-    return fitting[0][1]
+    return [fitting[0][1]]
+
+
+def resolve_gpu_label(function, table: dict) -> Optional[str]:
+    """Pick the primary GPU label to provision for, honouring min_gpu_memory.
+
+    `gpu=` wins when set. Otherwise `min_gpu_memory` selects the smallest
+    GPU in the table that fits, so `min_gpu_memory=40` doesn't silently
+    land on a T4 that cannot hold the model.
+    """
+    labels = resolve_gpu_labels(function, table)
+    return labels[0] if labels else None
 
 
 def gpu_count(function) -> int:

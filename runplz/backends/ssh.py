@@ -281,9 +281,11 @@ def _check_gpu(nvidia_out: str, function) -> list[str]:
                 f"GB but the largest remote GPU has {best_gb:.1f} GB VRAM."
             )
     if function.gpu is not None and gpus:
-        want = function.gpu.upper().split("-", 1)[0]  # strip "-40GB"
+        from runplz.backends.provisioning import gpu_candidates
+
+        wants = [g.upper().split("-", 1)[0].rstrip("!") for g in gpu_candidates(function.gpu)]
         names = [n.upper() for n, _ in gpus]
-        if not any(want in n for n in names):
+        if wants and not any(w in n for w in wants for n in names):
             warnings.append(
                 f"Function declares gpu={function.gpu!r} but remote GPUs "
                 f"are: {', '.join(n for n, _ in gpus)}."
