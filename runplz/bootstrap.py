@@ -58,7 +58,13 @@ import importlib.util
 import json
 import os
 import sys
+import time
 from pathlib import Path
+
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - non-POSIX
+    _resource = None
 
 
 def _add_script_dir_to_path(script_path: str) -> None:
@@ -144,6 +150,11 @@ def main():
 
     # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None
+    started_mono = time.monotonic()
+    ru_self_before = _resource.getrusage(_resource.RUSAGE_SELF) if _resource is not None else None
+    ru_child_before = (
+        _resource.getrusage(_resource.RUSAGE_CHILDREN) if _resource is not None else None
+    )
     try:
         result = fn.local(*args, **kwargs)
         if result is not None:
@@ -159,6 +170,54 @@ def main():
         user_exc = exc
         raise
     finally:
+        # Record worker resource telemetry before output publication so direct
+        # outputs and metadata-only syncs both carry .runplz/metrics.json (#259).
+        try:
+            raw_out_dir = os.environ.get("RUNPLZ_OUT")
+            metrics_out = Path(raw_out_dir) if raw_out_dir else Path("/out")
+            if raw_out_dir or metrics_out.is_dir():
+                from runplz.metrics import (
+                    probe_gpu_peak_vram_mb,
+                    rusage_maxrss_to_mb,
+                    write_run_metrics,
+                )
+
+                elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
+                metrics_payload: dict[str, object] = {
+                    "elapsed_seconds": elapsed_s,
+                    "backend_state": "succeeded" if user_exc is None else "failed",
+                    "exit_code": 0 if user_exc is None else 1,
+                }
+                if _resource is not None:
+                    ru_self_after = _resource.getrusage(_resource.RUSAGE_SELF)
+                    ru_child_after = _resource.getrusage(_resource.RUSAGE_CHILDREN)
+                    peak_raw = max(ru_self_after.ru_maxrss, ru_child_after.ru_maxrss)
+                    metrics_payload["max_rss_mb"] = rusage_maxrss_to_mb(peak_raw)
+                    if ru_self_before is not None and ru_child_before is not None:
+                        cpu_user = max(
+                            0.0,
+                            (ru_self_after.ru_utime - ru_self_before.ru_utime)
+                            + (ru_child_after.ru_utime - ru_child_before.ru_utime),
+                        )
+                        cpu_sys = max(
+                            0.0,
+                            (ru_self_after.ru_stime - ru_self_before.ru_stime)
+                            + (ru_child_after.ru_stime - ru_child_before.ru_stime),
+                        )
+                        metrics_payload["cpu_user_seconds"] = round(cpu_user, 3)
+                        metrics_payload["cpu_system_seconds"] = round(cpu_sys, 3)
+                        metrics_payload["cpu_total_seconds"] = round(cpu_user + cpu_sys, 3)
+                peak_vram = probe_gpu_peak_vram_mb()
+                if peak_vram is not None:
+                    metrics_payload["peak_vram_mb"] = peak_vram
+                write_run_metrics(metrics_out, metrics_payload)
+        except Exception as metrics_exc:
+            print(
+                f"[runplz] failed to write worker metrics: {metrics_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
         delivery_exc: Exception | None = None
         if stage_ctx is not None and stage_ctx.publish_targets:
             try:

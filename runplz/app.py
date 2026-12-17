@@ -65,10 +65,17 @@ class ShardResult:
     value: Any = None
     error: Optional[BaseException] = None
     attempts: int = 1
+    metrics: Optional[dict[str, Any]] = None
 
     @property
     def ok(self) -> bool:
         return self.error is None
+
+    def metrics_summary(self) -> Optional[str]:
+        """Return a compact one-line summary of this shard's resource metrics (#259)."""
+        from runplz.metrics import format_metrics_summary
+
+        return format_metrics_summary(self.metrics)
 
 
 class MapError(RuntimeError):
@@ -445,6 +452,8 @@ class Function:
         )
 
         def _run_one(spec: tuple[int, tuple, dict, str, Path]) -> ShardResult:
+            from runplz.metrics import read_receipt_metrics
+
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
             last_exc: Optional[BaseException] = None
             for attempt in range(1, retries + 2):
@@ -461,6 +470,7 @@ class Function:
                         dict(kw),
                         outputs_dir_override=shard_out_rel,
                         backend_kwargs_override=fanout_kwargs,
+                        _attempt=attempt,
                     )
                     return ShardResult(
                         index=idx,
@@ -469,6 +479,7 @@ class Function:
                         outputs_dir=shard_out_abs,
                         value=val,
                         attempts=attempt,
+                        metrics=read_receipt_metrics(shard_out_abs),
                     )
                 except Exception as exc:
                     last_exc = exc
@@ -481,6 +492,7 @@ class Function:
                         outputs_dir=shard_out_abs,
                         error=exc,
                         attempts=attempt,
+                        metrics=read_receipt_metrics(shard_out_abs),
                     )
             return ShardResult(
                 index=idx,
@@ -489,6 +501,7 @@ class Function:
                 outputs_dir=shard_out_abs,
                 error=last_exc,
                 attempts=retries + 1,
+                metrics=read_receipt_metrics(shard_out_abs),
             )
 
         if workers == 1:
@@ -888,10 +901,18 @@ class App:
         *,
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
+        _attempt: int = 1,
     ):
+        from runplz.metrics import (
+            clear_run_metrics,
+            merge_metrics,
+            read_receipt_metrics,
+            read_run_metrics,
+            update_receipt_metrics,
+        )
         from runplz.storage.runtime import clear_rpc_result, read_rpc_result
 
-        module, _ = self._validate_dispatch_target(function)
+        module, repo_root = self._validate_dispatch_target(function)
         call_kwargs = (
             dict(backend_kwargs_override)
             if backend_kwargs_override is not None
@@ -900,15 +921,61 @@ class App:
         if outputs_dir_override is not None:
             call_kwargs["outputs_dir"] = outputs_dir_override
         outputs_dir = call_kwargs.get("outputs_dir", "out")
+        resolved_out = (repo_root / outputs_dir).resolve()
         detached = self._is_detached_dispatch(call_kwargs, function)
+        active_cfg = (
+            resolve_backend_config(self, self._backend, function)
+            if self._backend in BACKEND_CONFIG_TYPES
+            else None
+        )
+        dry_run = bool(getattr(active_cfg, "dry_run", False))
         if not detached:
             clear_rpc_result(outputs_dir)
-        ret = module.run(self, function, args, kwargs, **call_kwargs)
+            clear_run_metrics(outputs_dir)
+            if resolved_out != Path(outputs_dir).resolve():
+                clear_rpc_result(resolved_out)
+                clear_run_metrics(resolved_out)
+
+        started_mono = time.monotonic()
+        run_exc: Optional[BaseException] = None
+        try:
+            ret = module.run(self, function, args, kwargs, **call_kwargs)
+        except BaseException as exc:
+            run_exc = exc
+            raise
+        finally:
+            if not detached and not dry_run:
+                elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
+                target_out = resolved_out if resolved_out.is_dir() else Path(outputs_dir).resolve()
+                if target_out.is_dir():
+                    worker_metrics = read_run_metrics(target_out)
+                    backend_metrics = read_receipt_metrics(target_out)
+                    fallback = {
+                        "elapsed_seconds": elapsed_s,
+                        "backend_state": "succeeded" if run_exc is None else "failed",
+                    }
+                    merged = merge_metrics(
+                        fallback,
+                        worker_metrics,
+                        backend_metrics,
+                        {"attempts": _attempt},
+                    )
+                    update_receipt_metrics(
+                        target_out,
+                        merged,
+                        backend=self._backend,
+                        function=function.name,
+                    )
+
         if ret is not None:
             return ret
         found, decoded = read_rpc_result(outputs_dir)
         if found:
             return decoded
+        if resolved_out != Path(outputs_dir).resolve():
+            found, decoded = read_rpc_result(resolved_out)
+            if found:
+                return decoded
         return None
 
 

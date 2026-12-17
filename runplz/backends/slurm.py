@@ -19,6 +19,8 @@ __all__ = [
     "collect",
     "render_sbatch_script",
     "parse_squeue_rows",
+    "parse_sacct_output",
+    "SlurmAccountingResult",
     "format_slurm_time",
     "resolve_gres",
     "resolve_partition_and_qos",
@@ -41,6 +43,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
@@ -57,6 +60,13 @@ from runplz.config import (
     resolve_backend_config,
 )
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
+from runplz.metrics import (
+    format_metrics_summary,
+    merge_metrics,
+    parse_slurm_duration_seconds,
+    parse_slurm_size_mb,
+    read_run_metrics,
+)
 from runplz.storage.collection import (
     CollectionEntry,
     build_collection_filter,
@@ -569,30 +579,182 @@ def _query_squeue_state(
     return line[0].strip().upper() if line and line[0].strip() else None
 
 
+_SACCT_FIELDS = "JobID,State,ExitCode,ElapsedRaw,MaxRSS,TotalCPU,AllocCPUS,ReqMem,NodeList"
+
+
+@dataclass(frozen=True)
+class SlurmAccountingResult:
+    """Structured telemetry parsed from multi-step Slurm ``sacct`` output (#259)."""
+
+    state: str = "UNKNOWN"
+    exit_code: int = 0
+    elapsed_seconds: Optional[float] = None
+    max_rss_mb: Optional[float] = None
+    cpu_total_seconds: Optional[float] = None
+    alloc_cpus: Optional[int] = None
+    req_mem: Optional[str] = None
+    node: Optional[str] = None
+
+    def to_metrics(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "slurm_state": self.state,
+            "backend_state": self.state,
+            "exit_code": self.exit_code,
+        }
+        if self.elapsed_seconds is not None:
+            payload["elapsed_seconds"] = self.elapsed_seconds
+        if self.max_rss_mb is not None:
+            payload["max_rss_mb"] = self.max_rss_mb
+        if self.cpu_total_seconds is not None:
+            payload["cpu_total_seconds"] = self.cpu_total_seconds
+        if self.alloc_cpus is not None:
+            payload["alloc_cpus"] = self.alloc_cpus
+        if self.req_mem:
+            payload["req_mem"] = self.req_mem
+        if self.node:
+            payload["node"] = self.node
+        return merge_metrics(payload)
+
+
+def _parse_sacct_exit_code(raw: str) -> int:
+    text = (raw or "").strip()
+    if ":" not in text:
+        return 0
+    try:
+        return int(text.split(":", 1)[0])
+    except ValueError:
+        return 1
+
+
+def parse_sacct_output(stdout: str, *, job_id: Optional[str] = None) -> SlurmAccountingResult:
+    """Parse multi-step ``sacct -n -P -o JobID,State,ExitCode,ElapsedRaw,MaxRSS,...`` output.
+
+    Also accepts legacy 2-column ``State|ExitCode`` rows for compatibility.
+    Aggregates ``MaxRSS`` as the maximum across all job steps (e.g. ``.batch``,
+    ``.0``) while taking the parent allocation row's state, exit code, elapsed
+    walltime, requested memory, CPU allocation, and node list. If a sub-step
+    was killed with ``OUT_OF_MEMORY`` while the parent reports ``FAILED``,
+    preserves ``OUT_OF_MEMORY`` as the effective state.
+    """
+    raw_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return SlurmAccountingResult()
+
+    first_parts = raw_lines[0].split("|")
+    # Legacy 2-column State|ExitCode format (e.g. older mocks or simplified output).
+    if len(first_parts) < 3:
+        state = first_parts[0].strip().split()[0].upper() if first_parts[0].strip() else "UNKNOWN"
+        exit_code = _parse_sacct_exit_code(first_parts[1]) if len(first_parts) > 1 else 0
+        return SlurmAccountingResult(state=state, exit_code=exit_code)
+
+    parent_row: Optional[list[str]] = None
+    all_rows: list[list[str]] = []
+    for ln in raw_lines:
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) < 3:
+            continue
+        all_rows.append(parts)
+        row_job_id = parts[0]
+        if parent_row is None:
+            if job_id is not None and row_job_id == str(job_id):
+                parent_row = parts
+            elif job_id is None and "." not in row_job_id:
+                parent_row = parts
+
+    if not all_rows:
+        return SlurmAccountingResult()
+    if parent_row is None:
+        # Prefer first non-step row if present, else first row.
+        parent_row = next((r for r in all_rows if "." not in r[0]), all_rows[0])
+
+    state_tok = (
+        parent_row[1].split()[0].upper() if len(parent_row) > 1 and parent_row[1] else "UNKNOWN"
+    )
+    exit_code = _parse_sacct_exit_code(parent_row[2]) if len(parent_row) > 2 else 0
+
+    elapsed_seconds: Optional[float] = None
+    if len(parent_row) > 3 and parent_row[3]:
+        elapsed_seconds = parse_slurm_duration_seconds(parent_row[3])
+
+    cpu_total_seconds: Optional[float] = None
+    if len(parent_row) > 5 and parent_row[5]:
+        cpu_total_seconds = parse_slurm_duration_seconds(parent_row[5])
+
+    alloc_cpus: Optional[int] = None
+    if len(parent_row) > 6 and parent_row[6]:
+        try:
+            alloc_cpus = int(parent_row[6])
+        except ValueError:
+            alloc_cpus = None
+
+    req_mem = parent_row[7] if len(parent_row) > 7 and parent_row[7] else None
+    node = parent_row[8] if len(parent_row) > 8 and parent_row[8] else None
+
+    # MaxRSS lives on step rows (.batch, .0, ...); take the maximum across all rows.
+    max_rss_vals: list[float] = []
+    step_oom = False
+    for row in all_rows:
+        if len(row) > 1 and row[1]:
+            row_state = row[1].split()[0].upper()
+            if row_state == "OUT_OF_MEMORY":
+                step_oom = True
+        if len(row) > 4 and row[4]:
+            mb = parse_slurm_size_mb(row[4])
+            if mb is not None:
+                max_rss_vals.append(mb)
+        if cpu_total_seconds is None and len(row) > 5 and row[5]:
+            cpu_total_seconds = parse_slurm_duration_seconds(row[5])
+
+    if step_oom and state_tok in ("FAILED", "UNKNOWN", "CANCELLED"):
+        state_tok = "OUT_OF_MEMORY"
+
+    max_rss_mb = max(max_rss_vals) if max_rss_vals else None
+    return SlurmAccountingResult(
+        state=state_tok,
+        exit_code=exit_code,
+        elapsed_seconds=elapsed_seconds,
+        max_rss_mb=max_rss_mb,
+        cpu_total_seconds=cpu_total_seconds,
+        alloc_cpus=alloc_cpus,
+        req_mem=req_mem,
+        node=node,
+    )
+
+
+def _query_sacct_accounting(
+    job_id: str,
+    *,
+    host: Optional[str],
+    ssh_opts: SshOptions,
+    settle_delay_s: float = 0.0,
+) -> SlurmAccountingResult:
+    """Query multi-step Slurm ``sacct`` telemetry for ``job_id``."""
+    attempts = 3 if settle_delay_s > 0 else 1
+    result = SlurmAccountingResult()
+    for idx in range(attempts):
+        r = _exec_cluster(
+            ["sacct", "-j", job_id, "-n", "-P", "-o", _SACCT_FIELDS],
+            host=host,
+            ssh_opts=ssh_opts,
+            check=False,
+        )
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return SlurmAccountingResult()
+        result = parse_sacct_output(r.stdout, job_id=job_id)
+        if result.state not in _ACTIVE_SQUEUE_STATES or idx == attempts - 1:
+            return result
+        time.sleep(settle_delay_s)
+    return result
+
+
 def _query_sacct_result(
     job_id: str,
     *,
     host: Optional[str],
     ssh_opts: SshOptions,
 ) -> tuple[str, int]:
-    r = _exec_cluster(
-        ["sacct", "-j", job_id, "-n", "-X", "-P", "-o", "State,ExitCode"],
-        host=host,
-        ssh_opts=ssh_opts,
-        check=False,
-    )
-    if r.returncode != 0 or not (r.stdout or "").strip():
-        return "UNKNOWN", 0
-    first = r.stdout.strip().splitlines()[0]
-    parts = first.split("|")
-    state = parts[0].strip().split()[0].upper() if parts else "UNKNOWN"
-    exit_code = 0
-    if len(parts) > 1 and ":" in parts[1]:
-        try:
-            exit_code = int(parts[1].split(":", 1)[0])
-        except ValueError:
-            exit_code = 1
-    return state, exit_code
+    acct = _query_sacct_accounting(job_id, host=host, ssh_opts=ssh_opts)
+    return acct.state, acct.exit_code
 
 
 def _sync_outputs_back(
@@ -874,9 +1036,13 @@ def run(
         sys.stdout.write(chunk)
         sys.stdout.flush()
 
-    final_state, exit_code = _query_sacct_result(
-        slurm_job_id, host=effective_host, ssh_opts=ssh_opts
+    acct = _query_sacct_accounting(
+        slurm_job_id,
+        host=effective_host,
+        ssh_opts=ssh_opts,
+        settle_delay_s=min(0.5, float(config.poll_interval_s)),
     )
+    final_state, exit_code = acct.state, acct.exit_code
     _sync_outputs_back(
         remote_out,
         out_path,
@@ -884,7 +1050,12 @@ def run(
         ssh_opts=ssh_opts,
         metadata_only=metadata_only,
     )
-    # Re-persist receipt in case rsync didn't contain run.json (we wrote run.json locally).
+    bootstrap_metrics = read_run_metrics(out_path)
+    merged_metrics = merge_metrics(bootstrap_metrics, acct.to_metrics())
+    receipt["slurm_state"] = final_state
+    receipt["exit_code"] = exit_code
+    receipt["metrics"] = merged_metrics
+    # Re-persist receipt with finalized sacct + bootstrap telemetry on both success and failure.
     _write_receipt(out_path, receipt)
 
     if final_state not in ("COMPLETED", "UNKNOWN") or exit_code != 0:
@@ -954,8 +1125,18 @@ def status(outputs_dir: Path) -> int:
     if qstate is not None:
         print(f"slurm job {job_id} ({receipt.get('run_id')}): {qstate}")
         return 0
-    final_state, exit_code = _query_sacct_result(job_id, host=host, ssh_opts=ssh_opts)
+    acct = _query_sacct_accounting(job_id, host=host, ssh_opts=ssh_opts)
+    final_state, exit_code = acct.state, acct.exit_code
     print(f"slurm job {job_id} ({receipt.get('run_id')}): {final_state} (exit={exit_code})")
+    existing_metrics = (
+        receipt.get("metrics") if isinstance(receipt.get("metrics"), Mapping) else None
+    )
+    merged_metrics = merge_metrics(
+        existing_metrics, read_run_metrics(outputs_dir), acct.to_metrics()
+    )
+    summary = format_metrics_summary(merged_metrics)
+    if summary:
+        print(f"metrics: {summary}")
     return 0
 
 
