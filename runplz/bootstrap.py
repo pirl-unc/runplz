@@ -20,6 +20,12 @@ Environment contract — backends MUST set these:
 `RUNPLZ_GPU`         allocated GPU tier/model (e.g. ``A100``, ``L4``, ``T4``),
                      populated from the backend or probed via ``nvidia-smi`` (#272)
 `RUNPLZ_GPU_VRAM_GB` total VRAM in GB of the allocated GPU when available (#272)
+`RUNPLZ_ATTEMPT`     1-based attempt number across ``Retries(...)`` (#274)
+`RUNPLZ_MAX_ATTEMPTS` total attempts configured for this invocation (#274)
+`RUNPLZ_PREV_FAILURE` failure class of the previous attempt (``preempted``,
+                     ``oom``, ``timeout``, ``error``) when ``attempt > 1`` (#274)
+`RUNPLZ_CHECKPOINT_DIR` persistent checkpoint directory synced to/from
+                     ``Retries(checkpoint_uri=...)`` across retries (#274)
 `RUNPLZ_ARGS`        JSON list of positional args (optional, default `[]`)
 `RUNPLZ_KWARGS`      JSON dict of keyword args (optional, default `{}`)
 ===================  =====================================================
@@ -63,8 +69,10 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -222,6 +230,88 @@ def main():
 
     _populate_gpu_env()
 
+    os.environ.setdefault("RUNPLZ_ATTEMPT", "1")
+    os.environ.setdefault("RUNPLZ_MAX_ATTEMPTS", "1")
+
+    raw_out_for_sync = os.environ.get("RUNPLZ_OUT")
+    sync_out_path = Path(raw_out_for_sync) if raw_out_for_sync else Path("/out")
+    active_syncers: list[object] = []
+
+    raw_ckpt_ref = os.environ.get("RUNPLZ_CHECKPOINT_REF", "").strip()
+    raw_ckpt_uri = os.environ.get("RUNPLZ_CHECKPOINT_URI", "").strip()
+    if raw_ckpt_ref or raw_ckpt_uri:
+        from runplz.storage.runtime import PeriodicDirSyncer, sync_dir_from_uri
+        from runplz.storage.types import StorageRef
+
+        ckpt_target: object = (
+            StorageRef.from_dict(json.loads(raw_ckpt_ref)) if raw_ckpt_ref else raw_ckpt_uri
+        )
+        raw_ckpt_dir = os.environ.get("RUNPLZ_CHECKPOINT_DIR", "").strip()
+        ckpt_dir = Path(raw_ckpt_dir) if raw_ckpt_dir else (sync_out_path / "checkpoints")
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["RUNPLZ_CHECKPOINT_DIR"] = str(ckpt_dir)
+        try:
+            restored = sync_dir_from_uri(ckpt_target, ckpt_dir)
+            if restored:
+                print(
+                    f"[runplz] restored {restored} checkpoint file(s) into {ckpt_dir}",
+                    flush=True,
+                )
+        except Exception as ckpt_exc:
+            print(
+                f"[runplz] warning: checkpoint pre-stage failed: {ckpt_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        ckpt_interval = float(os.environ.get("RUNPLZ_CHECKPOINT_INTERVAL", "300") or 0)
+        ckpt_syncer = PeriodicDirSyncer(
+            ckpt_dir,
+            ckpt_target,
+            interval_s=ckpt_interval,
+            label="checkpoint",
+        )
+        ckpt_syncer.start()
+        active_syncers.append(ckpt_syncer)
+
+    raw_sync_ref = os.environ.get("RUNPLZ_SYNC_OUTPUTS_REF", "").strip()
+    raw_sync_uri = os.environ.get("RUNPLZ_SYNC_OUTPUTS_URI", "").strip()
+    if raw_sync_ref or raw_sync_uri:
+        from runplz.storage.runtime import PeriodicDirSyncer
+        from runplz.storage.types import StorageRef
+
+        sync_target: object = (
+            StorageRef.from_dict(json.loads(raw_sync_ref)) if raw_sync_ref else raw_sync_uri
+        )
+        sync_interval = float(os.environ.get("RUNPLZ_SYNC_OUTPUTS_INTERVAL", "300") or 0)
+        raw_patterns = os.environ.get("RUNPLZ_SYNC_OUTPUTS_PATTERNS", "").strip()
+        patterns = tuple(json.loads(raw_patterns)) if raw_patterns else ()
+        sync_out_path.mkdir(parents=True, exist_ok=True)
+        out_syncer = PeriodicDirSyncer(
+            sync_out_path,
+            sync_target,
+            interval_s=sync_interval,
+            include=patterns,
+            label="outputs",
+        )
+        out_syncer.start()
+        active_syncers.append(out_syncer)
+
+    prev_sigterm = None
+    installed_sigterm = False
+    if active_syncers and threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _flush_on_sigterm(signum, frame):
+            for syncer in active_syncers:
+                getattr(syncer, "flush")()
+            if callable(prev_sigterm):
+                prev_sigterm(signum, frame)
+            else:
+                raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _flush_on_sigterm)
+        installed_sigterm = True
+
     # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None
     started_mono = time.monotonic()
@@ -244,6 +334,14 @@ def main():
         user_exc = exc
         raise
     finally:
+        if installed_sigterm and prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
+        for syncer in active_syncers:
+            getattr(syncer, "stop")()
+
         # Record worker resource telemetry before output publication so direct
         # outputs and metadata-only syncs both carry .runplz/metrics.json (#259).
         try:

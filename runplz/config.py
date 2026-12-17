@@ -423,6 +423,9 @@ class ColabConfig:
     mount_drive: bool = False
     drive_mount_point: str = "/content/drive"
     fuse_mode: str = "auto"
+    sync_outputs_interval: Optional[int] = None
+    sync_outputs_uri: Optional[str] = None
+    sync_outputs_patterns: tuple = ()
     detach: bool = False
     dry_run: bool = False
 
@@ -483,6 +486,33 @@ class ColabConfig:
                 f"ColabConfig.fuse_mode must be one of {_VALID_COLAB_FUSE_MODES}; "
                 f"got {self.fuse_mode!r}."
             )
+        if self.sync_outputs_interval is not None and (
+            isinstance(self.sync_outputs_interval, bool)
+            or not isinstance(self.sync_outputs_interval, int)
+            or self.sync_outputs_interval <= 0
+        ):
+            raise ValueError(
+                "ColabConfig.sync_outputs_interval must be a positive int (seconds) or None; "
+                f"got {self.sync_outputs_interval!r}."
+            )
+        if self.sync_outputs_uri is not None and (
+            not isinstance(self.sync_outputs_uri, str) or not self.sync_outputs_uri.strip()
+        ):
+            raise ValueError(
+                "ColabConfig.sync_outputs_uri must be a non-empty URI/path string or None; "
+                f"got {self.sync_outputs_uri!r}."
+            )
+        if not isinstance(self.sync_outputs_patterns, tuple):
+            raise ValueError(
+                "ColabConfig.sync_outputs_patterns must be a tuple of glob patterns; "
+                f"got {type(self.sync_outputs_patterns).__name__}."
+            )
+        for pat in self.sync_outputs_patterns:
+            if not isinstance(pat, str) or not pat.strip():
+                raise ValueError(
+                    f"ColabConfig.sync_outputs_patterns entries must be non-empty strings; "
+                    f"got {pat!r}."
+                )
         if not isinstance(self.detach, bool):
             raise ValueError("ColabConfig.detach must be a bool.")
         if not isinstance(self.dry_run, bool):

@@ -111,7 +111,10 @@ Provisions an ephemeral EC2 instance via `aws ec2 run-instances` with `--client-
 
 ## `ColabConfig`
 
-Runs on Google Colab CPU / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`v5e1`, `v6e1`) runtimes via `google-colab-cli`. Supports `auth="oauth2"|"adc"`, `high_mem`, `tpu`, `mount_drive`, `fuse_mode="auto"|"mount"|"stage"`, `on_finish="stop"|"leave"`, `detach=True` (with `status` / `tail` / `kill` / `collect`), and `dry_run`.
+Runs on Google Colab CPU / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`v5e1`, `v6e1`) runtimes via `google-colab-cli`. Supports `auth="oauth2"|"adc"`, `high_mem`, `tpu`, `mount_drive`, `fuse_mode="auto"|"mount"|"stage"`, `on_finish="stop"|"leave"`, `detach=True`, and `dry_run`.
+
+- **Post-disconnect attach/collect:** `.runplz/run.json` is written immediately after `colab new` for both foreground and `--detach` runs, so `runplz status`, `runplz tail`/`logs -f`, `runplz kill`, and `runplz collect` can re-attach even if the local driver disconnects mid-run.
+- **Periodic live `RUNPLZ_OUT` sync:** set `sync_outputs_interval=300` (with optional `sync_outputs_patterns=("*.jsonl", "latest.pt")`) to pull periodic snapshots into local `--outputs-dir`, or add `sync_outputs_uri="r2://bucket/out"` / `"drive://MyDrive/out"` to push incrementally directly from the Colab VM (including on `SIGTERM`).
 
 ## `CloudflareConfig`
 

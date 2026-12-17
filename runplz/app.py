@@ -57,7 +57,7 @@ from runplz.config import (
     resolve_backend_config,
     validate_backend_config_overrides,
 )
-from runplz.errors import JobTimeoutError, OutOfMemoryError
+from runplz.errors import JobTimeoutError, OutOfMemoryError, PreemptedError
 from runplz.image import Image
 
 _DEFAULT_MAP_MAX_CONCURRENCY = 32
@@ -84,6 +84,9 @@ class Retries:
     memory_multiplier: float = 2.0
     max_memory: Optional[float] = None
     timeout_multiplier: float = 1.5
+    checkpoint_uri: Optional[Any] = None
+    checkpoint_interval: float = 300.0
+    checkpoint_dir: Optional[str] = None
 
     def __post_init__(self) -> None:
         if (
@@ -141,6 +144,36 @@ class Retries:
             raise ValueError(
                 f"Retries(on=...) must be a non-empty tuple of exception classes; got {self.on!r}."
             )
+        if self.checkpoint_uri is not None:
+            from runplz.storage.types import StorageRef
+
+            if isinstance(self.checkpoint_uri, str):
+                if not self.checkpoint_uri.strip():
+                    raise ValueError(
+                        "Retries(checkpoint_uri=...) must be a non-empty URI string, "
+                        "StorageRef, or None."
+                    )
+            elif not isinstance(self.checkpoint_uri, StorageRef):
+                raise ValueError(
+                    "Retries(checkpoint_uri=...) must be a non-empty URI string, "
+                    f"StorageRef, or None; got {self.checkpoint_uri!r}."
+                )
+        if (
+            isinstance(self.checkpoint_interval, bool)
+            or not isinstance(self.checkpoint_interval, (int, float))
+            or self.checkpoint_interval < 0
+        ):
+            raise ValueError(
+                "Retries(checkpoint_interval=...) must be a non-negative number (seconds); "
+                f"got {self.checkpoint_interval!r}."
+            )
+        if self.checkpoint_dir is not None and (
+            not isinstance(self.checkpoint_dir, str) or not self.checkpoint_dir.strip()
+        ):
+            raise ValueError(
+                "Retries(checkpoint_dir=...) must be a non-empty path string or None; "
+                f"got {self.checkpoint_dir!r}."
+            )
 
     def exception_types(self) -> tuple[type[BaseException], ...]:
         if self.on is not None:
@@ -148,6 +181,17 @@ class Retries:
         from runplz.storage.errors import StorageTransientError
 
         return (RuntimeError, OSError, StorageTransientError)
+
+
+def _failure_kind(exc: BaseException) -> str:
+    """Map an exception to the worker-facing ``RUNPLZ_PREV_FAILURE`` token (#274)."""
+    if isinstance(exc, PreemptedError):
+        return "preempted"
+    if isinstance(exc, OutOfMemoryError):
+        return "oom"
+    if isinstance(exc, JobTimeoutError):
+        return "timeout"
+    return "error"
 
 
 def _coerce_retries(
@@ -574,6 +618,34 @@ class Function:
         # PreemptedError and ordinary retriable failures retry without inflating resources.
         return current_fn
 
+    def _with_attempt_env(
+        self,
+        fn: "Function",
+        *,
+        attempt: int,
+        policy: Retries,
+        prev_failure: Optional[str] = None,
+    ) -> "Function":
+        """Return a non-mutating clone carrying attempt & checkpoint env vars (#274)."""
+        extra: dict[str, Any] = {
+            "RUNPLZ_ATTEMPT": str(attempt),
+            "RUNPLZ_MAX_ATTEMPTS": str(policy.max_retries + 1),
+        }
+        if prev_failure:
+            extra["RUNPLZ_PREV_FAILURE"] = prev_failure
+        if policy.checkpoint_uri is not None:
+            from runplz.storage.runtime import ENV_CHECKPOINT_REF, coerce_sync_ref
+
+            ref = coerce_sync_ref(policy.checkpoint_uri)
+            extra["RUNPLZ_CHECKPOINT_URI"] = ref.uri
+            extra[ENV_CHECKPOINT_REF] = json.dumps(ref.to_dict())
+            extra["RUNPLZ_CHECKPOINT_INTERVAL"] = f"{float(policy.checkpoint_interval):g}"
+            if policy.checkpoint_dir:
+                extra["RUNPLZ_CHECKPOINT_DIR"] = policy.checkpoint_dir
+        merged_env = dict(fn.env)
+        merged_env.update(extra)
+        return fn.with_options(env=merged_env, retries=policy)
+
     def _execute_with_retries(
         self,
         pos: list[Any],
@@ -585,9 +657,10 @@ class Function:
         clean_dir_on_retry: Optional[Path] = None,
         on_attempt: Optional[Callable[[int], None]] = None,
     ) -> tuple[Any, int]:
-        """Run one dispatch with retry backoff and typed resource escalation (#257)."""
+        """Run one dispatch with retry backoff and typed resource escalation (#257, #274)."""
         retry_types = policy.exception_types()
         attempt_fn: Function = self
+        prev_failure: Optional[str] = None
         for attempt in range(1, policy.max_retries + 2):
             if on_attempt is not None:
                 on_attempt(attempt)
@@ -597,9 +670,15 @@ class Function:
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
+            dispatch_fn = self._with_attempt_env(
+                attempt_fn,
+                attempt=attempt,
+                policy=policy,
+                prev_failure=prev_failure,
+            )
             try:
                 val = self.app._dispatch(
-                    attempt_fn,
+                    dispatch_fn,
                     list(pos),
                     dict(kw),
                     outputs_dir_override=outputs_dir_override,
@@ -609,6 +688,7 @@ class Function:
                 return val, attempt
             except Exception as exc:
                 if isinstance(exc, retry_types) and attempt <= policy.max_retries:
+                    prev_failure = _failure_kind(exc)
                     next_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                     resource_note = ""
                     if next_fn.min_memory != attempt_fn.min_memory:
@@ -661,7 +741,12 @@ class Function:
         if policy.max_retries == 0 or self.app._is_detached_dispatch(
             self.app._backend_kwargs, self
         ):
-            return self.app._dispatch(self, list(args), user_kwargs)
+            target_fn = (
+                self._with_attempt_env(self, attempt=1, policy=policy)
+                if policy.checkpoint_uri is not None
+                else self
+            )
+            return self.app._dispatch(target_fn, list(args), user_kwargs)
         val, _ = self._execute_with_retries(list(args), user_kwargs, policy=policy)
         return val
 
