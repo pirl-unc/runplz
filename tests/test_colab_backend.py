@@ -147,7 +147,7 @@ def test_gpu_flag_for_maps_colab_accelerators(gpu, min_gpu_memory, expected):
 
 def test_gpu_flag_for_rejects_multi_gpu_unknown_and_excess_vram():
     with pytest.raises(ValueError, match="at most 1 GPU"):
-        colab.gpu_flag_for("H100", None, num_gpus=2)
+        colab.gpu_flag_for("H100", None, min_gpus=2)
     with pytest.raises(ValueError, match="not supported on Google Colab"):
         colab.gpu_flag_for("H200", None)
     with pytest.raises(ValueError, match="exceeds the largest Google Colab GPU"):

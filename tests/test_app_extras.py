@@ -304,27 +304,13 @@ def test_repo_root_rejects_a_file(tmp_path):
         app.repo_root = repo / "job.py"
 
 
-def test_legacy_entrypoint_attribute_still_installs_a_driver(tmp_path):
-    """`app._entrypoint = fn` was the pre-3.20 programmatic path.
-
-    Without the alias the assignment lands on a fresh attribute, `entrypoint`
-    stays None, and the CLI synthesizes a default from the single
-    @app.function and dispatches *that* — a different job, silently.
-    """
-    import warnings
-
-    app, _ = _app_with_fn(tmp_path)
-
-    def driver():
-        pass
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        app._entrypoint = driver
-
-    assert app.entrypoint is driver
-    assert app._entrypoint is driver
-    assert caught and issubclass(caught[0].category, DeprecationWarning)
+def test_v5_removed_legacy_app_underscore_properties(tmp_path):
+    """5.0 removed the 3.20-deprecated App._entrypoint and App._repo_root properties."""
+    app, repo = _app_with_fn(tmp_path)
+    assert not hasattr(type(app), "_entrypoint")
+    assert not hasattr(type(app), "_repo_root")
+    app.repo_root = repo
+    assert app.repo_root == repo
 
 
 def test_dispatch_rejects_a_repo_root_that_does_not_contain_the_script(tmp_path):
@@ -343,24 +329,6 @@ def test_dispatch_rejects_a_repo_root_that_does_not_contain_the_script(tmp_path)
     fn = next(iter(app.functions.values()))
     with pytest.raises(ValueError, match="does not contain"):
         app._dispatch(fn, [], {})
-
-
-def test_legacy_repo_root_attribute_validates_like_the_new_one(tmp_path):
-    """`app._repo_root = X` used to write the field and skip every check."""
-    import warnings
-
-    app, repo = _app_with_fn(tmp_path)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        app._repo_root = repo
-    assert app.repo_root == repo
-    assert caught and issubclass(caught[0].category, DeprecationWarning)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with pytest.raises(ValueError, match="existing directory"):
-            app._repo_root = "/definitely/not/here"
 
 
 def test_bind_without_functions_is_fine_when_repo_root_is_supplied(tmp_path):

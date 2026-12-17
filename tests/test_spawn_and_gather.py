@@ -17,6 +17,7 @@ from runplz import (
     Image,
     OutOfMemoryError,
     RemoteFuture,
+    Retries,
     SlurmConfig,
     gather,
 )
@@ -226,10 +227,7 @@ def test_spawn_with_retries_and_oom_memory_escalation(tmp_path: Path, monkeypatc
     @app.function(
         image=img,
         min_memory=16,
-        max_memory=64,
-        retries=2,
-        retry_delay=0,
-        retry_memory_multiplier=2.0,
+        retries=Retries(2, delay=0, memory_multiplier=2.0, max_memory=64),
     )
     def heavy(name: str):
         return name
@@ -269,7 +267,7 @@ def test_spawn_respects_user_parameter_names_and_detached_mode(tmp_path: Path, m
     app = App("params-spawn", slurm_config=SlurmConfig(detach=True))
     img = Image.from_registry("python:3.11-slim")
 
-    @app.function(image=img, retries=2, retry_delay=0)
+    @app.function(image=img, retries=Retries(2, delay=0))
     def custom_fn(retries: int, outputs_subdir: str):
         return {"retries": retries, "outputs_subdir": outputs_subdir}
 

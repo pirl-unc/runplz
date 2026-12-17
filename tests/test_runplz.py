@@ -220,7 +220,7 @@ def _fn_with(
     min_memory=None,
     min_gpu_memory=None,
     min_disk=None,
-    num_gpus=1,
+    min_gpus=1,
 ):
     return types.SimpleNamespace(
         gpu=gpu,
@@ -228,7 +228,7 @@ def _fn_with(
         min_memory=min_memory,
         min_gpu_memory=min_gpu_memory,
         min_disk=min_disk,
-        num_gpus=num_gpus,
+        min_gpus=min_gpus,
     )
 
 
@@ -255,15 +255,15 @@ def test_pick_instance_type_builds_correct_search_cmd():
     assert "--min-disk" in cmd and "100" in cmd
 
 
-def test_pick_instance_type_threads_num_gpus_through():
-    """3.6: Function.num_gpus > 1 maps to `brev search --min-gpus N`."""
+def test_pick_instance_type_threads_min_gpus_through():
+    """Function.min_gpus > 1 maps to `brev search --min-gpus N`."""
     captured = {}
 
     def fake_run(cmd, *a, **kw):
         captured["cmd"] = cmd
         return mock.Mock(returncode=0, stdout=json.dumps([{"type": "a100-x4"}]))
 
-    fn = _fn_with(gpu="A100", num_gpus=4)
+    fn = _fn_with(gpu="A100", min_gpus=4)
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
         _pick_instance_type(fn)
     cmd = captured["cmd"]
@@ -271,14 +271,14 @@ def test_pick_instance_type_threads_num_gpus_through():
 
 
 def test_pick_instance_type_omits_min_gpus_when_only_one():
-    """num_gpus=1 is the default — don't noise up `brev search` with it."""
+    """min_gpus=1 is the default — don't noise up `brev search` with it."""
     captured = {}
 
     def fake_run(cmd, *a, **kw):
         captured["cmd"] = cmd
         return mock.Mock(returncode=0, stdout=json.dumps([{"type": "t4-x1"}]))
 
-    fn = _fn_with(gpu="T4", num_gpus=1)
+    fn = _fn_with(gpu="T4", min_gpus=1)
     with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
         _pick_instance_type(fn)
     assert "--min-gpus" not in captured["cmd"]
@@ -707,44 +707,44 @@ def test_function_rejects_empty_gpu_string():
             pass
 
 
-def test_function_rejects_num_gpus_zero():
+def test_function_rejects_min_gpus_zero():
     app = App("t")
     with pytest.raises(ValueError, match="must be a positive int"):
 
-        @app.function(image=_sample_image(), gpu="A100", num_gpus=0)
+        @app.function(image=_sample_image(), gpu="A100", min_gpus=0)
         def train():
             pass
 
 
 def test_function_rejects_multi_gpu_without_any_gpu_constraint():
-    """`num_gpus > 1` still needs *something* GPU-shaped — either a model
+    """`min_gpus > 1` still needs *something* GPU-shaped — either a model
     or a min VRAM — so the selector knows what to look for."""
     app = App("t")
     with pytest.raises(ValueError, match="needs at least min_gpu_memory"):
 
-        @app.function(image=_sample_image(), num_gpus=4)
+        @app.function(image=_sample_image(), min_gpus=4)
         def train():
             pass
 
 
-def test_function_num_gpus_defaults_to_one():
+def test_function_min_gpus_defaults_to_one():
     app = App("t")
 
     @app.function(image=_sample_image(), gpu="T4")
     def train():
         pass
 
-    assert app.functions["train"].num_gpus == 1
+    assert app.functions["train"].min_gpus == 1
 
 
 def test_function_accepts_multi_gpu_with_model():
     app = App("t")
 
-    @app.function(image=_sample_image(), gpu="A100", num_gpus=4)
+    @app.function(image=_sample_image(), gpu="A100", min_gpus=4)
     def train():
         pass
 
-    assert app.functions["train"].num_gpus == 4
+    assert app.functions["train"].min_gpus == 4
 
 
 # ---- Brev dispatch-time image vs mode validation -------------------------

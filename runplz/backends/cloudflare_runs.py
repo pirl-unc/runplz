@@ -39,7 +39,6 @@ from typing import Any, Optional
 from runplz.storage import (
     StorageConfigError,
     StoragePermissionError,
-    r2_profile,
     register_profile,
     unregister_profile,
 )
@@ -49,6 +48,7 @@ from runplz.storage.collection import (
     build_collection_filter,
     preflight_collection,
 )
+from runplz.storage.object_store import r2_profile
 from runplz.storage.types import compute_sha256_file
 
 _PROBE_TIMEOUT_S = 20

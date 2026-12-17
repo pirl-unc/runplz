@@ -366,7 +366,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     # gpu string when set; leave the gpu string alone if it already carries
     # a size suffix.
     modal_gpu = _modal_gpu_string(
-        function.gpu, function.min_gpu_memory, getattr(function, "num_gpus", 1) or 1
+        function.gpu, function.min_gpu_memory, getattr(function, "min_gpus", 1) or 1
     )
 
     if function.min_disk is not None:
@@ -703,7 +703,7 @@ _MODAL_VRAM_LADDER = (
 )
 
 
-def _modal_single_gpu_string(gpu: str, min_gpu_memory, num_gpus: int = 1) -> str:
+def _modal_single_gpu_string(gpu: str, min_gpu_memory, min_gpus: int = 1) -> str:
     """Translate a single Modal GPU spec, applying VRAM suffixes only where Modal supports them."""
     count_match = _MODAL_GPU_COUNT_RE.search(gpu)
     if count_match:
@@ -711,7 +711,7 @@ def _modal_single_gpu_string(gpu: str, min_gpu_memory, num_gpus: int = 1) -> str
         count_suffix = count_match.group(0)
     else:
         base = gpu
-        count_suffix = f":{int(num_gpus)}" if num_gpus > 1 else ""
+        count_suffix = f":{int(min_gpus)}" if min_gpus > 1 else ""
 
     vram_match = _MODAL_GPU_VRAM_RE.search(base)
     if vram_match:
@@ -745,8 +745,8 @@ def _modal_single_gpu_string(gpu: str, min_gpu_memory, num_gpus: int = 1) -> str
     return f"{base}{count_suffix}"
 
 
-def _modal_gpu_string(gpu, min_gpu_memory, num_gpus: int = 1):
-    """Translate (gpu, min_gpu_memory, num_gpus) into Modal's gpu specification.
+def _modal_gpu_string(gpu, min_gpu_memory, min_gpus: int = 1):
+    """Translate (gpu, min_gpu_memory, min_gpus) into Modal's gpu specification.
 
     Modal accepts ``-<N>GB`` VRAM suffixes only for variable-memory families
     such as ``A100`` (``A100-40GB``, ``A100-80GB``). Fixed-memory GPUs like
@@ -763,10 +763,10 @@ def _modal_gpu_string(gpu, min_gpu_memory, num_gpus: int = 1):
     if gpu is None and min_gpu_memory is None:
         return None
     if isinstance(gpu, (list, tuple)):
-        return [_modal_single_gpu_string(item, min_gpu_memory, num_gpus) for item in gpu]
+        return [_modal_single_gpu_string(item, min_gpu_memory, min_gpus) for item in gpu]
     if gpu is None:
         gpu = _modal_default_gpu_for_vram(min_gpu_memory)
-    return _modal_single_gpu_string(gpu, min_gpu_memory, num_gpus)
+    return _modal_single_gpu_string(gpu, min_gpu_memory, min_gpus)
 
 
 def _modal_default_gpu_for_vram(min_gpu_memory) -> str:

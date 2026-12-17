@@ -647,17 +647,17 @@ _tail_until_done(_JOB_LOG, _TAIL_OFFSET, _WORKER_PID, _DONE_FLAG)
 def gpu_flag_for(
     gpu: Optional[str],
     min_gpu_memory: Optional[float],
-    num_gpus: int = 1,
+    min_gpus: int = 1,
 ) -> Optional[str]:
-    """Translate (gpu, min_gpu_memory, num_gpus) into a `colab --gpu` flag.
+    """Translate (gpu, min_gpu_memory, min_gpus) into a `colab --gpu` flag.
 
     Returns None when neither `gpu` nor `min_gpu_memory` is set (CPU runtime).
     Raises ValueError on multi-GPU requests or unsupported GPU models so users
     never hit colab-cli's silent fallback to A100.
     """
-    if num_gpus > 1:
+    if min_gpus > 1:
         raise ValueError(
-            f"Google Colab supports at most 1 GPU per session (got num_gpus={num_gpus}). "
+            f"Google Colab supports at most 1 GPU per session (got min_gpus={min_gpus}). "
             "Use modal, brev, gcp, or aws for multi-GPU jobs."
         )
     if gpu is None and min_gpu_memory is None:
@@ -1080,7 +1080,7 @@ def _validate_function(function, cfg) -> tuple[Optional[str], Optional[str], boo
             "Colab manages VM disk capacity automatically; remove min_disk or use brev/gcp/aws."
         )
     gpu_flag = gpu_flag_for(
-        function.gpu, function.min_gpu_memory, getattr(function, "num_gpus", 1) or 1
+        function.gpu, function.min_gpu_memory, getattr(function, "min_gpus", 1) or 1
     )
     tpu_flag = cfg.tpu.strip().upper() if cfg.tpu else None
     if gpu_flag and tpu_flag:

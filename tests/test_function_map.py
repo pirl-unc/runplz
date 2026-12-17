@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from runplz import App, Image, MapError, ShardResult
+from runplz import App, Image, MapError, Retries, ShardResult
 from runplz.backends import cloudflare, registry
 
 
@@ -263,9 +263,7 @@ def test_map_retries_transient_failures_and_cleans_stale_shard_dir(tmp_path):
         results = work.map(
             [0, 1, 2],
             max_concurrency=1,
-            retries=2,
-            retry_delay=0.5,
-            retry_backoff=2.0,
+            retries=Retries(2, delay=0.5, backoff=2.0),
             return_exceptions=True,
         )
 
@@ -277,25 +275,23 @@ def test_map_retries_transient_failures_and_cleans_stale_shard_dir(tmp_path):
     assert len(sleeps) == 2
     assert sleeps[1] >= sleeps[0] * 1.0  # exponential growth (with jitter)
 
-    # Custom retry_on and validation errors
+    # Custom Retries(on=...) and validation errors
     with mock.patch.object(registry, "load", return_value=dummy):
-        with pytest.raises(ValueError, match="retries"):
+        with pytest.raises(ValueError, match="max_retries|retries"):
             work.map([0], retries=-1)
-        with pytest.raises(ValueError, match="retries"):
+        with pytest.raises(ValueError, match="int or Retries"):
             work.map([0], retries=True)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="retry_delay"):
-            work.map([0], retry_delay=-0.1)
-        with pytest.raises(ValueError, match="retry_backoff"):
-            work.map([0], retry_backoff=0.5)
-        with pytest.raises(ValueError, match="retry_on"):
-            work.map([0], retry_on=())
-        with pytest.raises(ValueError, match="retry_on"):
-            work.map([0], retry_on=(int,))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="delay"):
+            Retries(delay=-0.1)
+        with pytest.raises(ValueError, match="backoff"):
+            Retries(backoff=0.5)
+        with pytest.raises(ValueError, match="on"):
+            Retries(on=())
+        with pytest.raises(ValueError, match="on"):
+            Retries(on=(int,))  # type: ignore[arg-type]
         res_custom = work.starmap(
             [(2,)],
-            retries=1,
-            retry_delay=0,
-            retry_on=(ValueError,),
+            retries=Retries(1, delay=0, on=(ValueError,)),
             return_exceptions=True,
         )
         assert res_custom[0].attempts == 2

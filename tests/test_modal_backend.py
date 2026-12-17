@@ -717,27 +717,19 @@ def test_a_live_volume_object_is_refused_with_the_reason(tmp_path):
 
 
 def test_the_readme_volume_example_is_executable_as_written():
-    """Not a paraphrase of the README — the README.
-
-    #143 existed because the documented example had never been run against the
-    code. Extracting and executing it means the docs cannot drift back into
-    describing an API that does not exist.
-    """
+    """Extract and execute the documented volume example in README.md so docs cannot drift."""
     from pathlib import Path as _Path
 
-    from runplz import App, Image
+    from runplz import App, Image, storage
 
     readme = (_Path(__file__).resolve().parents[1] / "README.md").read_text()
-    section = readme.split("### Large / persistent outputs on Modal")[1]
+    section = readme.split("## Object storage & fast local scratch")[1]
     snippet = section.split("```python")[1].split("```")[0]
     assert "volumes=" in snippet, "the README stopped documenting a volume mount"
 
-    namespace = {"app": App("demo"), "image": Image.from_registry("ubuntu:22.04")}
-    # The body is illustrative torch; only the decorator is under test.
-    body_free = snippet.replace("import torch", "pass").replace("model = ...", "model = None")
-    body_free = body_free.replace('torch.save(model.state_dict(), "/out/weights.pt")', "pass")
-    exec(compile(body_free, "<README>", "exec"), namespace)
-    assert namespace["app"].functions["train"].volumes == {"/out": "training-outputs"}
+    namespace = {"App": App, "Image": Image, "storage": storage}
+    exec(compile(snippet, "<README>", "exec"), namespace)
+    assert "/data" in namespace["app"].functions["run_job"].volumes
 
 
 def test_modal_config_exclude_validation():

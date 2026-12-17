@@ -20,6 +20,7 @@ from runplz import (
     JobTimeoutError,
     OutOfMemoryError,
     PreemptedError,
+    Retries,
     SlurmConfig,
     SshConfig,
 )
@@ -75,22 +76,19 @@ def test_retry_policy_validation_and_default_no_retry(tmp_path):
     img = Image.from_registry("python:3.11-slim")
     app = App("val-retry")
 
-    with pytest.raises(ValueError, match="retry_memory_multiplier"):
+    with pytest.raises(ValueError, match="memory_multiplier"):
+        Retries(memory_multiplier=0.5)
 
-        @app.function(image=img, retry_memory_multiplier=0.5)
-        def bad_mem_mult():
-            pass
-
-    with pytest.raises(ValueError, match="retry_timeout_multiplier"):
-
-        @app.function(image=img, retry_timeout_multiplier=0.9)
-        def bad_to_mult():
-            pass
+    with pytest.raises(ValueError, match="timeout_multiplier"):
+        Retries(timeout_multiplier=0.9)
 
     with pytest.raises(ValueError, match="max_memory"):
+        Retries(max_memory=0)
 
-        @app.function(image=img, max_memory=0)
-        def bad_max_mem():
+    with pytest.raises(TypeError, match="num_gpus"):
+
+        @app.function(image=img, num_gpus=2)  # type: ignore[call-arg]
+        def bad_legacy_num_gpus():
             pass
 
     @app.function(image=img, min_memory=8)
@@ -123,11 +121,13 @@ def test_remote_oom_timeout_preemption_escalation_and_clamping(tmp_path, capsys)
         image=img,
         min_memory=16,
         timeout=600,
-        retries=3,
-        retry_delay=0.0,
-        retry_memory_multiplier=2.0,
-        max_memory=48,
-        retry_timeout_multiplier=1.5,
+        retries=Retries(
+            3,
+            delay=0.0,
+            memory_multiplier=2.0,
+            max_memory=48,
+            timeout_multiplier=1.5,
+        ),
     )
     def heavy(sample: str):
         return sample
@@ -187,7 +187,7 @@ def test_remote_oom_timeout_preemption_escalation_and_clamping(tmp_path, capsys)
     assert seen_plain == [(16, 600), (16, 600), (16, 600)]
 
     # 4. Unset min_memory logs warning and retries without crashing
-    @app.function(image=img, retries=1, retry_delay=0.0)
+    @app.function(image=img, retries=Retries(1, delay=0.0))
     def no_mem_fn():
         return "ok"
 
@@ -235,7 +235,7 @@ def test_remote_oom_timeout_preemption_escalation_and_clamping(tmp_path, capsys)
         return args[0]
 
     with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fake_simple)):
-        assert simple.remote(5, retries=1, retry_delay=0.0, retry_memory_multiplier=3.0) == 5
+        assert simple.remote(5, retries=Retries(1, delay=0.0, memory_multiplier=3.0)) == 5
     assert mems_per_call == [4, 12.0]
 
 
@@ -247,10 +247,7 @@ def test_map_thread_safe_per_shard_memory_escalation(tmp_path):
     @app.function(
         image=Image.from_registry("python:3.11-slim"),
         min_memory=8,
-        retries=2,
-        retry_delay=0.0,
-        retry_memory_multiplier=2.0,
-        max_memory=24,
+        retries=Retries(2, delay=0.0, memory_multiplier=2.0, max_memory=24),
     )
     def run_shard(shard_id: int):
         return shard_id
@@ -307,10 +304,7 @@ def test_slurm_oom_and_preempted_retry_sbatch_progression(tmp_path):
         image=Image.from_registry("python:3.11-slim"),
         min_memory=8,
         timeout=600,
-        retries=3,
-        retry_delay=0.0,
-        retry_memory_multiplier=2.0,
-        max_memory=20,
+        retries=Retries(3, delay=0.0, memory_multiplier=2.0, max_memory=20),
     )
     def align():
         return "aligned"
@@ -486,21 +480,18 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
         image=img,
         min_memory=8,
         timeout=300,
-        retries=2,
-        retry_delay=0.05,
-        retry_memory_multiplier=1.0,
-        retry_timeout_multiplier=1.0,
+        retries=Retries(2, delay=0.05, memory_multiplier=1.0, timeout_multiplier=1.0),
     )
     def fixed_fn():
         return "ok"
 
     fixed_fn.module_file = str(script)
 
-    # with_options num_gpus and min_gpus+num_gpus
-    c1 = fixed_fn.with_options(gpu="T4", num_gpus=2)
-    assert c1.num_gpus == 2
-    c2 = fixed_fn.with_options(gpu="T4", min_gpus=2, num_gpus=2)
-    assert c2.min_gpus == 2
+    # with_options min_gpus works; legacy num_gpus rejected in v5.0
+    c1 = fixed_fn.with_options(gpu="T4", min_gpus=2)
+    assert c1.min_gpus == 2
+    with pytest.raises(TypeError, match="num_gpus"):
+        fixed_fn.with_options(gpu="T4", num_gpus=2)
 
     # multiplier=1.0 keeps resources unchanged; retry_delay sleeps; exhausts retries and re-raises
     seen: list[tuple[float | None, int]] = []
@@ -523,7 +514,8 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
 
     # max_memory plateau: once at max_memory, further OOMs stay clamped without error
     clamped_fn = fixed_fn.with_options(
-        min_memory=16, max_memory=16, retry_memory_multiplier=2.0, retry_delay=0.0, retries=1
+        min_memory=16,
+        retries=Retries(1, delay=0.0, memory_multiplier=2.0, max_memory=16),
     )
     with (
         mock.patch.object(
@@ -537,7 +529,7 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
 
     # JobTimeoutError on Slurm (no max_runtime_seconds on SlurmConfig) scales timeout cleanly
     app_s = App("s-to", slurm_config=SlurmConfig())
-    s_fn = fixed_fn.with_options(retry_timeout_multiplier=1.5, retry_delay=0.0, retries=1)
+    s_fn = fixed_fn.with_options(retries=Retries(1, delay=0.0, timeout_multiplier=1.5))
     s_fn.app = app_s
     app_s.functions[s_fn.name] = s_fn
     app_s.bind("slurm", repo_root=repo)

@@ -135,7 +135,7 @@ def resolve_gres(function: Any, config: SlurmConfig) -> Optional[str]:
     gpu = getattr(function, "gpu", None)
     if not gpu:
         return None
-    count = max(1, int(getattr(function, "num_gpus", 1) or 1))
+    count = max(1, int(getattr(function, "min_gpus", 1) or 1))
     gpu_name = gpu[0] if isinstance(gpu, (list, tuple)) else str(gpu)
     norm = gpu_name.strip().lower()
     if not norm or norm == "any":

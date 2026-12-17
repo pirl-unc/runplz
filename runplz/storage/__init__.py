@@ -1,51 +1,48 @@
 """Unified ``runplz.storage`` API for files, object stores, and volumes.
 
-Provides serializable :class:`StorageRef` and :class:`VolumeSpec` descriptors,
-a typed capability and error model, a central provider/profile registry, a
-local POSIX filesystem adapter (:class:`LocalStorageProvider`), and an
-in-memory configurable fake adapter (:class:`FakeStorageProvider`) for offline
-conformance testing.
+The user-facing surface is four core verbs plus their descriptor and error types:
+
+- :func:`ref` — create a serializable :class:`StorageRef` for a local path or URI
+  (``s3://``, ``r2://``, ``b2://``, ``gs://``, ``https://``, ``shared://``, ``ssh://``).
+- :func:`volume` — attach a read-only or read-write :class:`VolumeSpec` to
+  ``@app.function(volumes=...)``.
+- :func:`output` — declare direct remote publication via ``@app.function(outputs=...)``.
+- :func:`profile` — build (and optionally register) a non-secret :class:`StorageProfile`.
 
 Example::
 
     from runplz import storage
 
-    src = storage.ref("/path/to/input.bin")
-    info = src.stat()
-    with src.open("rb", offset=0, length=64) as reader:
-        header = reader.read()
-
+    src = storage.ref("r2://my-bucket/input.bin", endpoint_url="https://acct.r2.cloudflarestorage.com")
     vol = storage.volume(src, access="ro", mode="stage")
+    out = storage.output("r2://my-bucket/out", endpoint_url="https://acct.r2.cloudflarestorage.com")
+
+Provider implementations, transfer planners, and backend runtime plumbing live
+under their dedicated submodules (``runplz.storage.object_store``,
+``runplz.storage.volumes``, ``runplz.storage.publication``,
+``runplz.storage.planning``, ``runplz.storage.cluster``, ``runplz.storage.https``,
+``runplz.storage.collection``, ``runplz.storage.runtime``).
 """
 
 __all__ = [
-    # Primary entry points (4 core verbs: ref, volume, output, profile)
+    # 4 core verbs
     "ref",
     "volume",
     "output",
     "profile",
-    # Core types
+    # Profile registry
+    "register_profile",
+    "unregister_profile",
+    "get_profile",
+    "list_profiles",
+    # Core descriptors & receipts
     "StorageRef",
     "VolumeSpec",
+    "OutputDestination",
+    "PublicationReceipt",
     "StorageProfile",
-    "StorageProvider",
-    "ProviderCapabilities",
     "ObjectInfo",
-    "ListPage",
-    "MaterializeResult",
-    "SyncResult",
-    # Constants & helpers
-    "VALID_REF_KINDS",
-    "VALID_ACCESS_MODES",
-    "VALID_DELIVERY_MODES",
-    "VALID_LIFETIMES",
-    "VALID_CONFLICT_POLICIES",
-    "parse_digest",
-    "compute_sha256_bytes",
-    "compute_sha256_file",
-    "verify_digest_value",
-    "redact_uri",
-    # Errors
+    # Typed errors
     "StorageError",
     "StorageConfigError",
     "StorageNotFoundError",
@@ -54,140 +51,13 @@ __all__ = [
     "StorageConflictError",
     "StorageTransientError",
     "StorageIntegrityError",
-    # Registry
-    "register_provider",
-    "unregister_provider",
-    "list_providers",
-    "register_profile",
-    "unregister_profile",
-    "get_profile",
-    "list_profiles",
-    "resolve_provider",
-    # Built-in providers & profile helpers
-    "LocalStorageProvider",
-    "FakeStorageProvider",
-    "NativeVolumeProvider",
-    "S3CompatibleProvider",
-    "GCSProvider",
-    "HttpResponse",
-    "DEFAULT_MULTIPART_MAX_CONCURRENCY",
-    "VALID_STORAGE_ENGINES",
-    "ObstoreAdapter",
-    "obstore_available",
-    "resolve_storage_engine",
-    "clear_metadata_credential_cache",
-    "sign_sigv4",
-    "s3_profile",
-    "r2_profile",
-    "b2_profile",
-    "gcs_profile",
-    # Generalized volumes= resolution & staging
-    "BackendVolumeCapabilities",
-    "ResolvedVolume",
-    "StageContext",
-    "BACKEND_VOLUME_CAPABILITIES",
-    "RESERVED_MOUNT_PATHS",
-    "validate_volume_map",
-    "resolve_volumes",
-    "stage_volumes_for_run",
-    "publish_volumes_after_run",
-    "stage_into_container_paths",
-    # Selective artifact collection & preflight
-    "COLLECTION_PROFILES",
-    "CollectionEntry",
-    "CollectionFilter",
-    "CollectionPreflight",
-    "HashingWriter",
-    "build_collection_filter",
-    "match_collection_glob",
-    "preflight_collection",
-    # Cluster filesystems, worker paths & SSH/SFTP/rsync storage
-    "SharedFilesystemProvider",
-    "WorkerPathProvider",
-    "SshStorageProvider",
-    "TransferRoute",
-    "shared_filesystem_profile",
-    "ssh_storage_profile",
-    "classify_location_scope",
-    "build_container_bind",
-    "resolve_transfer_route",
-    # Bounded HTTPS reads, verified mirrors & resumable input caching
-    "HttpStreamResponse",
-    "HttpsStorageProvider",
-    "https_profile",
-    "MirrorAttempt",
-    "MirrorFetchResult",
-    "MirrorSet",
-    "CacheResult",
-    "InputCache",
-    # Offline transfer planning, preflight checks & policy enforcement
-    "TransferPolicy",
-    "PlannedTransfer",
-    "PreflightCheck",
-    "TransferPlan",
-    "plan_transfers",
-    "preflight_plan",
-    # Direct verified remote output publication & recovery
-    "MANIFEST_FILENAME",
-    "PUBLICATION_RECEIPT_RELPATH",
-    "OutputDestination",
-    "PublishedFile",
-    "DestinationStatus",
-    "PublicationReceipt",
-    "detect_destination_overlaps",
-    "publish_outputs",
-    "resume_publication",
-    "resolve_published_artifact",
-    "collect_from_receipt",
-    "read_publication_receipt",
-    "write_publication_receipt",
-    # Shared cross-backend runtime helpers
-    "ENV_STORAGE_PROFILES",
-    "ENV_VOLUMES",
-    "ENV_OUTPUTS",
-    "ENV_RUN_ID",
-    "RPC_RESULT_RELPATH",
-    "encode_rpc_value",
-    "decode_rpc_value",
-    "write_rpc_result",
-    "read_rpc_result",
-    "clear_rpc_result",
-    "normalize_outputs",
-    "validate_outputs",
-    "normalize_secrets",
-    "resolve_runtime_secrets",
-    "resolve_dispatch_secrets",
-    "required_secret_env_vars",
-    "function_local_nvme_gb",
-    "collect_runtime_profiles",
-    "rehydrate_runtime_profiles",
-    "build_bootstrap_env",
 ]
 
+import hashlib
+import importlib
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
-from runplz.storage.cluster import (
-    SharedFilesystemProvider,
-    SshStorageProvider,
-    TransferRoute,
-    WorkerPathProvider,
-    build_container_bind,
-    classify_location_scope,
-    resolve_transfer_route,
-    shared_filesystem_profile,
-    ssh_storage_profile,
-)
-from runplz.storage.collection import (
-    COLLECTION_PROFILES,
-    CollectionEntry,
-    CollectionFilter,
-    CollectionPreflight,
-    HashingWriter,
-    build_collection_filter,
-    match_collection_glob,
-    preflight_collection,
-)
 from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
@@ -198,126 +68,54 @@ from runplz.storage.errors import (
     StorageTransientError,
     StorageUnsupportedError,
 )
-from runplz.storage.fake import FakeStorageProvider
-from runplz.storage.https import (
-    CacheResult,
-    HttpsStorageProvider,
-    HttpStreamResponse,
-    InputCache,
-    MirrorAttempt,
-    MirrorFetchResult,
-    MirrorSet,
-    https_profile,
-)
-from runplz.storage.local import LocalStorageProvider
-from runplz.storage.object_store import (
-    DEFAULT_MULTIPART_MAX_CONCURRENCY,
-    GCSProvider,
-    HttpResponse,
-    S3CompatibleProvider,
-    b2_profile,
-    clear_metadata_credential_cache,
-    gcs_profile,
-    r2_profile,
-    s3_profile,
-    sign_sigv4,
-)
-from runplz.storage.obstore_bridge import (
-    VALID_STORAGE_ENGINES,
-    ObstoreAdapter,
-    obstore_available,
-    resolve_storage_engine,
-)
-from runplz.storage.planning import (
-    PlannedTransfer,
-    PreflightCheck,
-    TransferPlan,
-    TransferPolicy,
-    plan_transfers,
-    preflight_plan,
-)
-from runplz.storage.publication import (
-    MANIFEST_FILENAME,
-    PUBLICATION_RECEIPT_RELPATH,
-    DestinationStatus,
-    OutputDestination,
-    PublicationReceipt,
-    PublishedFile,
-    collect_from_receipt,
-    detect_destination_overlaps,
-    publish_outputs,
-    read_publication_receipt,
-    resolve_published_artifact,
-    resume_publication,
-    write_publication_receipt,
-)
+from runplz.storage.publication import OutputDestination, PublicationReceipt
 from runplz.storage.registry import (
-    NativeVolumeProvider,
     get_profile,
     list_profiles,
-    list_providers,
     parse_ref,
     register_profile,
     register_provider,
-    resolve_provider,
     unregister_profile,
-    unregister_provider,
-)
-from runplz.storage.runtime import (
-    ENV_OUTPUTS,
-    ENV_RUN_ID,
-    ENV_STORAGE_PROFILES,
-    ENV_VOLUMES,
-    RPC_RESULT_RELPATH,
-    build_bootstrap_env,
-    clear_rpc_result,
-    collect_runtime_profiles,
-    decode_rpc_value,
-    encode_rpc_value,
-    function_local_nvme_gb,
-    normalize_outputs,
-    normalize_secrets,
-    read_rpc_result,
-    rehydrate_runtime_profiles,
-    required_secret_env_vars,
-    resolve_dispatch_secrets,
-    resolve_runtime_secrets,
-    validate_outputs,
-    write_rpc_result,
 )
 from runplz.storage.types import (
-    VALID_ACCESS_MODES,
-    VALID_CONFLICT_POLICIES,
-    VALID_DELIVERY_MODES,
-    VALID_LIFETIMES,
-    VALID_REF_KINDS,
-    ListPage,
-    MaterializeResult,
     ObjectInfo,
-    ProviderCapabilities,
     StorageProfile,
-    StorageProvider,
     StorageRef,
-    SyncResult,
     VolumeSpec,
-    compute_sha256_bytes,
-    compute_sha256_file,
-    parse_digest,
-    redact_uri,
-    verify_digest_value,
 )
-from runplz.storage.volumes import (
-    BACKEND_VOLUME_CAPABILITIES,
-    RESERVED_MOUNT_PATHS,
-    BackendVolumeCapabilities,
-    ResolvedVolume,
-    StageContext,
-    publish_volumes_after_run,
-    resolve_volumes,
-    stage_into_container_paths,
-    stage_volumes_for_run,
-    validate_volume_map,
+
+# Submodules searched lazily by ``__getattr__`` for advanced/plumbing imports so
+# ``dir(storage)`` and ``storage.__all__`` stay focused on the 22 user symbols.
+_SUBMODULES = (
+    "runplz.storage.types",
+    "runplz.storage.registry",
+    "runplz.storage.object_store",
+    "runplz.storage.obstore_bridge",
+    "runplz.storage.volumes",
+    "runplz.storage.publication",
+    "runplz.storage.collection",
+    "runplz.storage.cluster",
+    "runplz.storage.https",
+    "runplz.storage.planning",
+    "runplz.storage.runtime",
+    "runplz.storage.local",
+    "runplz.storage.fake",
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name.startswith("_"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    for mod_name in _SUBMODULES:
+        mod = importlib.import_module(mod_name)
+        mod_all = getattr(mod, "__all__", ())
+        if name in mod_all:
+            return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
 
 
 def _register_inline_endpoint_profile(
@@ -325,7 +123,7 @@ def _register_inline_endpoint_profile(
     endpoint_url: str,
 ) -> str:
     """Register a deterministic non-secret profile for an inline ``endpoint_url=`` (#266)."""
-    import hashlib
+    from runplz.storage.object_store import b2_profile, gcs_profile, r2_profile, s3_profile
 
     ep = endpoint_url.strip().rstrip("/") if isinstance(endpoint_url, str) else ""
     if not ep:
@@ -453,6 +251,10 @@ def profile(
     and ``"https"`` (alias ``"http"``). Set ``register=True`` to register the
     profile immediately in the process registry.
     """
+    from runplz.storage.cluster import shared_filesystem_profile, ssh_storage_profile
+    from runplz.storage.https import https_profile
+    from runplz.storage.object_store import b2_profile, gcs_profile, r2_profile, s3_profile
+
     if not isinstance(scheme, str) or not scheme.strip():
         raise StorageConfigError("storage.profile() requires a non-empty scheme string.")
     norm = scheme.strip().lower()
@@ -482,6 +284,17 @@ def profile(
 
 
 def _register_builtin_providers() -> None:
+    from runplz.storage.cluster import (
+        SharedFilesystemProvider,
+        SshStorageProvider,
+        WorkerPathProvider,
+    )
+    from runplz.storage.fake import FakeStorageProvider
+    from runplz.storage.https import HttpsStorageProvider
+    from runplz.storage.local import LocalStorageProvider
+    from runplz.storage.object_store import GCSProvider, S3CompatibleProvider
+    from runplz.storage.registry import NativeVolumeProvider
+
     register_provider(LocalStorageProvider(), replace=True)
     register_provider(NativeVolumeProvider("volume", ("volume",)), replace=True)
     register_provider(NativeVolumeProvider("modal", ("modal",)), replace=True)
