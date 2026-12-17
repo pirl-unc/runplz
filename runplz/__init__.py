@@ -46,6 +46,12 @@ from runplz.config import (
     SlurmConfig,
     SshConfig,
 )
+from runplz.errors import (
+    JobFailureError,
+    JobTimeoutError,
+    OutOfMemoryError,
+    PreemptedError,
+)
 from runplz.image import Image, ImageOp
 from runplz.version import __version__
 
@@ -54,6 +60,10 @@ __all__ = [
     "Function",
     "ShardResult",
     "MapError",
+    "JobFailureError",
+    "OutOfMemoryError",
+    "JobTimeoutError",
+    "PreemptedError",
     "Image",
     "ImageOp",
     "storage",

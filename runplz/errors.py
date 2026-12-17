@@ -1,0 +1,133 @@
+"""Typed job-failure exceptions and shared cross-backend failure classification (#257).
+
+All failure classes inherit from :class:`RuntimeError` so existing callers
+catching ``RuntimeError`` remain 100% backwards compatible, while retry and
+resource-escalation logic can distinguish:
+
+- :class:`OutOfMemoryError` — escalate ``min_memory`` (clamped to ``max_memory``)
+- :class:`JobTimeoutError` — escalate ``timeout`` (and ``max_runtime_seconds``)
+- :class:`PreemptedError` — retry with identical resources (no inflation)
+"""
+
+from __future__ import annotations
+
+__all__ = [
+    "JobFailureError",
+    "OutOfMemoryError",
+    "JobTimeoutError",
+    "PreemptedError",
+    "classify_failure",
+]
+
+from typing import Optional
+
+_OOM_STATES = frozenset({"OUT_OF_MEMORY", "OOM", "OOMKILLED", "OOM_KILL"})
+_TIMEOUT_STATES = frozenset({"TIMEOUT", "DEADLINE", "TIMED_OUT", "RUNTIME_CAP_REACHED"})
+_PREEMPTED_STATES = frozenset(
+    {"PREEMPTED", "NODE_FAIL", "SPOT_PREEMPTED", "SPOT_TERMINATED", "DISCONNECTED"}
+)
+
+_OOM_MARKERS = (
+    "out_of_memory",
+    "out of memory",
+    "oom_kill",
+    "oom-kill",
+    "oomkilled",
+    "memory limit exceeded",
+    "cannot allocate memory",
+)
+_TIMEOUT_MARKERS = (
+    "functiontimeouterror",
+    "exceeded max_runtime_seconds",
+    "exceeded timeout",
+    "timed out",
+)
+_PREEMPTED_MARKERS = (
+    "spotinstancetermination",
+    "spot instance termination",
+    "preempted",
+    "inputcancellation",
+    "node_fail",
+)
+
+
+class JobFailureError(RuntimeError):
+    """Base class for classified compute-job failures across all backends."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: Optional[int] = None,
+        backend: Optional[str] = None,
+        backend_state: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.backend = backend
+        self.backend_state = backend_state
+
+
+class OutOfMemoryError(JobFailureError):
+    """Raised when a remote/container job was terminated for exceeding memory."""
+
+
+class JobTimeoutError(JobFailureError):
+    """Raised when a remote/container job exceeded its wall-clock time limit."""
+
+
+class PreemptedError(JobFailureError):
+    """Raised when a job was interrupted by spot/queue preemption or node loss."""
+
+
+def classify_failure(
+    message: str,
+    *,
+    exit_code: Optional[int] = None,
+    backend: Optional[str] = None,
+    backend_state: Optional[str] = None,
+    oom_killed: Optional[bool] = None,
+    stderr: str = "",
+) -> RuntimeError:
+    """Return the most specific typed exception for a backend job failure.
+
+    Falls back to plain :class:`RuntimeError` for ordinary application failures
+    so non-OOM/non-timeout errors never trigger unintended resource escalation.
+    """
+    state_norm = (backend_state or "").strip().upper()
+    haystack = f"{message}\n{stderr}".lower()
+
+    if (
+        oom_killed is True
+        or state_norm in _OOM_STATES
+        or exit_code == 137
+        or any(marker in haystack for marker in _OOM_MARKERS)
+    ):
+        return OutOfMemoryError(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state or "OUT_OF_MEMORY",
+        )
+
+    if (
+        state_norm in _TIMEOUT_STATES
+        or exit_code == 124
+        or any(marker in haystack for marker in _TIMEOUT_MARKERS)
+    ):
+        return JobTimeoutError(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state or "TIMEOUT",
+        )
+
+    if state_norm in _PREEMPTED_STATES or any(marker in haystack for marker in _PREEMPTED_MARKERS):
+        return PreemptedError(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state or "PREEMPTED",
+        )
+
+    return RuntimeError(message)

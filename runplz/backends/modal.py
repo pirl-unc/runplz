@@ -478,6 +478,22 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     try:
         try:
             subprocess.run(cmd, check=True)
+        except subprocess.CalledProcessError as exc:
+            if detached:
+                print(
+                    f"Modal launch interrupted or failed; receipt retained at {receipt_path}. "
+                    "Submission may have succeeded: inspect status before launching again.",
+                    flush=True,
+                )
+            elif exc.returncode in (137, 124):
+                from runplz.errors import classify_failure
+
+                raise classify_failure(
+                    f"Modal run for {function.name!r} exited with code {exc.returncode}.",
+                    exit_code=exc.returncode,
+                    backend="modal",
+                ) from exc
+            raise
         except BaseException:
             if detached:
                 print(

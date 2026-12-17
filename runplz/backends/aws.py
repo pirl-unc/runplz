@@ -182,6 +182,48 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
 
+    def classify_termination():
+        instance_id = state["instance_id"]
+        if not cfg.spot or not instance_id:
+            return None
+        r = subprocess.run(
+            [
+                "aws",
+                "ec2",
+                "describe-instances",
+                "--region",
+                cfg.region,
+                "--instance-ids",
+                instance_id,
+                "--output",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        try:
+            payload = json.loads(r.stdout)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        for res in payload.get("Reservations", []):
+            for inst in res.get("Instances", []):
+                reason_code = str((inst.get("StateReason") or {}).get("Code", ""))
+                state_name = str((inst.get("State") or {}).get("Name", "")).lower()
+                if "spot" in reason_code.lower() or state_name in (
+                    "shutting-down",
+                    "terminated",
+                    "stopping",
+                    "stopped",
+                ):
+                    return "PREEMPTED"
+        return None
+
     run_on_provisioned_vm(
         app=app,
         function=function,
@@ -197,6 +239,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         max_inactivity_seconds=cfg.max_inactivity_seconds,
         inactivity_action=cfg.inactivity_action,
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
+        classify_termination=classify_termination if cfg.spot else None,
     )
 
 

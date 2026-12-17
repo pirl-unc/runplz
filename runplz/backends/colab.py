@@ -1505,9 +1505,13 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
             if receipt is None:
                 if exec_error is not None:
                     raise exec_error
-                raise RuntimeError(
+                from runplz.errors import PreemptedError
+
+                raise PreemptedError(
                     f"Colab session {session!r} finished without a result receipt "
-                    f"({_REMOTE_RESULT_JSON}); partial outputs (if any) were saved to {host_out}."
+                    f"({_REMOTE_RESULT_JSON}); partial outputs (if any) were saved to {host_out}.",
+                    backend="colab",
+                    backend_state="DISCONNECTED",
                 )
 
             exit_code = int(receipt.get("exit_code", 1))
@@ -1524,9 +1528,17 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                     f"Colab job {function.name!r} failed ({detail}). "
                     f"Partial outputs (if any) were salvaged to {host_out}."
                 )
+                from runplz.errors import classify_failure
+
+                classified = classify_failure(
+                    msg,
+                    exit_code=exit_code,
+                    backend="colab",
+                    stderr=log_tail,
+                )
                 if exec_error is not None:
-                    raise RuntimeError(msg) from exec_error
-                raise RuntimeError(msg)
+                    raise classified from exec_error
+                raise classified
 
             if not out_ok:
                 detail = (

@@ -59,6 +59,7 @@ from runplz.config import (
     apply_backend_config_overrides,
     resolve_backend_config,
 )
+from runplz.errors import classify_failure
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 from runplz.metrics import (
     format_metrics_summary,
@@ -1059,9 +1060,12 @@ def run(
     _write_receipt(out_path, receipt)
 
     if final_state not in ("COMPLETED", "UNKNOWN") or exit_code != 0:
-        raise RuntimeError(
+        raise classify_failure(
             f"Slurm job {slurm_job_id} ({run_id}) ended with state={final_state} "
-            f"exit_code={exit_code}."
+            f"exit_code={exit_code}.",
+            exit_code=exit_code,
+            backend="slurm",
+            backend_state=final_state,
         )
     return None
 
