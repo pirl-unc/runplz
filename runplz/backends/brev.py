@@ -178,7 +178,9 @@ def run(
     _require_brev_cli()
     _skip_onboarding()
 
-    cfg = app.brev_config
+    from runplz.config import resolve_backend_config
+
+    cfg = resolve_backend_config(app, "brev", function)
     from runplz.app import validate_image_vs_brev_mode
 
     validate_image_vs_brev_mode(fn_name=function.name, image=function.image, brev_config=cfg)

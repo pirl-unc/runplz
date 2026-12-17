@@ -33,6 +33,7 @@ from runplz.backends.provisioning import (
     split_instance_name,
 )
 from runplz.backends.ssh_common import SshOptions, run_on_provisioned_vm
+from runplz.config import resolve_backend_config
 
 # `run` and `list_jobs` are the driver contract the registry calls; the
 # rest is this driver's own testable surface.
@@ -117,7 +118,7 @@ def list_jobs(*, region: str) -> list[JobRecord]:
 
 
 def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
-    cfg = app.aws_config
+    cfg = resolve_backend_config(app, "aws", function)
     if not (cfg.key_name or "").strip():
         # Raise before anything is created: no billable state exists yet, so
         # this must not go through the teardown path.

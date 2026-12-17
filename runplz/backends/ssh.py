@@ -29,6 +29,7 @@ from runplz.backends.ssh_common import (
     ssh_cmd_opts,
     wait_until_ssh_reachable,
 )
+from runplz.config import resolve_backend_config
 
 # `run` and `list_jobs` are the driver contract the registry calls; the
 # rest is this driver's own testable surface.
@@ -39,7 +40,7 @@ __all__ = [
 
 
 def run(app, function, args, kwargs, *, host: str, outputs_dir: str = "out"):
-    cfg = app.ssh_config
+    cfg = resolve_backend_config(app, "ssh", function)
     target, port = _build_ssh_target(host, user=cfg.user, port=cfg.port)
     ssh_opts = SshOptions(port=port, identity_file=cfg.ssh_key_path)
 

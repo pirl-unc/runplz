@@ -20,6 +20,7 @@ __all__ = [
     "parse_squeue_rows",
     "format_slurm_time",
     "resolve_gres",
+    "resolve_partition_and_qos",
 ]
 
 import fnmatch
@@ -33,6 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
@@ -43,7 +45,11 @@ from runplz.backends.ssh_common import (
     rsync_transport_flags,
     ssh_cmd_opts,
 )
-from runplz.config import SlurmConfig
+from runplz.config import (
+    SlurmConfig,
+    apply_backend_config_overrides,
+    resolve_backend_config,
+)
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 from runplz.storage.collection import (
     CollectionEntry,
@@ -118,6 +124,45 @@ def resolve_gres(function: Any, config: SlurmConfig) -> Optional[str]:
     return f"gpu:{clean}:{count}" if clean else f"gpu:{count}"
 
 
+def resolve_partition_and_qos(
+    function: Any, config: SlurmConfig
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve effective Slurm ``(partition, qos)`` for ``function`` and ``config`` (#256).
+
+    Precedence (for both partition and qos):
+      1. Explicit per-function override in ``function.backend_config["slurm"]``
+         (``gpu_partition``/``gpu_qos`` when GPU-allocated, else ``partition``/``qos``).
+      2. ``config.gpu_partition`` / ``config.gpu_qos`` whenever ``resolve_gres`` is non-empty.
+      3. ``config.partition`` / ``config.qos``.
+    """
+    effective_cfg = apply_backend_config_overrides(config, "slurm", function)
+    gres = resolve_gres(function, effective_cfg)
+    raw_bc = getattr(function, "backend_config", None)
+    slurm_overrides = raw_bc.get("slurm", {}) if isinstance(raw_bc, Mapping) else {}
+    if not isinstance(slurm_overrides, Mapping):
+        slurm_overrides = {}
+
+    if gres and "gpu_partition" in slurm_overrides:
+        partition = effective_cfg.gpu_partition
+    elif "partition" in slurm_overrides:
+        partition = effective_cfg.partition
+    elif gres and effective_cfg.gpu_partition:
+        partition = effective_cfg.gpu_partition
+    else:
+        partition = effective_cfg.partition
+
+    if gres and "gpu_qos" in slurm_overrides:
+        qos = effective_cfg.gpu_qos
+    elif "qos" in slurm_overrides:
+        qos = effective_cfg.qos
+    elif gres and effective_cfg.gpu_qos:
+        qos = effective_cfg.gpu_qos
+    else:
+        qos = effective_cfg.qos
+
+    return partition, qos
+
+
 def _ssh_options(config: SlurmConfig) -> SshOptions:
     return SshOptions(identity_file=config.ssh_key_path, port=config.port)
 
@@ -179,21 +224,22 @@ def render_sbatch_script(
     non-empty, the script sources ``secrets_file`` (0600) and scrubs it on
     ``EXIT`` via a shell trap.
     """
-    gres = resolve_gres(function, config)
+    effective_config = apply_backend_config_overrides(config, "slurm", function)
+    gres = resolve_gres(function, effective_config)
+    partition, qos = resolve_partition_and_qos(function, effective_config)
     lines = [
         "#!/usr/bin/env bash",
-        "set -euo pipefail",
         f"#SBATCH --job-name={job_name}",
         f"#SBATCH --output={log_path}",
         f"#SBATCH --error={log_path}",
         f"#SBATCH --time={format_slurm_time(getattr(function, 'timeout', 3600))}",
     ]
-    if config.partition:
-        lines.append(f"#SBATCH --partition={config.partition}")
-    if config.account:
-        lines.append(f"#SBATCH --account={config.account}")
-    if config.qos:
-        lines.append(f"#SBATCH --qos={config.qos}")
+    if partition:
+        lines.append(f"#SBATCH --partition={partition}")
+    if effective_config.account:
+        lines.append(f"#SBATCH --account={effective_config.account}")
+    if qos:
+        lines.append(f"#SBATCH --qos={qos}")
     min_cpu = getattr(function, "min_cpu", None)
     if min_cpu is not None:
         lines.append(f"#SBATCH --cpus-per-task={max(1, math.ceil(float(min_cpu)))}")
@@ -202,10 +248,11 @@ def render_sbatch_script(
         lines.append(f"#SBATCH --mem={max(1, math.ceil(float(min_mem) * 1024))}M")
     if gres:
         lines.append(f"#SBATCH --gres={gres}")
-    for extra in config.extra_sbatch_args:
+    for extra in effective_config.extra_sbatch_args:
         lines.append(f"#SBATCH {extra}")
 
     lines.append("")
+    lines.append("set -euo pipefail")
     if secrets_file:
         q_sec = shlex.quote(secrets_file)
         lines.append(f"_RUNPLZ_SECRETS_FILE={q_sec}")
@@ -216,7 +263,7 @@ def render_sbatch_script(
         lines.append("  set +a")
         lines.append("fi")
 
-    runtime = config.runtime
+    runtime = effective_config.runtime
     if runtime in ("apptainer", "singularity", "docker"):
         container_script = str(PurePosixPath("/workspace") / script_rel)
         container_out = "/out"
@@ -233,7 +280,7 @@ def render_sbatch_script(
 
     bootstrap_cmd = "python3 -m runplz._bootstrap"
     if runtime in ("apptainer", "singularity"):
-        image_uri = _container_image_uri(function, config)
+        image_uri = _container_image_uri(function, effective_config)
         parts = [runtime, "exec"]
         if gres:
             parts.append("--nv")
@@ -242,14 +289,14 @@ def render_sbatch_script(
         for host_path, target_path, readonly in volume_binds:
             spec = f"{host_path}:{target_path}:ro" if readonly else f"{host_path}:{target_path}"
             binds.append(spec)
-        for extra_bind in config.bind_paths:
+        for extra_bind in effective_config.bind_paths:
             binds.append(extra_bind)
         for b in binds:
             parts.extend(["--bind", b])
         parts.append(image_uri)
         lines.append(f"{shlex.join(parts)} {bootstrap_cmd}")
     elif runtime == "docker":
-        image_uri = _container_image_uri(function, config)
+        image_uri = _container_image_uri(function, effective_config)
         parts = ["docker", "run", "--rm"]
         if gres:
             parts.extend(["--gpus", "all"])
@@ -257,7 +304,7 @@ def render_sbatch_script(
         for host_path, target_path, readonly in volume_binds:
             spec = f"{host_path}:{target_path}:ro" if readonly else f"{host_path}:{target_path}"
             parts.extend(["-v", spec])
-        for extra_bind in config.bind_paths:
+        for extra_bind in effective_config.bind_paths:
             parts.extend(["-v", extra_bind])
         for key in sorted(set(run_env) | set(secret_names)):
             parts.extend(["-e", key])
@@ -491,7 +538,8 @@ def run(
     **_,
 ) -> Optional[dict[str, Any]]:
     """Submit and run ``function`` as a Slurm batch job."""
-    config: SlurmConfig = getattr(app, "slurm_config", None) or SlurmConfig()
+    config: SlurmConfig = resolve_backend_config(app, "slurm", function)
+    partition, qos = resolve_partition_and_qos(function, config)
     effective_host = host if host is not None else config.host
     effective_detach = config.detach if detach is None else bool(detach)
     ssh_opts = _ssh_options(config)
@@ -631,6 +679,8 @@ def run(
         "ssh_key_path": config.ssh_key_path,
         "port": config.port,
         "runtime": config.runtime,
+        **({"partition": partition} if partition else {}),
+        **({"qos": qos} if qos else {}),
         "remote_run_dir": run_dir,
         "remote_out_dir": remote_out,
         "remote_log_path": log_path,
