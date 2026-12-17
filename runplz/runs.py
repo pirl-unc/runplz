@@ -51,6 +51,7 @@ from runplz.backends.ssh_common import (
     rsync_transport_flags,
     ssh_cmd_opts,
 )
+from runplz.metrics import format_metrics_summary, read_receipt_metrics
 
 META_FILENAME = "run.json"
 
@@ -217,7 +218,21 @@ def status(
 ) -> int:
     """Print a one-screen summary of the most recent run's state."""
     if not host_override and not run_id_override and not ssh_overrides:
-        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        manifest_local = read_manifest(outputs_dir)
+        backend_name = manifest_local.get("backend")
+        if backend_name == "local" or (
+            backend_name == "modal"
+            and not manifest_local.get("call_id")
+            and not manifest_local.get("app_id")
+        ):
+            print(f"backend: {backend_name}")
+            if manifest_local.get("function"):
+                print(f"function: {manifest_local['function']}")
+            summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
+            if summary:
+                print(f"metrics: {summary}")
+            return 0
+        mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "status"):
             return mod.status(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
@@ -624,6 +639,9 @@ def _format_status(*, target: str, manifest: dict, sections: dict[str, str]) -> 
         lines.append("last heartbeat: (none yet)")
 
     lines.append(f"events recorded: {count_raw}")
+    metrics_summary = format_metrics_summary(manifest.get("metrics"))
+    if metrics_summary:
+        lines.append(f"metrics: {metrics_summary}")
     return "\n".join(lines)
 
 

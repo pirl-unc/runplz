@@ -236,16 +236,27 @@ def status(outputs_dir: Path) -> int:
 
     raw_status = str(payload.get("status") or "unknown")
     exit_code = payload.get("exitCode")
+    from runplz.metrics import format_metrics_summary, read_receipt_metrics
+
+    summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
     if raw_status == "exited":
         if exit_code == 0:
             print("state: succeeded (exit_code=0)")
+            if summary:
+                print(f"metrics: {summary}")
             return 0
         if exit_code is not None:
             print(f"state: failed (exit_code={exit_code})")
+            if summary:
+                print(f"metrics: {summary}")
             return 1
         print("state: exited (exit_code=unknown)")
+        if summary:
+            print(f"metrics: {summary}")
         return 0
     print(f"state: {raw_status}")
+    if summary:
+        print(f"metrics: {summary}")
     return 0
 
 

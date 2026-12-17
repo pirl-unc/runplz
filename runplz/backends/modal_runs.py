@@ -385,6 +385,11 @@ def status(outputs_dir):
         print(f"exit code: {result['exit_code']}")
     if "detail" in result:
         print(result["detail"])
+    from runplz.metrics import format_metrics_summary, read_receipt_metrics
+
+    summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
+    if summary:
+        print(f"metrics: {summary}")
     print(f"collect: runplz collect --outputs-dir {shlex.quote(str(outputs_dir))}")
     return 2 if result["state"] in {"expired", "unconfirmed"} else 0
 

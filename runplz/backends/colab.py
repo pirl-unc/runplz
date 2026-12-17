@@ -1665,6 +1665,11 @@ def status(outputs_dir: Path) -> int:
         code = int(worker_receipt.get("exit_code", 1)) if isinstance(worker_receipt, dict) else 0
         label = "completed" if code == 0 else "failed"
         print(f"colab session {session}: {label} (exit={code})")
+        from runplz.metrics import format_metrics_summary, read_receipt_metrics
+
+        summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
+        if summary:
+            print(f"metrics: {summary}")
         return 0
     if state.get("alive"):
         print(f"colab session {session}: running")
