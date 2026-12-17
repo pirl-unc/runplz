@@ -28,9 +28,12 @@ from runplz.backends.provisioning import (
     GCP_TEARDOWN_POLICY,
     CloudCliError,
     apply_teardown,
+    gpu_candidates,
     gpu_count,
+    is_capacity_error,
     make_instance_name,
     resolve_gpu_label,
+    resolve_gpu_labels,
     run_cli,
     select_machine,
     split_instance_name,
@@ -44,6 +47,7 @@ __all__ = [
     "run",
     "ssh_alias",
     "resolve_shape",
+    "resolve_shapes",
     "build_create_command",
     "local_ssd_count_for",
     "apply_on_finish",
@@ -104,7 +108,11 @@ def list_jobs(*, project: str, zone: str | None = None) -> list[JobRecord]:
 def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     cfg = resolve_backend_config(app, "gcp", function)
     name = make_instance_name(app.name, function.name)
-    machine_type, accelerator = resolve_shape(cfg, function)
+    if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.machine_type:
+        shape_candidates = resolve_shapes(cfg, function)
+    else:
+        shape_candidates = [resolve_shape(cfg, function)]
+    machine_type, accelerator = shape_candidates[0]
 
     print(
         f"+ gcp: instance={name} zone={cfg.zone} machine-type={machine_type}"
@@ -116,30 +124,47 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     created = {"ok": False}
 
     def provision():
-        try:
-            run_cli(
-                build_create_command(
-                    cfg,
-                    function,
-                    name=name,
-                    machine_type=machine_type,
-                    accelerator=accelerator,
-                ),
-                label=f"gcloud compute instances create {name}",
-                timeout=900,
-                dry_run=cfg.dry_run,
-                policy=GCP_RETRY_POLICY,
-            )
-        except CloudCliError as exc:
-            if ALREADY_EXISTS not in str(exc).lower():
-                raise
-            # A retried create whose first attempt actually landed. The box
-            # exists and is billing, so it must be torn down — reporting
-            # "was never created" here would be actively wrong.
-            print(
-                f"+ gcp: {name} already exists — an earlier attempt landed; continuing with it",
-                flush=True,
-            )
+        last_exc: Optional[CloudCliError] = None
+        for idx, (cand_machine, cand_accel) in enumerate(shape_candidates):
+            try:
+                run_cli(
+                    build_create_command(
+                        cfg,
+                        function,
+                        name=name,
+                        machine_type=cand_machine,
+                        accelerator=cand_accel,
+                    ),
+                    label=f"gcloud compute instances create {name}",
+                    timeout=900,
+                    dry_run=cfg.dry_run,
+                    policy=GCP_RETRY_POLICY,
+                )
+                break
+            except CloudCliError as exc:
+                if ALREADY_EXISTS in str(exc).lower():
+                    # A retried create whose first attempt actually landed. The box
+                    # exists and is billing, so it must be torn down — reporting
+                    # "was never created" here would be actively wrong.
+                    print(
+                        f"+ gcp: {name} already exists — an earlier attempt landed; "
+                        "continuing with it",
+                        flush=True,
+                    )
+                    break
+                last_exc = exc
+                if idx + 1 < len(shape_candidates) and is_capacity_error(str(exc), "gcp"):
+                    next_m, next_a = shape_candidates[idx + 1]
+                    print(
+                        f"+ gcp: {cand_machine}"
+                        + (f" ({cand_accel})" if cand_accel else "")
+                        + f" unavailable (capacity); failing over to {next_m}"
+                        + (f" ({next_a})" if next_a else "")
+                        + "...",
+                        flush=True,
+                    )
+                    continue
+                raise last_exc
         created["ok"] = True
         _config_ssh(cfg)
         return (ssh_alias(cfg, name), None)
@@ -220,6 +245,38 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 def ssh_alias(cfg, name: str) -> str:
     """The alias `gcloud compute config-ssh` writes for this instance."""
     return f"{name}.{cfg.zone}.{cfg.project}"
+
+
+def resolve_shapes(cfg, function) -> list[tuple]:
+    """Return ordered ``(machine_type, accelerator_or_None)`` candidates (#272)."""
+    if cfg.machine_type:
+        return [resolve_shape(cfg, function)]
+    labels = resolve_gpu_labels(function, GCP_GPUS)
+    if not labels:
+        return [(select_machine(function, GCP_CPU_SHAPES, cloud="GCE").name, None)]
+    count = gpu_count(function)
+    shapes: list[tuple] = []
+    last_err: Optional[CloudCliError] = None
+    for label in labels:
+        entry = GCP_GPUS[label]
+        try:
+            selected = select_machine(
+                function,
+                entry.offerings,
+                cloud="GCE",
+                gpus=count,
+                gpu_label=label,
+            )
+        except CloudCliError as exc:
+            last_err = exc
+            continue
+        accel = _accelerator_value(entry.accelerator, count) if entry.attached else None
+        pair = (selected.name, accel)
+        if pair not in shapes:
+            shapes.append(pair)
+    if not shapes and last_err is not None:
+        raise last_err
+    return shapes
 
 
 def resolve_shape(cfg, function) -> tuple:

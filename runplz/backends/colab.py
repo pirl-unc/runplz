@@ -24,6 +24,7 @@ __all__ = [
     "collect",
     "build_colab_mount_specs",
     "gpu_flag_for",
+    "gpu_flags_for",
     "SESSION_PREFIX",
     "REMOTE_WORKSPACE",
     "REMOTE_OUT",
@@ -83,6 +84,7 @@ _COLAB_VRAM_LADDER = (
     (80, "H100"),
     (96, "G4"),
 )
+_COLAB_VRAM_BY_MODEL = {model: vram for vram, model in _COLAB_VRAM_LADDER}
 
 # Single-shape / high-RAM-only accelerators reject `shape=hm` with HTTP 400 on
 # `/tun/m/assign` (G4, H100) or emit a warning (L4); omit `--high-mem` even when
@@ -704,8 +706,51 @@ _tail_until_done(_JOB_LOG, _TAIL_OFFSET, _WORKER_PID, _DONE_FLAG)
 )
 
 
+def gpu_flags_for(
+    gpu: Any,
+    min_gpu_memory: Optional[float],
+    min_gpus: int = 1,
+) -> list[str]:
+    """Translate ``(gpu, min_gpu_memory, min_gpus)`` into ordered ``colab --gpu`` flags (#272).
+
+    Accepts a single GPU string or an ordered fallback list (e.g.
+    ``["A100", "L4", "T4"]``). Returns ``[]`` for CPU runtimes. Raises
+    ``ValueError`` on multi-GPU requests or unsupported GPU models.
+    """
+    if min_gpus > 1:
+        raise ValueError(
+            f"Google Colab supports at most 1 GPU per session (got min_gpus={min_gpus}). "
+            "Use modal, brev, gcp, or aws for multi-GPU jobs."
+        )
+    if gpu is None and min_gpu_memory is None:
+        return []
+    if gpu is not None:
+        raw_items = list(gpu) if isinstance(gpu, (list, tuple)) else [gpu]
+        flags: list[str] = []
+        for item in raw_items:
+            key = str(item).strip().lower()
+            mapped = _COLAB_GPU_ALIASES.get(key)
+            if mapped is None:
+                supported = ", ".join(sorted(set(_COLAB_GPU_ALIASES.values())))
+                raise ValueError(
+                    f"GPU {item!r} is not supported on Google Colab. "
+                    f"Supported Colab GPUs: {supported}."
+                )
+            if mapped not in flags:
+                flags.append(mapped)
+        return flags
+    assert min_gpu_memory is not None
+    for vram_gb, model in _COLAB_VRAM_LADDER:
+        if min_gpu_memory <= vram_gb:
+            return [model]
+    raise ValueError(
+        f"min_gpu_memory={min_gpu_memory!r} GB exceeds the largest Google Colab GPU "
+        f"({_COLAB_VRAM_LADDER[-1][1]} = {_COLAB_VRAM_LADDER[-1][0]} GB)."
+    )
+
+
 def gpu_flag_for(
-    gpu: Optional[str],
+    gpu: Any,
     min_gpu_memory: Optional[float],
     min_gpus: int = 1,
 ) -> Optional[str]:
@@ -715,30 +760,8 @@ def gpu_flag_for(
     Raises ValueError on multi-GPU requests or unsupported GPU models so users
     never hit colab-cli's silent fallback to A100.
     """
-    if min_gpus > 1:
-        raise ValueError(
-            f"Google Colab supports at most 1 GPU per session (got min_gpus={min_gpus}). "
-            "Use modal, brev, gcp, or aws for multi-GPU jobs."
-        )
-    if gpu is None and min_gpu_memory is None:
-        return None
-    if gpu is not None:
-        key = gpu.strip().lower()
-        mapped = _COLAB_GPU_ALIASES.get(key)
-        if mapped is None:
-            supported = ", ".join(sorted(set(_COLAB_GPU_ALIASES.values())))
-            raise ValueError(
-                f"GPU {gpu!r} is not supported on Google Colab. Supported Colab GPUs: {supported}."
-            )
-        return mapped
-    assert min_gpu_memory is not None
-    for vram_gb, model in _COLAB_VRAM_LADDER:
-        if min_gpu_memory <= vram_gb:
-            return model
-    raise ValueError(
-        f"min_gpu_memory={min_gpu_memory!r} GB exceeds the largest Google Colab GPU "
-        f"({_COLAB_VRAM_LADDER[-1][1]} = {_COLAB_VRAM_LADDER[-1][0]} GB)."
-    )
+    flags = gpu_flags_for(gpu, min_gpu_memory, min_gpus)
+    return flags[0] if flags else None
 
 
 def _colab_base_cmd(
@@ -1177,6 +1200,18 @@ def _run_colab_exec(
     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
 
+_COLAB_CAPACITY_RE = re.compile(
+    r"(?<![0-9a-f])503(?![0-9a-f])|service unavailable|no backend|"
+    r"cannot connect to gpu|unable to assign|cannot assign|resource exhausted|"
+    r"not available|out of capacity",
+    re.IGNORECASE,
+)
+
+
+def _is_colab_capacity_error(text: str) -> bool:
+    return bool(text and _COLAB_CAPACITY_RE.search(text))
+
+
 def _run_colab(
     cmd: list[str],
     *,
@@ -1185,6 +1220,7 @@ def _run_colab(
     retries: int = 1,
     cmd_timeout: Optional[float] = 300.0,
     backoff_s: float = _TRANSIENT_BACKOFF_S,
+    fail_fast_on_capacity: bool = False,
 ) -> subprocess.CompletedProcess:
     print("+ " + " ".join(shlex.quote(part) for part in cmd), flush=True)
     if dry_run:
@@ -1192,17 +1228,43 @@ def _run_colab(
     last_result: Optional[subprocess.CompletedProcess] = None
     for attempt in range(1, max(1, retries) + 1):
         try:
-            result = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                check=False,
-                timeout=cmd_timeout,
-            )
+            if fail_fast_on_capacity:
+                result = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=cmd_timeout,
+                )
+                if result.stdout:
+                    sys.stdout.write(result.stdout)
+                    sys.stdout.flush()
+                if result.stderr:
+                    sys.stderr.write(result.stderr)
+                    sys.stderr.flush()
+            else:
+                result = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                    timeout=cmd_timeout,
+                )
         except subprocess.TimeoutExpired:
             result = subprocess.CompletedProcess(cmd, 124, stdout="", stderr="timed out")
         last_result = result
         if result.returncode == 0 or attempt >= retries:
             break
+        if fail_fast_on_capacity:
+            combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+            if _is_colab_capacity_error(combined):
+                print(
+                    "[runplz] colab provisioning hit deterministic capacity exhaustion; "
+                    "failing over immediately...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
         wait_s = backoff_s * attempt
         print(
             f"[runplz] colab command failed (rc={result.returncode}); "
@@ -1213,11 +1275,16 @@ def _run_colab(
         time.sleep(wait_s)
     assert last_result is not None
     if check and last_result.returncode != 0:
-        raise subprocess.CalledProcessError(last_result.returncode, cmd)
+        raise subprocess.CalledProcessError(
+            last_result.returncode,
+            cmd,
+            output=last_result.stdout,
+            stderr=last_result.stderr,
+        )
     return last_result
 
 
-def _validate_function(function, cfg) -> tuple[Optional[str], Optional[str], bool]:
+def _validate_function(function, cfg) -> tuple[list[str], Optional[str], bool]:
     if function.image.dockerfile is not None:
         raise ValueError(
             f"@app.function({function.name}): the Google Colab backend runs on Google-managed "
@@ -1229,19 +1296,19 @@ def _validate_function(function, cfg) -> tuple[Optional[str], Optional[str], boo
             f"min_disk={function.min_disk!r} is not supported on the Google Colab backend. "
             "Colab manages VM disk capacity automatically; remove min_disk or use brev/gcp/aws."
         )
-    gpu_flag = gpu_flag_for(
+    gpu_choices = gpu_flags_for(
         function.gpu, function.min_gpu_memory, getattr(function, "min_gpus", 1) or 1
     )
     tpu_flag = cfg.tpu.strip().upper() if cfg.tpu else None
-    if gpu_flag and tpu_flag:
+    if gpu_choices and tpu_flag:
         raise ValueError(
-            f"@app.function({function.name}): cannot request both gpu={gpu_flag!r} and "
+            f"@app.function({function.name}): cannot request both gpu={gpu_choices[0]!r} and "
             f"ColabConfig(tpu={tpu_flag!r}) on the same Colab session."
         )
     want_high_mem = cfg.high_mem or (function.min_memory is not None and function.min_memory > 12)
-    if want_high_mem and (tpu_flag is not None or gpu_flag in _HIGH_MEM_ONLY_ACCELERATORS):
+    if want_high_mem and tpu_flag is not None:
         want_high_mem = False
-    return gpu_flag, tpu_flag, want_high_mem
+    return gpu_choices, tpu_flag, want_high_mem
 
 
 def build_colab_mount_specs(resolved_volumes, cfg) -> tuple[list[dict[str, Any]], list[Any]]:
@@ -1330,7 +1397,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
 
     cfg = resolve_backend_config(app, "colab", function)
     effective_detach = cfg.detach if detach is None else bool(detach)
-    gpu_flag, tpu_flag, want_high_mem = _validate_function(function, cfg)
+    gpu_choices, tpu_flag, want_high_mem = _validate_function(function, cfg)
     if not cfg.dry_run:
         _ensure_colab_cli()
 
@@ -1382,30 +1449,41 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
         client_oauth_config=cfg.client_oauth_config,
     )
 
-    worker_src = _WORKER_TEMPLATE.format(
-        workspace=REMOTE_WORKSPACE,
-        out_dir=REMOTE_OUT,
-        repo_tar=_REMOTE_REPO_TAR,
-        out_tar=_REMOTE_OUT_TAR,
-        result_json=_REMOTE_RESULT_JSON,
-        done_flag=_REMOTE_DONE_FLAG,
-        image_ops=image_ops,
-        container_env=container_env,
-        preconditions=dict(function.preconditions),
-        timeout=timeout_s,
-    )
-    if mount_specs:
-        worker_src = worker_src.replace("_MOUNT_SPECS = []", f"_MOUNT_SPECS = {mount_specs!r}", 1)
-    runner_src = _RUNNER_TEMPLATE.format(
-        worker_py=_REMOTE_WORKER_PY,
-        job_log=_REMOTE_JOB_LOG,
-        tail_offset=_REMOTE_TAIL_OFFSET,
-        worker_pid=_REMOTE_WORKER_PID,
-        done_flag=_REMOTE_DONE_FLAG,
-        worker_src=worker_src,
-    )
-    if effective_detach:
-        runner_src = runner_src.replace("_DETACH = False", "_DETACH = True", 1)
+    def _render_runner_src(allocated_gpu: Optional[str]) -> str:
+        env_for_run = dict(container_env)
+        if allocated_gpu:
+            env_for_run.setdefault("RUNPLZ_GPU", allocated_gpu)
+            known_vram = _COLAB_VRAM_BY_MODEL.get(allocated_gpu)
+            if known_vram is not None:
+                env_for_run.setdefault("RUNPLZ_GPU_VRAM_GB", str(known_vram))
+        worker_src = _WORKER_TEMPLATE.format(
+            workspace=REMOTE_WORKSPACE,
+            out_dir=REMOTE_OUT,
+            repo_tar=_REMOTE_REPO_TAR,
+            out_tar=_REMOTE_OUT_TAR,
+            result_json=_REMOTE_RESULT_JSON,
+            done_flag=_REMOTE_DONE_FLAG,
+            image_ops=image_ops,
+            container_env=env_for_run,
+            preconditions=dict(function.preconditions),
+            timeout=timeout_s,
+        )
+        if mount_specs:
+            worker_src = worker_src.replace(
+                "_MOUNT_SPECS = []", f"_MOUNT_SPECS = {mount_specs!r}", 1
+            )
+        rendered = _RUNNER_TEMPLATE.format(
+            worker_py=_REMOTE_WORKER_PY,
+            job_log=_REMOTE_JOB_LOG,
+            tail_offset=_REMOTE_TAIL_OFFSET,
+            worker_pid=_REMOTE_WORKER_PID,
+            done_flag=_REMOTE_DONE_FLAG,
+            worker_src=worker_src,
+        )
+        if effective_detach:
+            rendered = rendered.replace("_DETACH = False", "_DETACH = True", 1)
+        return rendered
+
     attach_src = _ATTACH_TEMPLATE.format(
         job_log=_REMOTE_JOB_LOG,
         tail_offset=_REMOTE_TAIL_OFFSET,
@@ -1421,7 +1499,6 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
         local_out_tar = tmp_dir / "out.tar.gz"
         local_result = tmp_dir / "result.json"
 
-        local_runner.write_text(runner_src)
         local_attach.write_text(attach_src)
         local_secrets: Optional[Path] = None
         if secret_env:
@@ -1448,41 +1525,69 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
             upload_timeout = min(1800.0, max(300.0, size_mb * 2.0))
             print(f"+ packed repo archive: {size_mb:.2f} MB", flush=True)
 
-        def _provision(sess: str, *, allow_high_mem: bool) -> None:
-            cmd = [*base_cmd, "new", "-s", sess]
-            if gpu_flag:
-                cmd += ["--gpu", gpu_flag]
-            if tpu_flag:
-                cmd += ["--tpu", tpu_flag]
-            if allow_high_mem:
-                cmd.append("--high-mem")
-            try:
-                _run_colab(
-                    cmd,
-                    dry_run=cfg.dry_run,
-                    retries=_TRANSIENT_ATTEMPTS,
-                    cmd_timeout=300.0,
-                    backoff_s=5.0,
+        def _provision(sess: str, *, allow_high_mem: bool) -> Optional[str]:
+            candidates: list[Optional[str]] = list(gpu_choices) if gpu_choices else [None]
+            last_exc: Optional[subprocess.CalledProcessError] = None
+            for idx, gpu_choice in enumerate(candidates):
+                shape_high_mem = (
+                    allow_high_mem
+                    and tpu_flag is None
+                    and gpu_choice not in _HIGH_MEM_ONLY_ACCELERATORS
                 )
-            except subprocess.CalledProcessError:
-                if not (allow_high_mem and cfg.fallback_to_standard_mem):
-                    raise
-                fallback_cmd = [part for part in cmd if part != "--high-mem"]
-                print(
-                    "[runplz] colab --high-mem provisioning failed; "
-                    "retrying standard memory shape...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                _run_colab(
-                    fallback_cmd,
-                    dry_run=cfg.dry_run,
-                    retries=_TRANSIENT_ATTEMPTS,
-                    cmd_timeout=300.0,
-                    backoff_s=5.0,
-                )
+                cmd = [*base_cmd, "new", "-s", sess]
+                if gpu_choice:
+                    cmd += ["--gpu", gpu_choice]
+                if tpu_flag:
+                    cmd += ["--tpu", tpu_flag]
+                if shape_high_mem:
+                    cmd.append("--high-mem")
+                try:
+                    _run_colab(
+                        cmd,
+                        dry_run=cfg.dry_run,
+                        retries=_TRANSIENT_ATTEMPTS,
+                        cmd_timeout=300.0,
+                        backoff_s=5.0,
+                        fail_fast_on_capacity=True,
+                    )
+                    return gpu_choice
+                except subprocess.CalledProcessError as exc:
+                    last_exc = exc
+                    if shape_high_mem and cfg.fallback_to_standard_mem:
+                        fallback_cmd = [part for part in cmd if part != "--high-mem"]
+                        print(
+                            "[runplz] colab --high-mem provisioning failed; "
+                            "retrying standard memory shape...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        try:
+                            _run_colab(
+                                fallback_cmd,
+                                dry_run=cfg.dry_run,
+                                retries=_TRANSIENT_ATTEMPTS,
+                                cmd_timeout=300.0,
+                                backoff_s=5.0,
+                                fail_fast_on_capacity=True,
+                            )
+                            return gpu_choice
+                        except subprocess.CalledProcessError as fb_exc:
+                            last_exc = fb_exc
+                    if idx + 1 < len(candidates):
+                        next_gpu = candidates[idx + 1]
+                        print(
+                            f"[runplz] colab GPU {gpu_choice!r} unavailable; "
+                            f"failing over to {next_gpu!r}...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    raise last_exc
+            assert last_exc is not None
+            raise last_exc
 
-        _provision(session, allow_high_mem=want_high_mem)
+        allocated_gpu = _provision(session, allow_high_mem=want_high_mem)
+        local_runner.write_text(_render_runner_src(allocated_gpu))
         session_active = True
         try:
             try:
@@ -1517,10 +1622,11 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                     ) from upload_exc
                 session_active = False
                 session = _session_name(app.name, function.name)
-                _provision(
+                allocated_gpu = _provision(
                     session,
                     allow_high_mem=want_high_mem and not cfg.fallback_to_standard_mem,
                 )
+                local_runner.write_text(_render_runner_src(allocated_gpu))
                 session_active = True
                 _run_colab(
                     [*base_cmd, "upload", "-s", session, str(local_repo_tar), _REMOTE_REPO_TAR],

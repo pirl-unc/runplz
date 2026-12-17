@@ -92,6 +92,13 @@ def main(argv=None):
         help="[ssh|slurm] SSH endpoint (hostname, user@host, or ~/.ssh/config alias).",
     )
     p.add_argument(
+        "--gpu",
+        help=(
+            "Override GPU spec for this run (e.g. 'L4', 'A100,L4,T4' ordered fallback, "
+            "or 'none' for CPU)."
+        ),
+    )
+    p.add_argument(
         "--no-build", action="store_true", help="[local] Skip docker build (reuse tagged image)."
     )
     p.add_argument(
@@ -124,6 +131,9 @@ def main(argv=None):
         p.error(f"script not found: {script_path}")
 
     app = _load_app(script_path)
+
+    if args.gpu is not None:
+        _apply_cli_gpu_override(app, args.gpu, p.error)
 
     # Before binding: bind() would reject a function-less script with a
     # generic message, and this one names the script and says what to add.
@@ -313,6 +323,36 @@ def _add_bool_flag(parser, flag, dest, has_default, default_value):
         action="store_false",
         default=argparse.SUPPRESS,
     )
+
+
+def _apply_cli_gpu_override(app, raw_gpu: str, fail) -> None:
+    """Apply ``runplz --gpu <spec>`` (single SKU, comma fallback list, or 'none') (#272)."""
+    text = raw_gpu.strip()
+    if not text:
+        fail("--gpu must not be empty.")
+    if text.lower() == "none":
+        parsed_gpu: object = None
+    elif "," in text:
+        parts = [tok.strip() for tok in text.split(",")]
+        if any(not p for p in parts):
+            fail(f"--gpu contains an empty entry: {raw_gpu!r}.")
+        deduped: list[str] = []
+        for tok in parts:
+            if tok not in deduped:
+                deduped.append(tok)
+        parsed_gpu = deduped
+    else:
+        parsed_gpu = text
+
+    fns = list(app.functions.values())
+    if not fns:
+        return
+    gpu_fns = [fn for fn in fns if fn.gpu is not None or fn.min_gpu_memory is not None]
+    targets = gpu_fns if (len(fns) > 1 and gpu_fns) else fns
+    for fn in targets:
+        fn.gpu = parsed_gpu
+        if parsed_gpu is None:
+            fn.min_gpu_memory = None
 
 
 def _install_default_entrypoint_or_error(app, script_path, fail):

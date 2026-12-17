@@ -38,7 +38,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
@@ -401,7 +401,7 @@ class Function:
         fn: Callable,
         *,
         image: Image,
-        gpu: Optional[str],
+        gpu: Optional[Union[str, Sequence[str]]],
         timeout: int,
         env: dict,
         min_cpu: Optional[float] = None,
@@ -419,9 +419,10 @@ class Function:
     ):
         fn_name: str = getattr(fn, "__name__")
         resolved_min_gpus = 1 if min_gpus is None else min_gpus
+        normalized_gpu = _normalize_gpu_spec(fn_name, gpu)
         _validate_resources(
             fn_name=fn_name,
-            gpu=gpu,
+            gpu=normalized_gpu,
             min_cpu=min_cpu,
             min_memory=min_memory,
             min_gpu_memory=min_gpu_memory,
@@ -437,7 +438,7 @@ class Function:
         self.outputs = _validate_outputs(fn_name, outputs)
         # Resource requests — all minimums. Units: vCPUs (float OK), GB for
         # everything memory/disk-related.
-        self.gpu = gpu
+        self.gpu = normalized_gpu
         self.min_cpu = min_cpu
         self.min_memory = min_memory
         self.min_gpu_memory = min_gpu_memory
@@ -1061,7 +1062,7 @@ class App:
         self,
         *,
         image: Image,
-        gpu: Optional[str] = None,
+        gpu: Optional[Union[str, Sequence[str]]] = None,
         min_cpu: Optional[float] = None,
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
@@ -1508,10 +1509,46 @@ def _validate_secrets(fn_name: str, secrets, *, env_keys) -> tuple[str, ...]:
     return normalize_secrets(fn_name, secrets, env_keys=env_keys)
 
 
+def _normalize_gpu_spec(
+    fn_name: str, gpu: Optional[Union[str, Sequence[str]]]
+) -> Optional[Union[str, list[str]]]:
+    """Validate and normalize ``gpu=`` (single SKU string or ordered fallback list) (#272)."""
+    if gpu is None:
+        return None
+    if isinstance(gpu, str):
+        cleaned = gpu.strip()
+        if not cleaned:
+            raise ValueError(
+                f"@app.function({fn_name}): gpu must be a non-empty string, "
+                "non-empty sequence of strings, or None."
+            )
+        return cleaned
+    if isinstance(gpu, (list, tuple)):
+        if not gpu:
+            raise ValueError(
+                f"@app.function({fn_name}): gpu fallback sequence must be non-empty; got {gpu!r}."
+            )
+        out: list[str] = []
+        for item in gpu:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"@app.function({fn_name}): every gpu fallback entry must be a non-empty "
+                    f"string; got {item!r}."
+                )
+            tok = item.strip()
+            if tok not in out:
+                out.append(tok)
+        return out
+    raise ValueError(
+        f"@app.function({fn_name}): gpu must be a non-empty string, "
+        f"non-empty sequence of strings, or None; got {gpu!r}."
+    )
+
+
 def _validate_resources(
     *,
     fn_name: str,
-    gpu: Optional[str],
+    gpu: Optional[Union[str, Sequence[str]]],
     min_cpu: Optional[float],
     min_memory: Optional[float],
     min_gpu_memory: Optional[float],
@@ -1520,8 +1557,7 @@ def _validate_resources(
     local_nvme_gb: Optional[float] = None,
     timeout: int,
 ):
-    if gpu is not None and (not isinstance(gpu, str) or not gpu.strip()):
-        raise ValueError(f"@app.function({fn_name}): gpu must be a non-empty string or None.")
+    _normalize_gpu_spec(fn_name, gpu)
     positive = {
         "min_cpu": min_cpu,
         "min_memory": min_memory,

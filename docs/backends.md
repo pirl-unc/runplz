@@ -32,13 +32,15 @@ All memory/disk fields are in **GB**; GPU counts are positive integers.
 
 | Kwarg | `local` | `brev` | `gcp` / `aws` | `modal` | `slurm` | `ssh` | `colab` | `cloudflare` |
 |---|---|---|---|---|---|---|---|---|
-| `gpu` | — | `--gpu-name` | machine / accelerator | `gpu=` | `--gres=gpu:...` + `gpu_partition` | spec warn | `--gpu` | raises (CPU-only) |
+| `gpu` | — | `--gpu-name` (ordered fallback) | machine / accelerator (ordered fallback) | `gpu=` (native list fallback) | `--gres=gpu:...` + `gpu_partition` | spec warn | `--gpu` (fast 503 failover) | raises (CPU-only) |
 | `min_gpus` | — | `--min-gpus` | multi-GPU shape | `:N` suffix | `--gres=gpu:...:N` | spec warn | raises if >1 | raises |
 | `min_cpu` | — | `--min-vcpu` | shape filter | `cpu=` | `--cpus-per-task` | spec warn | — | shape (<=4 vCPU) |
 | `min_memory` | — | `--min-ram` | shape filter | `memory=` (MB) | `--mem=...M` | spec warn | `--high-mem` (>12 GB) | shape (<=12 GiB) |
 | `min_gpu_memory` | — | `--min-vram` | VRAM shape filter | VRAM suffix / ladder | — | spec warn | VRAM ladder | raises |
 | `min_disk` | — | `--min-disk` | boot / EBS GB | raises (use Volume) | — | — | raises | shape (<=20 GB) |
 | `local_nvme_gb` | temp `/scratch` | NVMe / `/tmp` -> `/scratch` | GCP Local SSD / AWS NVMe -> `/scratch` | `/tmp/runplz-scratch` | `--tmp` or `--gres=tmp:` + `$SLURM_TMPDIR` -> `/scratch` | NVMe / `/tmp` -> `/scratch` | `/tmp/runplz-scratch` | disk check (<=20 GB) + `/tmp/runplz-scratch` |
+
+**Ordered GPU fallback & worker hardware env vars:** pass an ordered list such as `gpu=["A100", "L4", "T4"]` (or CLI `--gpu A100,L4,T4`) to fail over immediately when the top tier hits deterministic capacity exhaustion (Colab HTTP 503 / `--high-mem` fallback, GCP `ZONE_RESOURCE_POOL_EXHAUSTED`, AWS `InsufficientInstanceCapacity`, Brev ranked search, Modal native fallback). Inside the worker, `runplz.bootstrap` exposes `$RUNPLZ_GPU` (e.g. `A100`, `L4`, `T4`) and `$RUNPLZ_GPU_VRAM_GB` across all backends via backend metadata or `nvidia-smi`.
 
 `local_nvme_gb` exposes fast ephemeral scratch via `$RUNPLZ_SCRATCH` (automatically created by `runplz.bootstrap`). On GCP it attaches `ceil(local_nvme_gb / 375)` `--local-ssd=interface=NVME` partitions (snapped to valid GCE counts 1..8, 16, 24); on GCP/AWS/Brev/SSH `prepare_local_nvme_scratch()` formats/mounts unmounted local NVMe drives (RAID-0 when multiple + `mdadm`) at `/mnt/runplz-scratch` and bind-mounts `/scratch` into Docker containers.
 

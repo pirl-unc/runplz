@@ -26,9 +26,12 @@ from runplz.backends.provisioning import (
     AWS_TEARDOWN_POLICY,
     CloudCliError,
     apply_teardown,
+    gpu_candidates,
     gpu_count,
+    is_capacity_error,
     make_instance_name,
     resolve_gpu_label,
+    resolve_gpu_labels,
     run_cli,
     select_machine,
     split_instance_name,
@@ -41,6 +44,7 @@ from runplz.config import resolve_backend_config
 __all__ = [
     "run",
     "resolve_instance_type",
+    "resolve_instance_types",
     "instance_type_has_gpu",
     "resolve_ami",
     "build_run_instances_command",
@@ -136,7 +140,11 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         )
 
     name = make_instance_name(app.name, function.name)
-    instance_type = resolve_instance_type(cfg, function)
+    if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.instance_type:
+        type_candidates = resolve_instance_types(cfg, function)
+    else:
+        type_candidates = [resolve_instance_type(cfg, function)]
+    instance_type = type_candidates[0]
     state = {"instance_id": None}
 
     print(
@@ -147,22 +155,38 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 
     def provision():
         ami = cfg.ami or resolve_ami(cfg, function)
-        created = run_cli(
-            build_run_instances_command(
-                cfg,
-                function,
-                name=name,
-                instance_type=instance_type,
-                ami=ami,
-                # Known only for the AMIs runplz resolves itself.
-                root_device=None if cfg.ami else DEFAULT_ROOT_DEVICE,
-            ),
-            label=f"aws ec2 run-instances ({name})",
-            timeout=900,
-            policy=AWS_RETRY_POLICY,
-            dry_run=cfg.dry_run,
-            parse_json=True,
-        )
+        created = None
+        last_exc = None
+        for idx, cand_type in enumerate(type_candidates):
+            try:
+                created = run_cli(
+                    build_run_instances_command(
+                        cfg,
+                        function,
+                        name=name,
+                        instance_type=cand_type,
+                        ami=ami,
+                        # Known only for the AMIs runplz resolves itself.
+                        root_device=None if cfg.ami else DEFAULT_ROOT_DEVICE,
+                    ),
+                    label=f"aws ec2 run-instances ({name})",
+                    timeout=900,
+                    policy=AWS_RETRY_POLICY,
+                    dry_run=cfg.dry_run,
+                    parse_json=True,
+                )
+                break
+            except CloudCliError as exc:
+                last_exc = exc
+                if idx + 1 < len(type_candidates) and is_capacity_error(str(exc), "aws"):
+                    next_type = type_candidates[idx + 1]
+                    print(
+                        f"+ aws: {cand_type} unavailable (capacity); "
+                        f"failing over to {next_type}...",
+                        flush=True,
+                    )
+                    continue
+                raise last_exc
         instance_id = _instance_id_from(created)
         state["instance_id"] = instance_id
         _wait_running(cfg, instance_id)
@@ -242,6 +266,35 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
         classify_termination=classify_termination if cfg.spot else None,
     )
+
+
+def resolve_instance_types(cfg, function) -> list[str]:
+    """Return ordered EC2 instance types matching ``function.gpu`` fallback list (#272)."""
+    if cfg.instance_type:
+        return [cfg.instance_type]
+    labels = resolve_gpu_labels(function, AWS_GPUS)
+    if not labels:
+        return [select_machine(function, AWS_CPU_SHAPES, cloud="EC2").name]
+    count = gpu_count(function)
+    types: list[str] = []
+    last_err = None
+    for label in labels:
+        try:
+            picked = select_machine(
+                function,
+                AWS_GPUS[label].offerings,
+                cloud="EC2",
+                gpus=count,
+                gpu_label=label,
+            ).name
+        except CloudCliError as exc:
+            last_err = exc
+            continue
+        if picked not in types:
+            types.append(picked)
+    if not types and last_err is not None:
+        raise last_err
+    return types
 
 
 def resolve_instance_type(cfg, function) -> str:

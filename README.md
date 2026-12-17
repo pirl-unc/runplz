@@ -106,14 +106,14 @@ Ways to invoke a decorated function:
 ## CLI cheat sheet
 
 ```bash
-# Run a script on any backend
+# Run a script on any backend (optional --gpu A100,L4,T4 overrides GPU fallback)
 runplz local      jobs/train.py [--no-build]
 runplz brev       jobs/train.py [--instance my-box]
 runplz ssh        jobs/train.py --host gpu.example.com
-runplz gcp        jobs/train.py
-runplz aws        jobs/train.py
-runplz modal      jobs/train.py [--detach]
-runplz colab      jobs/train.py [--detach]
+runplz gcp        jobs/train.py [--gpu A100,L4,T4]
+runplz aws        jobs/train.py [--gpu A100,L4,T4]
+runplz modal      jobs/train.py [--detach] [--gpu A100,L4,T4]
+runplz colab      jobs/train.py [--detach] [--gpu A100,L4,T4]
 runplz cloudflare jobs/train.py [--detach]
 runplz slurm      jobs/train.py [--host login.cluster.edu] [--detach]
 
