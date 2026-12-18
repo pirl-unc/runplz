@@ -73,6 +73,30 @@ movement separately. Include expected idle time in the interval. Retained disk
 charges after release, discounts, taxes and provider-specific invoice rules
 are outside this estimate.
 
+### Offline defaults
+
+Omit `--prices` or Python `prices=` for a small USD list-price snapshot
+dated 2026-12-18. The [snapshot](../runplz/prices.py) covers selected A2,
+G2, N2 and C3 Linux on-demand machines in `us-east1` and specified zonal
+disk types. It includes the [machine tables](https://cloud.google.com/products/compute/pricing/general-purpose),
+[accelerator prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
+[regional A2 cross-check](https://instances.usage.ai/gcp/compute/region/us-east1),
+[disk prices](https://cloud.google.com/compute/disks-image-pricing) and
+[one-minute billing minimum](https://cloud.google.com/compute/all-pricing).
+The snapshot assumes the input duration includes all billable setup, idle
+and teardown time. It adds zero additional setup seconds.
+
+```sh
+runplz plan gcp job.py --function process --duration-seconds 600 1200 --json
+```
+
+Check `estimate.rate_source`, `as_of`, `rate_urls` and `unknowns` for each
+candidate. Unpriced transfers leave the total unknown even when allocation
+costs are known. No automatic price lookup or currency conversion occurs.
+Pass a current site file for other placements, default boot disks, separate
+accelerators, spot prices, discounts or transfer rates. A supplied file
+replaces the entire snapshot. Verify prices before committing spend.
+
 ## Account for transfers
 
 `plan_transfers(..., worker_region=..., worker_zone=...)` also works
@@ -131,9 +155,36 @@ and [regional quota records](https://docs.cloud.google.com/compute/docs/referenc
 The application decides whether to queue or launch. The plan's `ok` describes
 configuration and transfer policy. Inspect quota separately for **each**
 candidate. To enforce a reservation, pin the chosen shape and zone or account
-for possible fallback before dispatch. The ledger is local to one process and
-does not lease cloud resources. Keep a shared project-wide ledger when planning
-multiple regions. The provider exception `CloudCliError.kind` distinguishes
+for possible fallback before dispatch.
+
+### Share claims across local drivers
+
+Use the **same SQLite file** in a private, persistent local directory for
+all drivers sharing a project, including drivers in different regions.
+
+```python
+from pathlib import Path
+from runplz import quota
+
+state = Path.home() / ".runplz"
+state.mkdir(mode=0o700, exist_ok=True)
+ledger = quota.Reservations(state / "pending.sqlite")
+decision = ledger.reserve(choice, observed)
+```
+
+Each reserve operation locks the database before checking a fresh snapshot
+against all outstanding requests. Keep the reservation token until the
+launch is cancelled or a new observation includes that allocation.
+`ledger.pending()` lists claims for reconciliation and `ledger.release(token)`
+is idempotent. Claims survive driver exit. Verify actual provider state
+before clearing abandoned claims. No age-based expiry can safely establish
+that a VM was never launched.
+
+Calling `Reservations()` without a path still shares state only within that
+instance. The file option coordinates cooperating processes on a single
+machine. Separate hosts need a central coordinator. Avoid placing the
+database on an object-store mount or a network filesystem. The ledger
+cannot reserve capacity with a provider. The provider exception `CloudCliError.kind` distinguishes
 `quota`, `capacity`, `validation` and `unknown`. Quota and validation errors
 stop automatic cloud allocation retries. No region changes are automatic.
 

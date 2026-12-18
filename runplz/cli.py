@@ -885,7 +885,9 @@ def _plan_main(argv):
         type=float,
         help="Predicted seconds, optionally a low and high pair.",
     )
-    p.add_argument("--prices", type=Path, help="Dated JSON rate file")
+    p.add_argument(
+        "--prices", type=Path, help="Dated JSON rate file, replacing the limited offline GCE prices"
+    )
     p.add_argument("--sizes", type=Path, help="JSON byte estimates by target")
     p.add_argument("--quota-snapshot", type=Path)
     p.add_argument(

@@ -1,14 +1,17 @@
-"""Opt-in GCE quota observations and process-local reservation accounting.
+"""Opt-in GCE quota observations and local reservation accounting.
 
 Quota headroom is not an availability probe. Missing data never grants a slot.
 """
 
 import json
 import math
+import sqlite3
 import subprocess
 import threading
 import time
 import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 __all__ = ["snapshot", "assess", "Reservations"]
 
@@ -150,22 +153,81 @@ def assess(candidate, data, *, pending=(), max_age=300, now=None):
 
 
 class Reservations:
-    """Atomically account for caller-selected candidates in one driver process."""
+    """Track pending placements across threads or drivers using one local database.
 
-    def __init__(self):
+    Each operation uses a fresh connection so processes do not inherit a shared
+    connection. Claims persist until release, including after a driver crash.
+    """
+
+    def __init__(self, path=None):
         self._lock = threading.Lock()
         self._pending = {}
+        self._path = Path(path).expanduser().resolve() if path is not None else None
+        if self._path:
+            with self._transaction() as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS runplz_pending_v1 "
+                    "(token TEXT PRIMARY KEY, candidate TEXT NOT NULL, created_at REAL NOT NULL)"
+                )
+
+    @contextmanager
+    def _transaction(self):
+        if self._path is None:
+            with self._lock:
+                yield None
+        else:
+            with closing(sqlite3.connect(self._path, timeout=10)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+
+    def _rows(self, db):
+        if db is None:
+            return {key: dict(value) for key, value in self._pending.items()}
+        rows = db.execute("SELECT token, candidate FROM runplz_pending_v1")
+        return {key: json.loads(value) for key, value in rows}
+
+    def pending(self):
+        """Return tokens and placement fields for reconciliation by trusted drivers."""
+        with self._transaction() as db:
+            return self._rows(db)
 
     def reserve(self, candidate, data, *, max_age=300):
-        with self._lock:
-            result = assess(candidate, data, pending=self._pending.values(), max_age=max_age)
+        with self._transaction() as db:
+            result = assess(candidate, data, pending=self._rows(db).values(), max_age=max_age)
             if result["status"] == "fits":
                 token = uuid.uuid4().hex
-                self._pending[token] = dict(candidate)
+                # Don't persist arbitrary plan annotations, arguments or billing data.
+                claim = {
+                    key: candidate[key]
+                    for key in (
+                        "provider",
+                        "project",
+                        "region",
+                        "provisioning",
+                        "machine",
+                        "gpu",
+                        "gpu_count",
+                        "gpu_bundled",
+                        "vcpus",
+                        "boot_type",
+                        "boot_gb",
+                        "local_ssd_gb",
+                    )
+                }
+                if db is None:
+                    self._pending[token] = claim
+                else:
+                    db.execute(
+                        "INSERT INTO runplz_pending_v1 VALUES (?, ?, ?)",
+                        (token, json.dumps(claim, allow_nan=False), time.time()),
+                    )
                 result["reservation"] = token
             return result
 
     def release(self, token):
-        """Release once cancelled or observed in the next snapshot's usage."""
-        with self._lock:
-            self._pending.pop(token, None)
+        """Release once cancelled or observed in a fresh quota snapshot."""
+        with self._transaction() as db:
+            if db is None:
+                self._pending.pop(token, None)
+            else:
+                db.execute("DELETE FROM runplz_pending_v1 WHERE token = ?", (token,))

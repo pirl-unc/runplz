@@ -215,3 +215,25 @@ including a concurrent same-content replacement and interrupted cleanup.
 Five downstream offline tests passed with cluster setup isolated. Generated
 CPU and GPU launcher blocks passed with mocked submission. No paid worker
 or live bucket was used for these tests.
+
+## Shared quota accounting and offline prices
+
+- [x] #304 Add an optional SQLite ledger for independent drivers on a single host.
+  Preserve the in-memory API. Acquire the write lock before reading pending
+  placements. Reserve only on a fresh matching quota observation and a fits
+  decision. Store only placement fields. Retain claims across a process exit
+  until explicit, idempotent release. No implicit TTL or provider writes.
+  Test with concurrent interpreters, stale data and distinct project/region scopes.
+- [x] #305 Supply a small dated USD rate snapshot for verified GCE on-demand
+  placements. Preserve site files, report provenance, and leave unpriced
+  components unknown. Keep ordinary planning offline and test partial costs,
+  stale and missing inputs, and CLI output.
+- [x] Run format, lint, tests and review. Bump the minor version for the new API.
+
+Review complete. One of four independent processes acquired the final GPU allocation. The other three saw exhausted quota. Checked the on-demand snapshot, override precedence and unknown regions. Format and lint passed. The full suite passed 2,148 tests, skipped 21 and reached 95.35% coverage.
+
+- [x] Verify the combined v5.6.0 worker changes with this feature on v5.7.0.
+
+After integrating v5.6.0, format and lint passed. The full suite reached
+95.47% coverage with 2,173 passes and 21 skips. A downstream four-container
+Docker workload verified all six transferred files and their contents.
