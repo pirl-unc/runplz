@@ -618,3 +618,22 @@ def test_real_child_processes_is_the_only_way_to_spawn_our_worker(real_child_pro
         timeout=10,
     )
     assert result.returncode == 2  # rejected the receipt, offline
+
+
+def test_guard_limits_secondary_exemptions_to_paired_stubs(sandbox_bin, request):
+    import conftest
+
+    for name in ("gcloud", "ssh", "wrapper"):
+        stub = sandbox_bin / name
+        stub.touch(mode=0o700)
+    proxy = "ProxyCommand=gcloud compute start-iap-tunnel box %p --listen-on-stdin"
+    for cmd in (["gcloud", "compute", "ssh", "box"], ["ssh", "-o", proxy, "box"]):
+        conftest._reject_billed_commands(request, (cmd,), {})
+    for cmd in (
+        ["wrapper", "gcloud"],
+        ["ssh", "/outside/gcloud"],
+        ["gcloud", "compute", "ssh", "/outside/ssh"],
+        ["ssh", "-o", proxy, "box", "/outside/gcloud"],
+    ):
+        with pytest.raises(RuntimeError, match="tried to run"):
+            conftest._reject_billed_commands(request, (cmd,), {})

@@ -271,7 +271,7 @@ def test_bind_detach_override_and_reset(tmp_path):
         app.bind("modal", detach=1)
 
 
-@pytest.mark.parametrize("backend_name", ["local", "brev", "ssh", "gcp", "aws"])
+@pytest.mark.parametrize("backend_name", ["local", "brev", "ssh", "aws"])
 @pytest.mark.parametrize("detach", [False, True])
 def test_other_backends_reject_detach(tmp_path, backend_name, detach):
     app, _ = _app(tmp_path)

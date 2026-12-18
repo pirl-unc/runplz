@@ -38,7 +38,11 @@ _GCLOUD_ROUTES = {
     ("compute", "instances", "create"): json.dumps(
         [{"name": "fake-instance", "status": "RUNNING"}]
     ),
+    ("compute", "instances", "describe"): json.dumps(
+        {"name": "fake-instance", "status": "RUNNING"}
+    ),
     ("compute", "config-ssh"): "",
+    ("compute", "ssh"): "",
     ("compute", "instances", "delete"): "",
     ("compute", "instances", "stop"): "",
     ("compute", "instances", "list"): "[]",
@@ -73,16 +77,31 @@ _OPTIONAL_OPTIONS = {
             "--maintenance-policy",
             "--boot-disk-size",
             "--boot-disk-type",
+            "--local-ssd",
             "--network",
             "--subnet",
+            "--no-address",
             "--service-account",
             "--scopes",
             "--provisioning-model",
             "--no-restart-on-failure",
+            "--max-run-duration",
+            "--instance-termination-action",
+            "--discard-local-ssds-at-termination-timestamp",
         },
+        "compute/instances/describe": {"--format"},
         "compute/config-ssh": {"--quiet"},
+        "compute/ssh": {
+            "--tunnel-through-iap",
+            "--dry-run",
+            "--quiet",
+            "--internal-ip",
+            "--ssh-key-file",
+            "--command",
+            "--ssh-flag",
+        },
         "compute/instances/delete": {"--quiet", "--delete-disks"},
-        "compute/instances/stop": {"--quiet"},
+        "compute/instances/stop": {"--quiet", "--discard-local-ssd"},
         "compute/instances/list": {"--zones"},
     },
     "aws": {
@@ -122,7 +141,9 @@ _REQUIRED_OPTIONS = {
             "--image-family",
             "--image-project",
         },
+        "compute/instances/describe": {"--project", "--zone"},
         "compute/config-ssh": {"--project"},
+        "compute/ssh": {"--project", "--zone"},
         "compute/instances/delete": {"--project", "--zone"},
         "compute/instances/stop": {"--project", "--zone"},
         # --filter is required, not incidental: a listing that dropped its
@@ -200,6 +221,7 @@ def _option_values() -> dict:
                 "--boot-disk-type": {
                     "choices": ["pd-standard", "pd-balanced", "pd-ssd", "pd-extreme"]
                 },
+                "--instance-termination-action": {"choices": ["DELETE", "STOP"]},
             },
         },
         "aws": {
@@ -440,6 +462,8 @@ elif route_name in ("ec2/describe-instances#by-id", "ec2/wait/instance-running",
         state[instance_id] = "stopped"
 elif key == ("compute", "instances", "create") and len(positional) > 3:
     state[positional[3]] = "RUNNING"
+    names[positional[3]] = dict(pair.split("=", 1) for pair in
+                                (option_value("--labels") or "").split(",") if "=" in pair)
 elif (
     key in (("compute", "instances", "delete"), ("compute", "instances", "stop"))
     and len(positional) > 3
@@ -510,6 +534,25 @@ else:
                 ],
             }}]}})
         sys.stdout.write(json.dumps({{"Reservations": reservations}}))
+    elif route_name == "compute/instances/describe":
+        iname = positional[3] if len(positional) > 3 else ""
+        if iname not in state or state[iname] == "DELETED":
+            sys.stderr.write(
+                f"ERROR: (gcloud.compute.instances.describe) The resource '{{iname}}' "
+                "was not found\\n"
+            )
+            sys.exit(1)
+        sys.stdout.write(json.dumps({{"name": iname, "status": state[iname], "id": "12345",
+                                     "labels": names[iname]}}))
+    elif route_name == "compute/ssh":
+        iname = positional[2] if len(positional) > 2 else "fake-instance"
+        if "--command" in option_names:
+            sys.exit(0)
+        user = os.environ.get("RUNPLZ_FAKE_SSH_USER", "runner")
+        key = os.environ.get("RUNPLZ_FAKE_SSH_IDENTITY", "~/.ssh/google_compute_engine")
+        sys.stdout.write(
+            f"/usr/bin/ssh -i {{key}} -o IdentitiesOnly=yes {{user}}@compute.12345\\n"
+        )
     elif route_name == "compute/instances/list":
         # Same, for gcloud -- which already keys its state by instance name,
         # so nothing extra had to be recorded. DELETED and TERMINATED drop out

@@ -297,3 +297,20 @@ def test_runs_collect_dispatches_modal_and_cloudflare(tmp_path, monkeypatch):
         min_free_bytes=4096,
         max_bytes=1024,
     )
+
+
+def test_ssh_listing_executes_multiline_source(tmp_path, monkeypatch):
+    remote = tmp_path / "out"
+    _write_manifest(remote, {})
+    (remote / "file with spaces").write_text("data")
+    real_run = subprocess.run
+
+    def run_locally(cmd, **kwargs):
+        assert cmd[0] == "ssh"
+        return real_run(["bash", "-c", cmd[-1]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_locally)
+    entries = runs._list_remote_out_entries(
+        "local", str(remote), ssh_opts=runs.SshOptions(), timeout=5
+    )
+    assert [(e.path, e.size) for e in entries] == [("file with spaces", 4)]

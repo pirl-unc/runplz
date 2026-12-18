@@ -1231,7 +1231,8 @@ class App:
           build: local-only. `False` skips `docker build` and reuses the last
             tagged image. Rejected for non-local backends.
           detach: override detach mode on backends that support it (modal,
-            cloudflare). Return after submission; collect later with `runplz collect`.
+            cloudflare, slurm, colab, gcp). Return after submission; collect
+            later with `runplz collect`.
           repo_root: skip the git lookup and use this. The CLI knows the
             script being run, which is more authoritative than the module a
             function happens to be defined in — and it saves a second
@@ -1404,7 +1405,7 @@ class App:
         detach = call_kwargs.get("detach")
         if detach is not None:
             return bool(detach)
-        if self._backend in ("modal", "cloudflare", "slurm", "colab"):
+        if self._backend and registry.get(self._backend).accepts_detach:
             cfg = resolve_backend_config(self, self._backend, function)
             return bool(getattr(cfg, "detach", False))
         return False
@@ -1483,7 +1484,7 @@ class App:
                         function=function.name,
                     )
 
-        if ret is not None:
+        if detached or ret is not None:
             return ret
         found, decoded = read_rpc_result(outputs_dir)
         if found:

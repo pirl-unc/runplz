@@ -30,6 +30,7 @@ import dataclasses
 import importlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -175,6 +176,12 @@ def _recorded_ssh_opts(outputs_dir: Path) -> SshOptions:
     EC2 instance whose IP didn't exist when you wrote your ssh config) would
     fail to authenticate even though the dispatch itself worked.
     """
+    if _manifest_backend(outputs_dir) == "gcp":
+        manifest = read_manifest(outputs_dir)
+        if manifest.get("detached") or (manifest.get("gcp") or {}).get("iap_tunnel"):
+            from runplz.backends import gcp
+
+            return gcp.launch_ssh_options(outputs_dir)
     return read_local_ssh_options(outputs_dir)
 
 
@@ -197,6 +204,8 @@ def tail(
         host_override=host_override,
         run_id_override=run_id_override,
     )
+    if not host_override and manifest.get("backend") == "gcp" and manifest.get("detached"):
+        _require_live_gcp(outputs_dir)
     log_path = remote_shell_path(f"{meta}/last.log")
     flags = "-F" if follow else f"-n {int(lines)}"
     remote_cmd = f'tail {flags} "{log_path}"'
@@ -232,6 +241,9 @@ def status(
             if summary:
                 print(f"metrics: {summary}")
             return 0
+        if backend_name == "gcp" and manifest_local.get("detached"):
+            mod = importlib.import_module("runplz.backends.gcp")
+            return mod.status(outputs_dir)
         mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "status"):
             return mod.status(outputs_dir)
@@ -423,7 +435,12 @@ def kill(
     error, so an already-dead run prints its state and returns 0.
     """
     if not host_override and not run_id_override and not ssh_overrides:
-        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        manifest_local = read_manifest(outputs_dir)
+        backend_name = manifest_local.get("backend")
+        if backend_name == "gcp" and manifest_local.get("detached"):
+            mod = importlib.import_module("runplz.backends.gcp")
+            return mod.kill(outputs_dir)
+        mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "kill"):
             return mod.kill(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(
@@ -670,6 +687,7 @@ def _collect_from_publication(
     min_free_bytes: Optional[int],
     max_bytes: Optional[int],
     dry_run: bool,
+    receipt=None,
 ) -> int:
     from runplz.storage.collection import (
         CollectionEntry,
@@ -684,12 +702,13 @@ def _collect_from_publication(
     )
 
     receipt_path = outputs_dir / PUBLICATION_RECEIPT_RELPATH
-    if not receipt_path.is_file():
-        raise ManifestNotFound(
-            f"No publication receipt at {receipt_path}. Pass --outputs-dir pointing to a run "
-            "that declared outputs=."
-        )
-    receipt = read_publication_receipt(receipt_path)
+    if receipt is None:
+        if not receipt_path.is_file():
+            raise ManifestNotFound(
+                f"No publication receipt at {receipt_path}. Pass --outputs-dir pointing to a run "
+                "that declared outputs=."
+            )
+        receipt = read_publication_receipt(receipt_path)
     published_dests = [d for d in receipt.destinations if d.status == "published"]
     if destination is None:
         if len(published_dests) == 1:
@@ -768,7 +787,7 @@ def _list_remote_out_entries(
         "            rel = os.path.relpath(p, root).replace(os.sep, '/')\n"
         "            print(f'{os.path.getsize(p)}\\t{rel}')\n"
     )
-    remote_cmd = f'python3 -c {json.dumps(py_code)} "{out_shell}"'
+    remote_cmd = f'python3 -c {shlex.quote(py_code)} "{out_shell}"'
     cmd = ["ssh", *ssh_cmd_opts(ssh_opts), target, remote_cmd]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=min(timeout, 120))
     if r.returncode != 0:
@@ -860,6 +879,14 @@ def _collect_ssh(
     return 0
 
 
+def _require_live_gcp(outputs_dir: Path) -> None:
+    from runplz.backends import gcp
+
+    state = gcp.instance_state(gcp.load_launch(outputs_dir)["gcp"])
+    if state != "RUNNING":
+        raise RuntimeError(f"GCP VM is {state}. VM-local files and logs are unavailable.")
+
+
 def collect(
     outputs_dir: Path,
     *,
@@ -882,14 +909,34 @@ def collect(
     manifest_backend = _manifest_backend(out_dir)
     pub_path = out_dir / PUBLICATION_RECEIPT_RELPATH
 
+    receipt = None
+    use_receipt = pub_path.is_file()
+    if (
+        manifest_backend == "gcp"
+        and not host_override
+        and not run_id_override
+        and read_manifest(out_dir).get("detached")
+    ):
+        from runplz.backends import gcp
+
+        launch = gcp.load_launch(out_dir)
+        use_receipt = bool(launch["outputs"])
+        if use_receipt:
+            receipt = gcp.recover_publication(launch, destination)
+        else:
+            if destination:
+                raise ValueError("This GCP run has no declared output destinations.")
+            _require_live_gcp(out_dir)
+
     if destination is not None or (
-        pub_path.is_file()
+        use_receipt
         and not host_override
         and not run_id_override
         and manifest_backend not in _DETACHED_BACKEND_MODULES
     ):
         return _collect_from_publication(
             out_dir,
+            receipt=receipt,
             destination=destination,
             include=include,
             exclude=exclude,

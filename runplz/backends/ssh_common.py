@@ -275,6 +275,9 @@ class SshOptions:
     # developer's ~/.ssh/known_hosts. Kept in the same object so ssh and
     # rsync cannot accidentally use different trust stores.
     known_hosts_file: Optional[str] = None
+    # OpenSSH ProxyCommand (for example `gcloud compute start-iap-tunnel ...`
+    # when reaching a private-subnet GCE VM without an external IP).
+    proxy_command: Optional[str] = None
 
     @classmethod
     def coerce(cls, value) -> "SshOptions":
@@ -306,6 +309,13 @@ class SshOptions:
                 "-o",
                 f"UserKnownHostsFile={os.path.expanduser(str(self.known_hosts_file))}",
             ]
+        if self.proxy_command:
+            opts += [
+                "-o",
+                f"ProxyCommand={self.proxy_command}",
+                "-o",
+                "ProxyUseFdpass=no",
+            ]
         return opts
 
     def to_dict(self) -> dict:
@@ -319,6 +329,8 @@ class SshOptions:
             out["identity_file"] = str(self.identity_file)
         if self.known_hosts_file:
             out["known_hosts_file"] = str(self.known_hosts_file)
+        if self.proxy_command:
+            out["proxy_command"] = str(self.proxy_command)
         return out
 
     @classmethod
@@ -328,6 +340,7 @@ class SshOptions:
             port=data.get("port"),
             identity_file=data.get("identity_file"),
             known_hosts_file=data.get("known_hosts_file"),
+            proxy_command=data.get("proxy_command"),
         )
 
 
@@ -350,6 +363,7 @@ class RemoteRunContext:
     events_rel: str
     heartbeat_rel: str
     last_log_rel: str
+    detached: bool = False
 
     def _shell_path(self, rel: str) -> str:
         return f"$HOME/{rel}"
@@ -627,6 +641,9 @@ def write_local_ssh_options(host_out: Path, ssh_opts=None) -> None:
     meta.mkdir(parents=True, exist_ok=True)
     path = meta / LOCAL_SSH_OPTIONS_FILENAME
     recorded = options.to_dict()
+    # Never persist an executable command in an output directory. The GCP
+    # driver reconstructs its tunnel from its private launch record.
+    recorded.pop("proxy_command", None)
     if not recorded:
         # Nothing worth saying; don't leave a stale file from an earlier run.
         if path.exists():
@@ -639,7 +656,11 @@ def read_local_ssh_options(outputs_dir: Path) -> SshOptions:
     """Read back what :func:`write_local_ssh_options` recorded, if anything."""
     path = Path(outputs_dir) / REMOTE_META_DIRNAME / LOCAL_SSH_OPTIONS_FILENAME
     try:
-        return SshOptions.from_dict(json.loads(path.read_text()))
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            return SshOptions()
+        data.pop("proxy_command", None)
+        return SshOptions.from_dict(data)
     except (OSError, ValueError):
         return SshOptions()
 
@@ -652,11 +673,12 @@ def build_remote_run_manifest(
     args: list,
     kwargs: dict,
     env: dict[str, Any],
+    extra: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     from runplz.storage.runtime import encode_rpc_value
 
     git_state = inspect_local_repo(repo)
-    return {
+    manifest: dict[str, Any] = {
         "run_id": remote_run.run_id,
         "started_at": _utc_now_iso(),
         "backend": remote_run.backend,
@@ -679,6 +701,11 @@ def build_remote_run_manifest(
             "latest": f"~/{REMOTE_LATEST_LINK}",
         },
     }
+    if extra:
+        for key, value in extra.items():
+            if key not in manifest:
+                manifest[key] = value
+    return manifest
 
 
 def prepare_remote_run(
@@ -797,7 +824,13 @@ def _remote_logging_shell(remote_run: RemoteRunContext) -> str:
     )
 
 
-def _wrap_remote_command_for_logging(command: str, remote_run: RemoteRunContext) -> str:
+def _wrap_remote_command_for_logging(
+    command: str,
+    remote_run: RemoteRunContext,
+    *,
+    post_exit_hook: Optional[str] = None,
+) -> str:
+    hook_block = f"  {post_exit_hook}\n" if post_exit_hook else ""
     return (
         "set -euo pipefail\n"
         f"{_remote_logging_shell(remote_run)}"
@@ -814,6 +847,7 @@ def _wrap_remote_command_for_logging(command: str, remote_run: RemoteRunContext)
         '  kill "$runplz_hb_pid" >/dev/null 2>&1 || true\n'
         '  wait "$runplz_hb_pid" >/dev/null 2>&1 || true\n'
         '  runplz_event remote_command_exit "$runplz_status"\n'
+        f"{hook_block}"
         "}\n"
         "trap 'runplz_cleanup' EXIT\n"
         "runplz_event remote_command_start\n"
@@ -1261,6 +1295,11 @@ def rsync_down(
 ):
     _record_remote_event(target, remote_run, "rsync_down_start", ssh_opts=ssh_opts)
     cmd = ["rsync", "-az", f"--timeout={_RSYNC_IDLE_TIMEOUT_S}", *rsync_transport_flags(ssh_opts)]
+    # The output tree belongs to the worker. Reserve local connection data
+    # before even the metadata-only include rule can match it.
+    cmd.append(f"--exclude=/{REMOTE_META_DIRNAME}/{LOCAL_SSH_OPTIONS_FILENAME}")
+    if remote_run and remote_run.detached:
+        cmd.append(f"--exclude=/{REMOTE_META_DIRNAME}/run.json")
     if metadata_only:
         cmd.extend(["--include=.runplz/", "--include=.runplz/***", "--exclude=*"])
     cmd.extend([_remote_out_rsync(target, remote_run), f"{local_out}/"])
@@ -1614,6 +1653,8 @@ def _shell_bootstrap_exports(
         outputs=function_outputs(function),
         scratch_path=scratch_path,
     )
+    if remote_run and remote_run.detached:
+        env["RUNPLZ_DETACHED"] = "1"
     parts: list[str] = []
     for key, val in env.items():
         if key in ("RUNPLZ_OUT", "RUNPLZ_SCRIPT"):
@@ -1750,6 +1791,8 @@ def run_container_mode(
     staged_volumes=(),
     secrets_file_shell: Optional[str] = None,
     scratch_path: Optional[str] = None,
+    detach: bool = False,
+    post_exit_hook: Optional[str] = None,
 ):
     """Container-mode dispatch: the box IS the user's image. Apply Image
     DSL ops inline over ssh, then invoke the bootstrap. No docker-in-
@@ -1798,7 +1841,11 @@ def run_container_mode(
         # to the client's network.
         f'python -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
     )
-    wrapped = _wrap_remote_command_for_logging(inner, remote_run) if remote_run else inner
+    wrapped = (
+        _wrap_remote_command_for_logging(inner, remote_run, post_exit_hook=post_exit_hook)
+        if remote_run
+        else inner
+    )
     return launch_detached_and_wait(
         target=target,
         wrapped_command=wrapped,
@@ -1807,6 +1854,7 @@ def run_container_mode(
         max_inactivity_seconds=max_inactivity_seconds,
         inactivity_action=inactivity_action,
         ssh_opts=ssh_opts,
+        detach=detach,
     )
 
 
@@ -1826,6 +1874,8 @@ def run_native(
     staged_volumes=(),
     secrets_file_shell: Optional[str] = None,
     scratch_path: Optional[str] = None,
+    detach: bool = False,
+    post_exit_hook: Optional[str] = None,
 ):
     """Native dispatch: install python+torch+user code in a venv on the
     remote and run the bootstrap directly (no docker)."""
@@ -1879,7 +1929,11 @@ def run_native(
         f'cd "{_remote_repo_shell(remote_run)}"; '
         f'python -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
     )
-    wrapped = _wrap_remote_command_for_logging(inner, remote_run) if remote_run else inner
+    wrapped = (
+        _wrap_remote_command_for_logging(inner, remote_run, post_exit_hook=post_exit_hook)
+        if remote_run
+        else inner
+    )
     return launch_detached_and_wait(
         target=target,
         wrapped_command=wrapped,
@@ -1888,6 +1942,7 @@ def run_native(
         max_inactivity_seconds=max_inactivity_seconds,
         inactivity_action=inactivity_action,
         ssh_opts=ssh_opts,
+        detach=detach,
     )
 
 
@@ -1977,6 +2032,7 @@ def run_container_detached(
     bind_mounts=(),
     secrets_file_shell: Optional[str] = None,
     scratch_path: Optional[str] = None,
+    post_exit_hook: Optional[str] = None,
 ):
     from runplz.storage.runtime import build_bootstrap_env, function_outputs
 
@@ -1992,6 +2048,8 @@ def run_container_detached(
         outputs=function_outputs(function),
         scratch_path=scratch_path,
     )
+    if remote_run and remote_run.detached:
+        runtime_env["RUNPLZ_DETACHED"] = "1"
     env_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in runtime_env.items())
     bind_flags = " ".join(f"-v {shlex.quote(spec)}" for spec in bind_mounts)
     label_flags = docker.label_flags(app_name, function.name)
@@ -2008,7 +2066,9 @@ def run_container_detached(
             f"{_remote_logging_shell(remote_run)}"
             f"runplz_event remote_command_start; "
             f"runplz_event container_started; "
+            f"trap '' HUP; "
             f"("
+            f"  trap '' HUP; "
             f"  ("
             f"    while sudo docker inspect --format '{{{{.State.Running}}}}' {container_name} "
             f"      2>/dev/null | grep -qx true; do "
@@ -2020,8 +2080,8 @@ def run_container_detached(
             f"  runplz_status=$(sudo docker wait {container_name} 2>/dev/null || echo null); "
             f'  kill "$runplz_hb_pid" >/dev/null 2>&1 || true; '
             f'  wait "$runplz_hb_pid" >/dev/null 2>&1 || true; '
-            f'  runplz_event remote_command_exit "$runplz_status"'
-            f") >/dev/null 2>&1 & "
+            f'  runplz_event remote_command_exit "$runplz_status"; '
+            f") </dev/null >/dev/null 2>&1 & "
         )
     # --network=host: simpler networking, no NAT overhead. See the long
     # comment in the old brev.py for the GPU-SSH-wedging backstory.
@@ -2038,8 +2098,39 @@ def run_container_detached(
         f"{env_flags} "
         f"{REMOTE_IMAGE_TAG} python -m runplz._bootstrap >/dev/null; "
         f"{rm_secrets_cmd}"
-        f"{monitor}"
     )
+    if remote_run and (remote_run.detached or post_exit_hook):
+        # Launch the monitor before docker so a dropped connection cannot
+        # strand a container between docker run and monitor startup.
+        script = (
+            f"{start}\n"
+            f"{_remote_logging_shell(remote_run)}"
+            f'printf "%s\\n" {shlex.quote(container_name)} > '
+            f'"{remote_run.meta_shell}/{CONTAINER_FILENAME}"\n'
+            f'sudo docker logs -f {container_name} > "$RUNPLZ_LAST_LOG" 2>&1 &\n'
+            f"(while true; do runplz_heartbeat; sleep {HEARTBEAT_INTERVAL_S}; done) &\n"
+            "runplz_hb_pid=$!\n"
+            "runplz_event container_started\n"
+            "runplz_event remote_command_start\n"
+            "while true; do\n"
+            f"  if code=$(sudo docker wait {container_name}) && [[ $code =~ ^[0-9]+$ ]]; "
+            "then break; fi\n"
+            "  runplz_event container_wait_unconfirmed || true\n"
+            "  sleep 5\n"
+            "done\n"
+            'kill "$runplz_hb_pid" 2>/dev/null || true\n'
+            'runplz_event remote_command_exit "$code" || true\n'
+            f"{('sudo docker rm ' + container_name + ' || true') if post_exit_hook else ''}\n"
+            f"{post_exit_hook or ''}\n"
+        )
+        return launch_detached_and_wait(
+            target=target,
+            wrapped_command=script,
+            remote_run=remote_run,
+            detach=True,
+            ssh_opts=ssh_opts,
+        )
+    start += monitor
     # Same ambiguity as the detached launcher: `docker run -d` may have
     # started the container before the transport dropped. Ask docker before
     # retrying rather than starting a second one (issue #84).
@@ -2828,6 +2919,10 @@ def build_detached_log_command(pid_file: str, log_file: str) -> str:
     )
 
 
+class _UnconfirmedLaunch(RuntimeError):
+    """The worker may be running. Never retry or destroy it on this evidence."""
+
+
 def launch_detached_and_wait(
     *,
     target: str,
@@ -2838,7 +2933,8 @@ def launch_detached_and_wait(
     inactivity_action: str = "diagnose",
     ssh_opts: Optional[SshOptions] = None,
     max_reconnects: int = 20,
-) -> int:
+    detach: bool = False,
+) -> Optional[int]:
     """Launch a nohup-protected bash command and stream/wait locally.
 
     Core SSH-drop-survival path for container-mode and native backends.
@@ -2893,27 +2989,45 @@ def launch_detached_and_wait(
     log_file = remote_run.last_log_shell
     events_file = remote_run.events_shell
     launcher = build_detached_launcher(remote_run, wrapped_command)
-    # Launch ssh returns quickly once the detached job is running + PID
-    # recorded. Anything that follows in this function is local polling.
-    #
-    # A transport failure here is ambiguous: the launcher may have run and
-    # detached before the connection dropped. So the retry asks the remote
-    # first — if a bootstrap pid or a start event exists, the job is already
-    # running and a second launch would double it (issue #84).
-    retry_on_transport_failure(
-        lambda: ssh_exec(target, launcher, ssh_opts=ssh_opts),
-        label=f"launch detached run {remote_run.run_id}",
-        can_retry=lambda: (
-            not detached_run_started(target, pid_file, events_file, ssh_opts=ssh_opts)
-        ),
-    )
-
-    startup = wait_for_detached_start(
-        target,
-        pid_file,
-        events_file,
-        ssh_opts=ssh_opts,
-    )
+    if detach:
+        # Confirm the child in this same SSH session. A fast job can finish
+        # and remove its VM before a second tunnel is established.
+        launcher += (
+            "runplz_child=$!\n"
+            f"for ((i=0; i<{DETACHED_START_TIMEOUT_S * 5}; i++)); do\n"
+            f'  if grep -Fq remote_command_start "{events_file}"; then exit 0; fi\n'
+            '  kill -0 "$runplz_child" 2>/dev/null || exit 1\n'
+            "  sleep 0.2\n"
+            "done\n"
+            'echo "Detached startup unconfirmed" >&2; exit 75\n'
+        )
+    try:
+        retry_on_transport_failure(
+            lambda: ssh_exec(target, launcher, ssh_opts=ssh_opts),
+            label=f"launch detached run {remote_run.run_id}",
+            can_retry=lambda: (
+                not detached_run_started(target, pid_file, events_file, ssh_opts=ssh_opts)
+            ),
+        )
+    except subprocess.CalledProcessError as exc:
+        if not detach or not (exc.returncode == 75 or is_ssh_transport_failure(exc.returncode)):
+            raise
+        # The launcher may have succeeded before the transport dropped.
+        # A claim, container name or PID by itself does not confirm startup.
+        startup = wait_for_detached_start(target, pid_file, events_file, ssh_opts=ssh_opts)
+        if not startup.started:
+            if startup.process_state in (
+                DetachedProcessState.UNKNOWN,
+                DetachedProcessState.RUNNING,
+            ):
+                raise _UnconfirmedLaunch(
+                    f"Detached startup unconfirmed for {remote_run.run_id}. "
+                    "The VM may still be billing. Check runplz status before retrying."
+                ) from exc
+            raise RuntimeError(f"Detached bootstrap failed to start on {target}") from exc
+    if detach:
+        return None
+    startup = wait_for_detached_start(target, pid_file, events_file, ssh_opts=ssh_opts)
     terminal_startup_failure = startup.process_state in {
         DetachedProcessState.MISSING,
         DetachedProcessState.DEAD,
@@ -3800,6 +3914,10 @@ def dispatch_to_target(
     inactivity_action: str = "diagnose",
     ssh_opts: Optional[SshOptions] = None,
     skip_image_build: bool = False,
+    detach: bool = False,
+    post_exit_hook: Optional[str] = None,
+    manifest_extra: Optional[dict[str, Any]] = None,
+    record_launch: Optional[Callable[[Path, dict, Optional[SshOptions]], None]] = None,
 ) -> DispatchResult:
     """Run one function on an already-reachable box, start to finish.
 
@@ -3841,19 +3959,20 @@ def dispatch_to_target(
         target=target,
         function_name=function.name,
     )
-    prepare_remote_run(
-        target,
-        remote_run,
-        manifest=build_remote_run_manifest(
-            remote_run=remote_run,
-            repo=repo,
-            outputs_dir=outputs_dir,
-            args=args,
-            kwargs=kwargs,
-            env=function.env,
-        ),
-        ssh_opts=ssh_opts,
+    if detach:
+        remote_run = dataclasses.replace(remote_run, detached=True)
+    manifest = build_remote_run_manifest(
+        remote_run=remote_run,
+        repo=repo,
+        outputs_dir=outputs_dir,
+        args=args,
+        kwargs=kwargs,
+        env=function.env,
+        extra=manifest_extra,
     )
+    if record_launch:
+        record_launch(host_out, manifest, ssh_opts)
+    prepare_remote_run(target, remote_run, manifest=manifest, ssh_opts=ssh_opts)
 
     # Pre-built images (and minimal cloud images) need not ship rsync.
     ensure_remote_rsync(target, ssh_opts=ssh_opts)
@@ -3863,6 +3982,7 @@ def dispatch_to_target(
     exit_code: Optional[int] = None
     failure_tail = ""
     synced = False
+    detached_launched = False
     cancellation = None
     secrets_file_shell: Optional[str] = None
     outputs = function_outputs(function)
@@ -3939,7 +4059,11 @@ def dispatch_to_target(
                 staged_volumes=staged_volumes,
                 secrets_file_shell=secrets_file_shell,
                 scratch_path=scratch_host_dir,
+                detach=detach,
+                post_exit_hook=post_exit_hook,
             )
+            if detach and exit_code is None:
+                detached_launched = True
         elif mode == "docker":
             ensure_docker(target, ssh_opts=ssh_opts)
             gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
@@ -3961,16 +4085,20 @@ def dispatch_to_target(
                 bind_mounts=bind_mounts,
                 secrets_file_shell=secrets_file_shell,
                 scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
+                post_exit_hook=post_exit_hook,
             )
-            exit_code = stream_and_wait(
-                target,
-                container_name,
-                max_runtime_seconds=max_runtime_seconds,
-                max_inactivity_seconds=max_inactivity_seconds,
-                inactivity_action=inactivity_action,
-                remote_run=remote_run,
-                ssh_opts=ssh_opts,
-            )
+            if detach:
+                detached_launched = True
+            else:
+                exit_code = stream_and_wait(
+                    target,
+                    container_name,
+                    max_runtime_seconds=max_runtime_seconds,
+                    max_inactivity_seconds=max_inactivity_seconds,
+                    inactivity_action=inactivity_action,
+                    remote_run=remote_run,
+                    ssh_opts=ssh_opts,
+                )
         else:
             exit_code = run_native(
                 target=target,
@@ -3987,18 +4115,27 @@ def dispatch_to_target(
                 staged_volumes=staged_volumes,
                 secrets_file_shell=secrets_file_shell,
                 scratch_path=scratch_host_dir,
+                detach=detach,
+                post_exit_hook=post_exit_hook,
             )
-        # On the success path a failed sync is a real error: the run produced
-        # results and we could not collect them. When declarative outputs= are
-        # configured, only pull .runplz/ metadata (including publication.json).
-        rsync_down(
-            target,
-            host_out,
-            remote_run=remote_run,
-            ssh_opts=ssh_opts,
-            metadata_only=bool(outputs),
-        )
+            if detach and exit_code is None:
+                detached_launched = True
+        # A successful detach has a local launch record already. Reconnecting
+        # here races the worker's teardown and can destroy a healthy job on
+        # transient transfer failure.
+        if not detached_launched:
+            rsync_down(
+                target,
+                host_out,
+                remote_run=remote_run,
+                ssh_opts=ssh_opts,
+                metadata_only=bool(outputs),
+            )
         synced = True
+    except _UnconfirmedLaunch:
+        # A transport failure is not proof that the container is dead.
+        detached_launched = True
+        raise
     except OrchestratorKilled as exc:
         cancellation = exc
         raise
@@ -4028,45 +4165,48 @@ def dispatch_to_target(
                     )
             # Each step is independent: failure/cancellation in one must not
             # skip later salvage or container removal before host teardown.
-            if exit_code is None or exit_code != 0:
-                with cleanup_step("could not fetch failure tail"):
-                    failure_tail = fetch_failure_tail(
-                        target=target,
-                        container_name=container_name,
-                        remote_run=remote_run,
-                        ssh_opts=ssh_opts,
+            # When a detached launch succeeded cleanly (and was not cancelled),
+            # leave the remote workload running and skip failure teardown.
+            if not detached_launched or pending:
+                if exit_code is None or exit_code != 0:
+                    with cleanup_step("could not fetch failure tail"):
+                        failure_tail = fetch_failure_tail(
+                            target=target,
+                            container_name=container_name,
+                            remote_run=remote_run,
+                            ssh_opts=ssh_opts,
+                        )
+                if not synced:
+                    with cleanup_step("could not collect outputs after failure"):
+                        rsync_down(
+                            target,
+                            host_out,
+                            remote_run=remote_run,
+                            ssh_opts=ssh_opts,
+                            timeout_s=_SALVAGE_TIMEOUT_S,
+                            metadata_only=bool(outputs),
+                        )
+                if failure_tail:
+                    print(
+                        f"--- last {FAILURE_TAIL_LINES} lines of remote output ---\n"
+                        f"{failure_tail}\n"
+                        f"--- end remote output ---",
+                        flush=True,
                     )
-            if not synced:
-                with cleanup_step("could not collect outputs after failure"):
-                    rsync_down(
-                        target,
-                        host_out,
-                        remote_run=remote_run,
-                        ssh_opts=ssh_opts,
-                        timeout_s=_SALVAGE_TIMEOUT_S,
-                        metadata_only=bool(outputs),
-                    )
-            if failure_tail:
-                print(
-                    f"--- last {FAILURE_TAIL_LINES} lines of remote output ---\n"
-                    f"{failure_tail}\n"
-                    f"--- end remote output ---",
-                    flush=True,
-                )
-            if secrets_file_shell is not None:
-                with cleanup_step("failed to remove remote secrets file"):
-                    ssh_capture(
-                        target,
-                        f'rm -f "{secrets_file_shell}" >/dev/null 2>&1 || true',
-                        ssh_opts=ssh_opts,
-                    )
-            if container_name is not None:
-                with cleanup_step(f"failed to remove container {container_name}"):
-                    ssh_capture(
-                        target,
-                        f"sudo docker rm -f {container_name} >/dev/null 2>&1 || true",
-                        ssh_opts=ssh_opts,
-                    )
+                if secrets_file_shell is not None:
+                    with cleanup_step("failed to remove remote secrets file"):
+                        ssh_capture(
+                            target,
+                            f'rm -f "{secrets_file_shell}" >/dev/null 2>&1 || true',
+                            ssh_opts=ssh_opts,
+                        )
+                if container_name is not None:
+                    with cleanup_step(f"failed to remove container {container_name}"):
+                        ssh_capture(
+                            target,
+                            f"sudo docker rm -f {container_name} >/dev/null 2>&1 || true",
+                            ssh_opts=ssh_opts,
+                        )
             if pending:
                 # A signal during cleanup may arrive AFTER the transfer.
                 # The local record must survive even failed/unavailable SSH.
@@ -4093,6 +4233,8 @@ def dispatch_to_target(
         remote_run=remote_run,
         failure_tail=failure_tail,
     )
+    if detached_launched:
+        return result
     if exit_code != 0:
         from runplz.errors import classify_failure
 
@@ -4135,6 +4277,10 @@ def run_on_provisioned_vm(
     refresh_callback: Optional[Callable[[], None]] = None,
     ssh_opts: Optional[SshOptions] = None,
     classify_termination: Optional[Callable[[], Optional[str]]] = None,
+    detach: bool = False,
+    post_exit_hook: Optional[str] = None,
+    manifest_extra: Optional[dict[str, Any]] = None,
+    record_launch: Optional[Callable[[Path, dict, Optional[SshOptions]], None]] = None,
 ) -> None:
     """Provision a box, run one function on it, then always tear it down.
 
@@ -4143,11 +4289,17 @@ def run_on_provisioned_vm(
     ``finally`` and must be best-effort: it can never mask the real error from
     the run, but a silent failure there is a billing leak, so it should shout.
 
+    When ``detach=True`` and dispatch succeeds cleanly, client-side teardown is
+    skipped so the VM handles the post-exit hook. Definite launch failures
+    run teardown. An unconfirmed handoff raises and leaves the VM subject
+    to its provider-side limit so we cannot destroy a running job.
+
     Anything that raises after ``provision`` has been called leaks a paid box
     unless teardown runs, which is why the try block opens *before* provision
     rather than after it, and why teardown runs even when provision itself
     failed (issue #29).
     """
+    launched_detached = False
     with orchestrator_signal_cleanup(label):
         try:
             target, provisioned_opts = provision()
@@ -4184,7 +4336,17 @@ def run_on_provisioned_vm(
                     max_inactivity_seconds=max_inactivity_seconds,
                     inactivity_action=inactivity_action,
                     ssh_opts=ssh_opts,
+                    detach=detach,
+                    post_exit_hook=post_exit_hook,
+                    manifest_extra=manifest_extra,
+                    record_launch=record_launch,
                 )
+                if detach:
+                    launched_detached = True
+            except _UnconfirmedLaunch:
+                # Retain the local receipt and rely on the provider limit.
+                launched_detached = True
+                raise
             except Exception as exc:
                 from runplz.errors import JobFailureError, PreemptedError
 
@@ -4201,9 +4363,6 @@ def run_on_provisioned_vm(
                         ) from exc
                 raise
         finally:
-            # Unconditional, including when provision() itself raised
-            # partway. A create that failed *after* allocating the box is
-            # precisely the leak issue #29 was about, and only teardown can
-            # tell the difference — so it always runs and is responsible for
-            # handling "there was nothing to clean up" quietly.
-            teardown()
+            # Always clean up definitive failures including partial creates (#29).
+            if not launched_detached:
+                teardown()

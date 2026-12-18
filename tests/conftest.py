@@ -324,12 +324,27 @@ def _reject_billed_commands(request, call_args, call_kwargs):
             )
         if request.node.get_closest_marker(marker):
             continue
-        # Only the program actually launched can be a test's own stub. A billed
-        # name anywhere else is an argument to something we did not classify —
-        # a wrapper, or an `env` whose assignments change lookup — so no PATH
-        # of ours can vouch for what the child would find.
-        if word == program and _resolves_into_sandbox(program, arguments.get("env"), cwd):
-            continue
+        if _resolves_into_sandbox(program, arguments.get("env"), cwd):
+            if word == program:
+                continue
+            # Only these two fake commands name each other. Never use the
+            # normalized provider name for path resolution (#286).
+            if (
+                isinstance(cmd, (list, tuple))
+                and (
+                    (program == "gcloud" and word == "ssh" and list(cmd[1:3]) == ["compute", "ssh"])
+                    or (
+                        program == "ssh"
+                        and word == "gcloud"
+                        and any(
+                            str(a).startswith("ProxyCommand=gcloud compute start-iap-tunnel ")
+                            for a in cmd
+                        )
+                    )
+                )
+                and _resolves_into_sandbox(word, arguments.get("env"), cwd)
+            ):
+                continue
         raise RuntimeError(
             f"test {request.node.nodeid} tried to run `{name}` for "
             f"real — mock it, or mark the test `@pytest.mark.{marker}` "

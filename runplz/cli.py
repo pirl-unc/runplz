@@ -106,7 +106,7 @@ def main(argv=None):
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "[modal|cloudflare|slurm|colab] Return after submission; "
+            "[modal|cloudflare|slurm|colab|gcp] Return after submission; "
             "use runplz collect for persistent outputs."
         ),
     )

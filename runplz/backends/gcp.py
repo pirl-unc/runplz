@@ -3,20 +3,33 @@
 Shells out to `gcloud`. Auth is whatever the CLI already has — ADC or
 `gcloud auth login`; runplz never touches credentials.
 
-SSH access rides on `gcloud compute config-ssh`, which writes a
-`NAME.ZONE.PROJECT` alias per instance into `~/.ssh/config`. That is the
-direct analogue of `brev refresh`, so it plugs into the existing
-`wait_until_ssh_reachable` refresh callback and no new ssh plumbing is
-needed — plain `ssh` and `rsync` work against the alias.
+SSH access rides on `gcloud compute config-ssh` (for VMs with an external IP),
+which writes a `NAME.ZONE.PROJECT` alias per instance into `~/.ssh/config`, or
+on Identity-Aware Proxy (`gcloud compute start-iap-tunnel` via OpenSSH
+`ProxyCommand`) when `no_address=True` or `iap_tunnel=True`.
+
+With `detach=True`, runplz writes the local receipt before starting the
+workload. The VM handles `on_finish` after a confirmed exit. A native GCE
+runtime limit backs up the guest hook for deletion and stopping.
 
 Networking is pinned, never created. Pass an existing `network`/`subnet`
 if the default VPC isn't right; runplz will not open firewall rules for
-you, and a VPC with no inbound 22 will simply hang the ssh wait.
+you, and a VPC with no inbound 22 (and IAP disabled) will hang the ssh wait.
 """
 
+import hashlib
+import ipaddress
 import json
 import math
+import os
+import re
+import shlex
 import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 from runplz.backends.listing import JobRecord
@@ -27,6 +40,7 @@ from runplz.backends.provisioning import (
     GCP_RETRY_POLICY,
     GCP_TEARDOWN_POLICY,
     CloudCliError,
+    RetryPolicy,
     apply_teardown,
     gpu_candidates,
     gpu_count,
@@ -38,20 +52,38 @@ from runplz.backends.provisioning import (
     select_machine,
     split_instance_name,
 )
-from runplz.backends.ssh_common import run_on_provisioned_vm
+from runplz.backends.ssh_common import (
+    REMOTE_META_DIRNAME,
+    SshOptions,
+    run_on_provisioned_vm,
+)
 from runplz.config import resolve_backend_config
+from runplz.storage.runtime import function_local_nvme_gb, function_outputs
+
+# Provider-side insurance against guest crashes or loss of API access.
+_DEFAULT_DETACHED_RUNTIME = 7 * 24 * 3600
 
 # `run` and `list_jobs` are the driver contract the registry calls; the
 # rest is this driver's own testable surface.
 __all__ = [
     "run",
     "ssh_alias",
+    "uses_iap",
+    "iap_proxy_command",
+    "parse_gcloud_ssh_dry_run",
+    "build_vm_self_finish_hook",
     "resolve_shape",
     "resolve_shapes",
     "build_create_command",
     "local_ssd_count_for",
     "apply_on_finish",
     "list_jobs",
+    "status",
+    "load_launch",
+    "recover_publication",
+    "launch_ssh_options",
+    "instance_state",
+    "kill",
 ]
 
 
@@ -105,8 +137,52 @@ def list_jobs(*, project: str, zone: str | None = None) -> list[JobRecord]:
     return rows
 
 
-def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
+def run(
+    app,
+    function,
+    args,
+    kwargs,
+    *,
+    outputs_dir: str = "out",
+    detach: Optional[bool] = None,
+):
     cfg = resolve_backend_config(app, "gcp", function)
+    detached = cfg.detach if detach is None else bool(detach)
+    iap = uses_iap(cfg)
+    private_ssh = iap or cfg.no_address or bool(cfg.ssh_key_path or cfg.ssh_user)
+    if private_ssh:
+        _validate_ssh_fields(cfg)
+    if detached:
+        if cfg.max_inactivity_seconds is not None:
+            raise ValueError("GCP detach does not support max_inactivity_seconds")
+        if cfg.on_finish == "leave" and cfg.max_runtime_seconds is not None:
+            raise ValueError("GCP detach with on_finish='leave' cannot enforce max_runtime_seconds")
+        if cfg.on_finish != "leave":
+            limit = cfg.max_runtime_seconds or _DEFAULT_DETACHED_RUNTIME
+            if not 30 <= limit <= 120 * 86400:
+                raise ValueError("GCE max_runtime_seconds must be between 30 seconds and 120 days")
+            print(
+                f"+ gcp: provider runtime limit {limit}s from VM startup. "
+                f"Ensure the VM service account can {cfg.on_finish} the instance.",
+                flush=True,
+            )
+            durable = any(
+                d.target.scheme not in ("file", "local") and d.retention == "retain" and d.required
+                for d in function_outputs(function)
+            )
+            if not durable:
+                if cfg.on_finish == "delete" and not cfg.discard_outputs:
+                    raise ValueError(
+                        "Detached GCP deletion needs a required, retained remote outputs= "
+                        "destination. Set discard_outputs=True for a disposable job or "
+                        "use on_finish='leave' for SSH collection."
+                    )
+                print(
+                    "+ WARNING: VM-local outputs will be inaccessible after teardown. "
+                    "Set outputs= to durable storage or use on_finish='leave' for SSH collection.",
+                    file=sys.stderr,
+                    flush=True,
+                )
     name = make_instance_name(app.name, function.name)
     if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.machine_type:
         shape_candidates = resolve_shapes(cfg, function)
@@ -117,11 +193,30 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     print(
         f"+ gcp: instance={name} zone={cfg.zone} machine-type={machine_type}"
         + (f" accelerator={accelerator}" if accelerator else "")
+        + (" no-address=true" if cfg.no_address else "")
+        + (" iap=true" if iap else "")
+        + (" detach=true" if detached else "")
         + f" on_finish={cfg.on_finish}",
         flush=True,
     )
 
-    created = {"ok": False}
+    created = {"ok": False, "unverified": False}
+    local_ssd = function_local_nvme_gb(function) is not None
+    meta = {
+        "instance": name,
+        "project": cfg.project,
+        "zone": cfg.zone,
+        "on_finish": cfg.on_finish,
+        "iap_tunnel": iap,
+        "local_ssd": local_ssd,
+    }
+    launch_id = uuid.uuid4().hex if detached else None
+    submission = {}
+
+    def record_launch(host_out, manifest, opts):
+        _save_launch(host_out, manifest, opts, function_outputs(function))
+        submission.update({key: manifest[key] for key in ("run_id", "backend", "target", "gcp")})
+        submission["launch_state"] = "submitted"
 
     def provision():
         last_exc: Optional[CloudCliError] = None
@@ -134,6 +229,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                         name=name,
                         machine_type=cand_machine,
                         accelerator=cand_accel,
+                        detached=detached,
+                        launch_id=launch_id,
                     ),
                     label=f"gcloud compute instances create {name}",
                     timeout=900,
@@ -165,7 +262,30 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     )
                     continue
                 raise last_exc
+        if detached and not cfg.dry_run:
+            # Even an ALREADY_EXISTS retry must prove that this launch owns
+            # the VM before we dispatch or attempt cleanup by name.
+            created["unverified"] = True
+            info = run_cli(
+                _describe_command(meta),
+                label=f"verify {name}",
+                timeout=30,
+                parse_json=True,
+                policy=GCP_RETRY_POLICY,
+            )
+            if (
+                not isinstance(info, dict)
+                or not str(info.get("id", "")).isdigit()
+                or info.get("name") != name
+                or (info.get("labels") or {}).get("runplz") != "1"
+                or (info.get("labels") or {}).get("runplz-launch") != launch_id
+            ):
+                raise CloudCliError(f"Cannot establish ownership of {name}. Check GCE manually.")
+            meta.update(instance_id=str(info["id"]), launch_id=launch_id)
+            created["unverified"] = False
         created["ok"] = True
+        if private_ssh:
+            return _resolve_private_ssh(cfg, name)
         _config_ssh(cfg)
         return (ssh_alias(cfg, name), None)
 
@@ -173,20 +293,46 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         # run_on_provisioned_vm always calls teardown, including when
         # provision() died before the create landed. Deleting a name that
         # was never created would warn about a phantom billing leak.
+        if created["unverified"]:
+            print(
+                f"+ WARNING: {name} might still be billing. Check GCE ownership.", file=sys.stderr
+            )
+            return
         if not created["ok"]:
             print(
                 f"+ on_finish={cfg.on_finish}: {name} was never created; nothing to tear down.",
                 flush=True,
             )
             return
-        apply_on_finish(cfg, name)
+        if detached and cfg.on_finish != "leave":
+            try:
+                state = instance_state(meta)
+            except RuntimeError as exc:
+                print(f"+ WARNING: {exc}", file=sys.stderr)
+                return
+            if state == "DELETED":
+                return
+            if state == "UNKNOWN":
+                print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
+                return
+        if local_ssd:
+            apply_on_finish(cfg, name, local_ssd=True)
+        else:
+            apply_on_finish(cfg, name)
 
     if cfg.dry_run:
         # Walk the provisioning and teardown commands without dispatching:
         # there is no box to ssh to, and the point is to show what a config
         # would do before it costs anything.
         provision()
-        teardown()
+        if detached:
+            print(
+                f"+ [dry-run] detached mode: VM would handle on_finish={cfg.on_finish!r} "
+                f"for {name} on exit",
+                flush=True,
+            )
+        else:
+            teardown()
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
 
@@ -215,10 +361,13 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
             info = json.loads(r.stdout)
         except (TypeError, ValueError):
             return None
-        status = str(info.get("status", "")).upper() if isinstance(info, dict) else ""
-        if status in ("TERMINATED", "STOPPING", "STOPPED"):
+        status_str = str(info.get("status", "")).upper() if isinstance(info, dict) else ""
+        if status_str in ("TERMINATED", "STOPPING", "STOPPED"):
             return "PREEMPTED"
         return None
+
+    post_exit_hook = build_vm_self_finish_hook(cfg, name, local_ssd=local_ssd) if detached else None
+    manifest_extra = {"detached": detached, "gcp": meta}
 
     run_on_provisioned_vm(
         app=app,
@@ -235,16 +384,169 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         max_inactivity_seconds=cfg.max_inactivity_seconds,
         inactivity_action=cfg.inactivity_action,
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
-        # Re-run config-ssh while waiting: the alias only resolves once the
-        # instance has an external IP, which lags creation.
-        refresh_callback=lambda: _config_ssh(cfg, quiet=True),
+        # Re-run config-ssh while waiting on external-IP instances: the alias
+        # only resolves once the instance has an external IP, which lags create.
+        # IAP tunnels resolve by instance name directly and need no refresh.
+        refresh_callback=None if private_ssh else (lambda: _config_ssh(cfg, quiet=True)),
         classify_termination=classify_termination if cfg.spot else None,
+        detach=detached,
+        post_exit_hook=post_exit_hook,
+        manifest_extra=manifest_extra,
+        record_launch=record_launch if detached or iap else None,
     )
+    if detached:
+        print(
+            f"+ gcp: detached run launched on {name} (zone={cfg.zone}, "
+            f"on_finish={cfg.on_finish}); follow with `runplz status` / `runplz tail`",
+            flush=True,
+        )
+        return submission
 
 
 def ssh_alias(cfg, name: str) -> str:
     """The alias `gcloud compute config-ssh` writes for this instance."""
     return f"{name}.{cfg.zone}.{cfg.project}"
+
+
+def uses_iap(cfg) -> bool:
+    """Whether SSH and rsync should tunnel through GCP Identity-Aware Proxy."""
+    if getattr(cfg, "iap_tunnel", None) is not None:
+        return bool(cfg.iap_tunnel)
+    return bool(getattr(cfg, "no_address", False))
+
+
+def iap_proxy_command(cfg, name: str) -> str:
+    """OpenSSH ``ProxyCommand`` that tunnels port 22 over GCP IAP."""
+    _validate_ssh_fields(cfg)
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+        raise ValueError("Invalid IAP instance name")
+    return (
+        f"gcloud compute start-iap-tunnel {shlex.quote(name)} %p "
+        f"--listen-on-stdin "
+        f"--project={shlex.quote(cfg.project)} "
+        f"--zone={shlex.quote(cfg.zone)} "
+        f"--verbosity=warning"
+    )
+
+
+_SSH_FLAGS_WITH_ARG = frozenset(
+    {
+        "-B",
+        "-b",
+        "-c",
+        "-D",
+        "-E",
+        "-e",
+        "-F",
+        "-I",
+        "-i",
+        "-J",
+        "-L",
+        "-l",
+        "-m",
+        "-O",
+        "-o",
+        "-p",
+        "-Q",
+        "-R",
+        "-S",
+        "-W",
+        "-w",
+    }
+)
+
+
+def parse_gcloud_ssh_dry_run(output: str) -> tuple[Optional[str], Optional[str]]:
+    """Extract ``(ssh_user, identity_file)`` from ``gcloud compute ssh --dry-run``."""
+    text = (output or "").strip()
+    if not text:
+        return (None, None)
+    # gcloud may emit warnings before the ssh command; pick the last command line.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    cmd_line = next((ln for ln in reversed(lines) if "ssh" in ln), lines[-1])
+    try:
+        tokens = shlex.split(cmd_line)
+    except ValueError:
+        return (None, None)
+    user: Optional[str] = None
+    identity_file: Optional[str] = None
+    i = 1  # skip ssh binary itself
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "-i" and i + 1 < len(tokens):
+            identity_file = tokens[i + 1]
+            i += 2
+            continue
+        if tok == "-l" and i + 1 < len(tokens):
+            user = tokens[i + 1]
+            i += 2
+            continue
+        if tok in _SSH_FLAGS_WITH_ARG and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if "@" in tok and not user:
+            user = tok.split("@", 1)[0] or None
+        break
+    return (user, identity_file)
+
+
+def build_vm_self_finish_hook(cfg, name: str, *, local_ssd: bool = False) -> Optional[str]:
+    """Shell snippet run on the VM after a detached workload exits.
+
+    Tries ``gcloud compute instances delete|stop`` first, then falls back to
+    the GCE metadata server REST API via ``curl`` so self-teardown still works
+    on minimal images without the Cloud SDK installed.
+    """
+    if cfg.on_finish == "leave":
+        return None
+    name_q = shlex.quote(name)
+    project_q = shlex.quote(cfg.project)
+    zone_q = shlex.quote(cfg.zone)
+    base_url = (
+        f"https://compute.googleapis.com/compute/v1/projects/{cfg.project}"
+        f"/zones/{cfg.zone}/instances/{name}"
+    )
+    delete = cfg.on_finish == "delete"
+    verb = "delete" if delete else "stop"
+    method = "DELETE" if delete else "POST"
+    url = shlex.quote(base_url if delete else base_url + "/stop")
+    disks = " --delete-disks=all" if delete else ""
+    if local_ssd and not delete:
+        url = shlex.quote(base_url + "/stop?discardLocalSsd=true")
+        disks = " --discard-local-ssd=true"
+    # Keep diagnostics in run_driver.log. Avoid exposing the bearer token
+    # in argv, and let an installed but broken CLI fall through to REST.
+    return rf"""
+runplz_finish() {{
+  for attempt in 1 2 3; do
+    if command -v gcloud >/dev/null 2>&1 &&
+       timeout 60 gcloud compute instances {verb} {name_q} --project={project_q} \
+         --zone={zone_q}{disks} --quiet; then
+      return 0
+    fi
+    if command -v curl >/dev/null 2>&1 &&
+       tok=$(curl -fsS --max-time 10 -H "Metadata-Flavor: Google" \
+       http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token |
+         sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') &&
+       [ -n "$tok" ] &&
+       printf 'Authorization: Bearer %s\n' "$tok" |
+         curl -fsS --max-time 30 -X {method} -H @- {url}; then
+      return 0
+    fi
+    echo "runplz: VM {verb} attempt $attempt failed" >&2
+    sleep "$attempt"
+  done
+  echo "runplz: VM {verb} failed, attempting shutdown. Check retained disks." >&2
+  runplz_event self_teardown_failed || true
+  sudo -n shutdown -h now
+}}
+runplz_finish
+"""
 
 
 def resolve_shapes(cfg, function) -> list[tuple]:
@@ -351,7 +653,16 @@ def local_ssd_count_for(local_nvme_gb: float) -> int:
     )
 
 
-def build_create_command(cfg, function, *, name, machine_type, accelerator) -> list:
+def build_create_command(
+    cfg,
+    function,
+    *,
+    name,
+    machine_type,
+    accelerator,
+    detached: bool = False,
+    launch_id: Optional[str] = None,
+) -> list:
     """Assemble the `gcloud compute instances create` argv."""
     cmd = [
         "gcloud",
@@ -366,7 +677,7 @@ def build_create_command(cfg, function, *, name, machine_type, accelerator) -> l
         f"--image-project={cfg.image_project}",
         # runplz labels every box it makes so a leak is greppable in the
         # console and in billing exports.
-        "--labels=runplz=1",
+        "--labels=runplz=1" + (f",runplz-launch={launch_id}" if launch_id else ""),
         "--format=json",
         "--quiet",
     ]
@@ -380,8 +691,6 @@ def build_create_command(cfg, function, *, name, machine_type, accelerator) -> l
         cmd.append(f"--boot-disk-size={int(disk_gb)}GB")
     if cfg.boot_disk_type:
         cmd.append(f"--boot-disk-type={cfg.boot_disk_type}")
-    from runplz.storage.runtime import function_local_nvme_gb
-
     nvme_gb = function_local_nvme_gb(function)
     if nvme_gb is not None:
         for _ in range(local_ssd_count_for(nvme_gb)):
@@ -390,16 +699,103 @@ def build_create_command(cfg, function, *, name, machine_type, accelerator) -> l
         cmd.append(f"--network={cfg.network}")
     if cfg.subnet:
         cmd.append(f"--subnet={cfg.subnet}")
+    if getattr(cfg, "no_address", False):
+        cmd.append("--no-address")
     if cfg.service_account:
         cmd.append(f"--service-account={cfg.service_account}")
-    if cfg.scopes:
-        cmd.append(f"--scopes={cfg.scopes}")
+    scopes = cfg.scopes
+    if scopes is None and detached and cfg.on_finish in ("delete", "stop"):
+        # Default GCE scopes lack Compute Engine write access, which would
+        # cause VM-side self-delete/stop to fail with HTTP 403.
+        scopes = "cloud-platform"
+    if scopes:
+        cmd.append(f"--scopes={scopes}")
     if cfg.spot:
         cmd.append("--provisioning-model=SPOT")
         # Spot instances that GCP reclaims should stay down; a restart
         # would resume a box with no job on it and bill for it.
         cmd.append("--no-restart-on-failure")
+    if detached and cfg.on_finish in ("delete", "stop"):
+        cmd.append(
+            f"--max-run-duration={int(cfg.max_runtime_seconds or _DEFAULT_DETACHED_RUNTIME)}s"
+        )
+        term_action = "DELETE" if cfg.on_finish == "delete" else "STOP"
+        cmd.append(f"--instance-termination-action={term_action}")
+        if nvme_gb and term_action == "STOP":
+            cmd.append("--discard-local-ssds-at-termination-timestamp=true")
     return cmd
+
+
+def _validate_ssh_fields(cfg):
+    for field in (cfg.zone, cfg.project):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", field):
+            raise ValueError("Invalid GCP project or zone")
+    user = getattr(cfg, "ssh_user", None)
+    if user and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
+        raise ValueError("Invalid GCP ssh_user")
+
+
+def _resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
+    """Have gcloud enroll the selected key and use its resolved login for SSH."""
+    iap = uses_iap(cfg)
+    cmd = [
+        "gcloud",
+        "compute",
+        "ssh",
+        f"{cfg.ssh_user}@{name}" if cfg.ssh_user else name,
+        f"--project={cfg.project}",
+        f"--zone={cfg.zone}",
+        "--quiet",
+    ]
+    if iap:
+        cmd.append("--tunnel-through-iap")
+    elif cfg.no_address:
+        cmd.append("--internal-ip")
+    if cfg.ssh_key_path:
+        cmd.append(f"--ssh-key-file={Path(cfg.ssh_key_path).expanduser().resolve()}")
+    # Dry-run alone returns before gcloud installs project/instance keys.
+    # Retry SSH readiness failures while the newly created guest boots.
+    budget = cfg.ssh_ready_wait_seconds
+    run_cli(
+        [*cmd, "--command=true", "--ssh-flag=-oBatchMode=yes"],
+        label=f"authorize SSH on {name}",
+        timeout=min(budget, 120),
+        dry_run=cfg.dry_run,
+        policy=RetryPolicy(
+            waits=(0,) + (10,) * (budget // 10),
+            deadline_s=budget,
+            is_transient=lambda err: any(
+                word in err.lower()
+                for word in (
+                    "255",
+                    "connection refused",
+                    "timed out",
+                    "failed to connect to backend",
+                )
+            ),
+        ),
+    )
+    result = run_cli(
+        [*cmd, "--dry-run"], label=f"resolve SSH on {name}", timeout=120, dry_run=cfg.dry_run
+    )
+    if cfg.dry_run:
+        return name, SshOptions()
+    user, key = parse_gcloud_ssh_dry_run(result.stdout)
+    user = cfg.ssh_user or user
+    key = str(Path(cfg.ssh_key_path).expanduser().resolve()) if cfg.ssh_key_path else key
+    if not user or user.startswith("-") or not key:
+        raise CloudCliError(f"Could not resolve SSH identity for {name} from gcloud")
+    address = name
+    if not iap:
+        # No external-IP config-ssh alias exists for an internal-only VM.
+        address = str(
+            ipaddress.ip_address(
+                shlex.split(result.stdout.strip().splitlines()[-1])[-1].rsplit("@", 1)[-1]
+            )
+        )
+    return f"{user}@{address}", SshOptions(
+        identity_file=key, proxy_command=iap_proxy_command(cfg, name) if iap else None
+    )
 
 
 def _config_ssh(cfg, *, quiet: bool = False) -> None:
@@ -415,7 +811,7 @@ def _config_ssh(cfg, *, quiet: bool = False) -> None:
     )
 
 
-def apply_on_finish(cfg, name: str) -> None:
+def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> None:
     """Stop / delete / leave the instance per `cfg.on_finish`."""
 
     def _act(on_finish: str) -> None:
@@ -435,6 +831,8 @@ def apply_on_finish(cfg, name: str) -> None:
             # the boot disk is auto-delete by default, but say so rather than
             # trusting the default.
             cmd.append("--delete-disks=all")
+        elif local_ssd:
+            cmd.append("--discard-local-ssd=true")
         run_cli(
             cmd,
             label=f"gcloud compute instances {verb} {name}",
@@ -455,4 +853,248 @@ def apply_on_finish(cfg, name: str) -> None:
         check_hint=(
             f"gcloud compute instances list --project={cfg.project} --filter='name={name}'"
         ),
+    )
+
+
+def _state_path(outputs_dir: Path) -> Path:
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    digest = hashlib.sha256(os.fsencode(outputs_dir.resolve())).hexdigest()
+    return root / "runplz" / "gcp" / f"{digest}.json"
+
+
+def _write_record(path: Path, data: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(json.dumps(data, indent=2).encode())
+    os.replace(f.name, path)
+
+
+def _save_launch(out: Path, manifest: dict, opts, outputs) -> None:
+    """Keep the authority for reconnect and teardown out of the worker's files."""
+    path = _state_path(out)
+    if path.resolve().is_relative_to(out.resolve()):
+        raise ValueError("GCP launch state must be outside the outputs directory")
+    state = {key: manifest[key] for key in ("run_id", "target", "gcp", "detached", "remote_paths")}
+    state["identity_file"] = str(opts.identity_file) if opts and opts.identity_file else None
+    state["outputs"] = [dest.to_dict() for dest in outputs]
+    _write_record(path, state)
+    _write_record(out / REMOTE_META_DIRNAME / "run.json", manifest)
+
+
+def load_launch(outputs_dir: Path) -> dict:
+    """Refuse stale, imported or inconsistent launch metadata."""
+    manifest_path = outputs_dir / REMOTE_META_DIRNAME / "run.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"No run manifest at {manifest_path}.")
+    manifest = json.loads(manifest_path.read_text())
+    try:
+        state = json.loads(_state_path(outputs_dir).read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Missing or unreadable local GCP launch record.") from exc
+    if (
+        not isinstance(state, dict)
+        or manifest.get("backend") != "gcp"
+        or any(
+            state.get(k) != manifest.get(k)
+            for k in ("run_id", "target", "gcp", "detached", "remote_paths")
+        )
+    ):
+        raise RuntimeError("GCP manifest does not match the local launch record.")
+    return state
+
+
+def launch_ssh_options(outputs_dir: Path) -> SshOptions:
+    state = load_launch(outputs_dir)
+    meta = state["gcp"]
+    proxy = (
+        iap_proxy_command(SimpleNamespace(**meta), meta["instance"]) if meta["iap_tunnel"] else None
+    )
+    return SshOptions(identity_file=state["identity_file"], proxy_command=proxy)
+
+
+def _describe_command(meta):
+    return [
+        "gcloud",
+        "compute",
+        "instances",
+        "describe",
+        meta["instance"],
+        f"--project={meta['project']}",
+        f"--zone={meta['zone']}",
+        "--format=json",
+    ]
+
+
+def _not_found(stderr):
+    text = (stderr or "").lower()
+    return "was not found" in text or "not_found" in text
+
+
+def instance_state(meta: dict) -> str:
+    try:
+        r = subprocess.run(
+            _describe_command(meta), capture_output=True, text=True, timeout=30, check=False
+        )
+        if r.returncode:
+            return "DELETED" if _not_found(r.stderr) else "UNKNOWN"
+        info = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return "UNKNOWN"
+    if not isinstance(info, dict) or not info.get("status"):
+        return "UNKNOWN"
+    labels = info.get("labels") or {}
+    if (
+        not meta.get("instance_id")
+        or str(info.get("id")) != meta["instance_id"]
+        or not meta.get("launch_id")
+        or labels.get("runplz-launch") != meta["launch_id"]
+        or labels.get("runplz") != "1"
+        or info.get("name") != meta["instance"]
+    ):
+        raise RuntimeError("GCE instance identity changed. Refusing to act on a different VM.")
+    return str(info["status"]).upper()
+
+
+def status(outputs_dir: Path) -> int:
+    """Report live SSH status, falling back to GCE state after teardown."""
+    launch = load_launch(outputs_dir)
+    meta = launch["gcp"]
+    vm_state = instance_state(meta)
+    instance = meta["instance"]
+    if vm_state == "RUNNING":
+        from runplz import runs
+
+        rc = runs.status(
+            outputs_dir=outputs_dir, host_override=launch["target"], run_id_override=None
+        )
+        print(
+            f"instance: {instance} ({vm_state}, zone={meta['zone']}, on_finish={meta['on_finish']})"
+        )
+        return rc
+    print(
+        f"backend: gcp\ninstance: {instance} ({vm_state})\nproject: {meta['project']}\n"
+        f"zone: {meta['zone']}\nrun_id: {launch['run_id']}\non_finish: {meta['on_finish']}"
+    )
+    for output in launch["outputs"]:
+        name = output["name"]
+        try:
+            receipt = recover_publication(launch, name)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"publication {name}: unavailable ({exc})")
+        else:
+            print(f"publication {name}: complete (compute {receipt.compute_status})")
+    return 0
+
+
+def kill(outputs_dir: Path) -> int:
+    """Only act on a verified, launcher-owned VM."""
+    try:
+        launch = load_launch(outputs_dir)
+        meta = launch["gcp"]
+        state = instance_state(meta)
+    except (RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    instance, project, zone = meta["instance"], meta["project"], meta["zone"]
+    verb = meta["on_finish"]
+    if state == "DELETED":
+        print(f"gcp instance {instance}: already deleted")
+        return 0
+    if state == "UNKNOWN" or verb not in ("leave", "stop", "delete"):
+        print("Cannot verify the GCE instance or finish policy.", file=sys.stderr)
+        return 2
+    if verb != "delete" and state in ("TERMINATED", "STOPPING", "STOPPED"):
+        print(f"gcp instance {instance}: already stopped")
+        return 0
+    if verb == "leave":
+        from runplz import runs
+
+        return runs.kill(
+            outputs_dir=outputs_dir, host_override=launch["target"], run_id_override=None
+        )
+    cmd = [
+        "gcloud",
+        "compute",
+        "instances",
+        verb,
+        instance,
+        f"--project={project}",
+        f"--zone={zone}",
+        "--quiet",
+    ]
+    if verb == "delete":
+        cmd.append("--delete-disks=all")
+    elif meta.get("local_ssd"):
+        cmd.append("--discard-local-ssd=true")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()
+        if _not_found(err):
+            print(f"gcp instance {instance}: already deleted")
+            return 0
+        print(err or f"gcloud compute instances {verb} {instance} failed", file=sys.stderr)
+        return int(r.returncode)
+    past = "stopped" if verb == "stop" else "deleted"
+    print(f"gcp instance {instance}: {past} (project={project}, zone={zone})")
+    return 0
+
+
+def recover_publication(launch: dict, destination: Optional[str]):
+    """Rebuild a collection receipt from this run's committed output manifest."""
+    from runplz.storage.publication import (
+        MANIFEST_FILENAME,
+        DestinationStatus,
+        OutputDestination,
+        PublicationReceipt,
+        PublishedFile,
+    )
+    from runplz.storage.registry import resolve_provider
+    from runplz.storage.types import redact_uri
+
+    outputs = [OutputDestination.from_dict(d) for d in launch["outputs"]]
+    name = destination or (outputs[0].name if len(outputs) == 1 else "default")
+    dest = next((d for d in outputs if d.name == name), None)
+    if dest is None:
+        raise ValueError("Choose --destination from " + ", ".join(d.name for d in outputs))
+    run_id = launch["run_id"]
+    root = dest.attempt_root(run_id, "detached")
+    ref = root.join(MANIFEST_FILENAME)
+    provider, profile = resolve_provider(ref)
+    with provider.open_read(ref, profile=profile) as stream:
+        data = json.load(stream)
+    if (
+        data.get("run_id") != run_id
+        or data.get("attempt_id") != "detached"
+        or data.get("destination") != name
+        or data.get("complete") is not True
+    ):
+        raise RuntimeError("No completed publication for the current GCP run.")
+    files = tuple(PublishedFile.from_dict(f) for f in data["files"])
+    for f in files:
+        if (
+            f.path.startswith(("/", ".runplz/"))
+            or f.uri != redact_uri(root.join(f.path).uri)
+            or f.profile != root.profile
+            or not f.sha256
+        ):
+            raise RuntimeError("Published file does not match this output destination.")
+    result = DestinationStatus(
+        name=name,
+        status="published",
+        required=dest.required,
+        retention=dest.retention,
+        target_uri=root.uri,
+        target_profile=root.profile,
+        manifest_uri=ref.uri,
+        volume_id=dest.volume_id,
+        files=files,
+    )
+    return PublicationReceipt(
+        run_id=run_id,
+        attempt_id="detached",
+        compute_status=data["compute_status"],
+        compute_exit_code=data.get("compute_exit_code"),
+        destinations=(result,),
+        backend="gcp",
+        created_at=data["published_at"],
     )

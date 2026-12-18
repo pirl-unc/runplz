@@ -418,6 +418,9 @@ def main():
                     out_dir,
                     output_dests,
                     run_id=os.environ.get("RUNPLZ_RUN_ID") or None,
+                    # A disconnected client can locate the committed manifest
+                    # from the launch ID even after a worker self-deletes.
+                    attempt_id="detached" if os.environ.get("RUNPLZ_DETACHED") == "1" else None,
                     compute_status="succeeded" if user_exc is None else "failed",
                     compute_exit_code=0 if user_exc is None else 1,
                 )
