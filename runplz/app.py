@@ -43,7 +43,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
 
+from runplz import monitor
 from runplz.backends import registry
+from runplz.backends.provisioning import CloudCliError
 from runplz.config import (
     BACKEND_CONFIG_TYPES,
     AwsConfig,
@@ -181,6 +183,12 @@ class Retries:
         from runplz.storage.errors import StorageTransientError
 
         return (RuntimeError, OSError, StorageTransientError)
+
+
+def _retryable(exc, retry_types):
+    if isinstance(exc, CloudCliError) and exc.kind in ("quota", "validation"):
+        return False
+    return isinstance(exc, retry_types)
 
 
 def _failure_kind(exc: BaseException) -> str:
@@ -460,6 +468,7 @@ class Function:
         secrets: Optional[Iterable[str]] = None,
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
         retries: Union[int, Retries] = 0,
+        stage: Optional[str] = None,
     ):
         fn_name: str = getattr(fn, "__name__")
         resolved_min_gpus = 1 if min_gpus is None else min_gpus
@@ -476,6 +485,7 @@ class Function:
             timeout=timeout,
         )
         self.app = app
+        self.stage = monitor.label(stage)
         self.fn = fn
         self.image = image
         self.volumes = _validate_volumes(fn_name, volumes)
@@ -513,6 +523,7 @@ class Function:
             "min_cpu",
             "min_memory",
             "min_gpu_memory",
+            "stage",
             "min_gpus",
             "min_disk",
             "local_nvme_gb",
@@ -566,6 +577,7 @@ class Function:
             secrets=overrides.get("secrets", self.secrets),
             backend_config=merged_bc,
             retries=retries_arg,
+            stage=overrides.get("stage", self.stage),
         )
         clone.module_file = self.module_file
         return clone
@@ -652,6 +664,7 @@ class Function:
         kw: dict[str, Any],
         *,
         policy: Retries,
+        invocation: Optional[monitor.Invocation] = None,
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
         clean_dir_on_retry: Optional[Path] = None,
@@ -660,6 +673,7 @@ class Function:
         """Run one dispatch with retry backoff and typed resource escalation (#257, #274)."""
         retry_types = policy.exception_types()
         attempt_fn: Function = self
+        invocation = invocation or monitor.Invocation(self)
         prev_failure: Optional[str] = None
         for attempt in range(1, policy.max_retries + 2):
             if on_attempt is not None:
@@ -684,10 +698,12 @@ class Function:
                     outputs_dir_override=outputs_dir_override,
                     backend_kwargs_override=backend_kwargs_override,
                     _attempt=attempt,
+                    _invocation=invocation,
                 )
                 return val, attempt
             except Exception as exc:
-                if isinstance(exc, retry_types) and attempt <= policy.max_retries:
+                if _retryable(exc, retry_types) and attempt <= policy.max_retries:
+                    invocation.retry(attempt + 1)
                     prev_failure = _failure_kind(exc)
                     next_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                     resource_note = ""
@@ -729,6 +745,12 @@ class Function:
 
     def local(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
+
+    def plan(self, backend: Optional[str] = None, **options) -> dict:
+        """Plan placement, transfers, optional prices and quotas without dispatching."""
+        from runplz.planning import plan_call
+
+        return plan_call(self, backend or self.app._backend, **options)
 
     def worker_plan(
         self,
@@ -807,6 +829,7 @@ class Function:
         pos_list = list(args)
         kw_copy = dict(user_kwargs)
         state = _SpawnState()
+        invocation = monitor.Invocation(self)
 
         def _run_spawn() -> Any:
             from runplz.metrics import read_receipt_metrics
@@ -823,6 +846,7 @@ class Function:
                         outputs_dir_override=spawn_out_rel,
                         backend_kwargs_override=backend_kwargs_snapshot,
                         _attempt=1,
+                        _invocation=invocation,
                     )
                 val, attempts = self._execute_with_retries(
                     list(pos_list),
@@ -831,6 +855,7 @@ class Function:
                     outputs_dir_override=spawn_out_rel,
                     backend_kwargs_override=backend_kwargs_snapshot,
                     clean_dir_on_retry=spawn_out_abs,
+                    invocation=invocation,
                     on_attempt=lambda a: setattr(state, "attempts", a),
                 )
                 state.attempts = attempts
@@ -840,6 +865,10 @@ class Function:
 
         pool = self.app._get_spawn_executor()
         fut = pool.submit(_run_spawn)
+        if invocation.identity["group_id"]:
+            fut.add_done_callback(
+                lambda done: invocation.emit("cancelled") if done.cancelled() else None
+            )
         return RemoteFuture(
             function=self,
             args=tuple(args),
@@ -997,6 +1026,8 @@ class Function:
             else min(_DEFAULT_MAP_MAX_CONCURRENCY, len(shard_specs))
         )
 
+        invocations = [monitor.Invocation(self, shard=spec[0]) for spec in shard_specs]
+
         def _run_one(spec: tuple[int, tuple, dict, str, Path]) -> ShardResult:
             from runplz.metrics import read_receipt_metrics
 
@@ -1018,6 +1049,7 @@ class Function:
                         outputs_dir_override=shard_out_rel,
                         backend_kwargs_override=fanout_kwargs,
                         _attempt=attempt,
+                        _invocation=invocations[idx],
                     )
                     return ShardResult(
                         index=idx,
@@ -1030,7 +1062,8 @@ class Function:
                     )
                 except Exception as exc:
                     last_exc = exc
-                    if isinstance(exc, retry_types) and attempt <= policy.max_retries:
+                    if _retryable(exc, retry_types) and attempt <= policy.max_retries:
+                        invocations[idx].retry(attempt + 1)
                         attempt_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                         continue
                     return ShardResult(
@@ -1122,6 +1155,8 @@ class App:
         # rather than constructing an invalid default.
         self.gcp_config = gcp_config
         self.aws_config = aws_config
+        self.group_id: Optional[str] = None
+        self.stage: Optional[str] = None
         self.functions: dict[str, Function] = {}
         self.entrypoint: Optional[Callable] = None
 
@@ -1183,6 +1218,7 @@ class App:
         preconditions: Optional[dict] = None,
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
         retries: Union[int, Retries] = 0,
+        stage: Optional[str] = None,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -1204,6 +1240,7 @@ class App:
                 preconditions=preconditions,
                 backend_config=backend_config,
                 retries=retries,
+                stage=stage,
             )
             self.functions[f.name] = f
             return f
@@ -1239,6 +1276,8 @@ class App:
         detach: Optional[bool] = None,
         worker_lifetime_seconds: Optional[int] = None,
         repo_root: Optional[Path] = None,
+        group_id: Optional[str] = None,
+        stage: Optional[str] = None,
     ) -> "App":
         """Attach a backend to this App from pure Python, no CLI needed.
 
@@ -1349,6 +1388,10 @@ class App:
         else:
             any_fn = next(iter(self.functions.values()))
             self._repo_root_value = repo_root_for(Path(any_fn.module_file))
+        self.group_id, self.stage = (
+            monitor.label(group_id if group_id is not None else os.getenv("RUNPLZ_GROUP_ID")),
+            monitor.label(stage if stage is not None else os.getenv("RUNPLZ_STAGE")),
+        )
         self._backend = backend
         self._backend_kwargs = {"outputs_dir": outputs_dir}
         if worker_lifetime_seconds is not None:
@@ -1457,6 +1500,7 @@ class App:
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
         _attempt: int = 1,
+        _invocation: Optional[monitor.Invocation] = None,
     ):
         from runplz.metrics import (
             clear_run_metrics,
@@ -1484,10 +1528,15 @@ class App:
             else None
         )
         dry_run = bool(getattr(active_cfg, "dry_run", False))
+        invocation = _invocation or monitor.Invocation(function)
         if function.min_gpu_memory is not None:
             from runplz.backends.provisioning import eligible_gpus
 
-            eligible_gpus(function.gpu, function.min_gpu_memory)
+            try:
+                eligible_gpus(function.gpu, function.min_gpu_memory)
+            except ValueError:
+                invocation.emit("failed", attempt=_attempt)
+                raise
             # Carry effective overrides to the worker, which imports the original
             # decorated function and cannot otherwise see with_options().
             function = function.with_options(
@@ -1501,7 +1550,20 @@ class App:
             clear_rpc_result(resolved_out)
             clear_run_metrics(resolved_out)
 
+        if invocation.identity["group_id"]:
+            ids = invocation.identity
+            fields = dict(
+                RUNPLZ_GROUP_ID=ids["group_id"],
+                RUNPLZ_INVOCATION_ID=ids["invocation_id"],
+                RUNPLZ_ATTEMPT=str(_attempt),
+            )
+            if ids["shard"] is not None:
+                fields["RUNPLZ_SHARD_ID"] = str(ids["shard"])
+            if ids["stage"]:
+                fields["RUNPLZ_STAGE"] = ids["stage"]
+            function = function.with_options(env={**function.env, **fields})
         started_mono = time.monotonic()
+        invocation.start(resolved_out, _attempt)
         run_exc: Optional[BaseException] = None
         try:
             ret = module.run(self, function, args, kwargs, **call_kwargs)
@@ -1509,11 +1571,17 @@ class App:
             run_exc = exc
             raise
         finally:
+            metrics = read_run_metrics(resolved_out) or {} if not detached and not dry_run else {}
+            execution = invocation.finish(detached, run_exc, metrics)
+            if not dry_run and detached and run_exc is None:
+                from runplz.metrics import record_execution
+
+                record_execution(resolved_out, execution)
             if not detached and not dry_run:
                 elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
                 target_out = resolved_out
                 if target_out.is_dir():
-                    worker_metrics = read_run_metrics(target_out)
+                    worker_metrics = metrics
                     backend_metrics = read_receipt_metrics(target_out)
                     fallback = {
                         "elapsed_seconds": elapsed_s,
@@ -1530,6 +1598,7 @@ class App:
                         merged,
                         backend=self._backend,
                         function=function.name,
+                        execution=execution,
                     )
 
         if detached or dry_run or ret is not None:

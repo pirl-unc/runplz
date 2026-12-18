@@ -55,6 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
@@ -1250,6 +1251,7 @@ def run(
         )
         return receipt
 
+    monitor.event("running")
     print(
         f"+ cloudflare run {run_id} on {worker.worker_name} (instance={instance_type})",
         flush=True,

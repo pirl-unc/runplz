@@ -22,6 +22,10 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
 | `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
+| `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. |
+| `runplz.quota` | Explicit quota reads with `snapshot`, offline `assess` and process-local `Reservations`. |
+| `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |
+| `runplz.dashboard` | Read-only HTML timeline via `render`. |
 | `runplz.metrics` | Worker and scheduler resource telemetry helpers (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`). |
 | `runplz.image` | `Image` and `ImageOp`. |
 | `runplz.cli` | The `runplz` console script (`main`). |

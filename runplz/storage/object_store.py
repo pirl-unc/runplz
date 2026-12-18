@@ -522,7 +522,8 @@ def _coalesce_endpoint(
 def s3_profile(
     name: str,
     *,
-    region: str = "us-east-1",
+    region: Optional[str] = None,
+    zone: Optional[str] = None,
     endpoint: Optional[str] = None,
     endpoint_url: Optional[str] = None,
     anonymous: bool = False,
@@ -531,7 +532,11 @@ def s3_profile(
     engine: Optional[str] = None,
     max_concurrency: Optional[int] = None,
 ) -> StorageProfile:
-    """Create an Amazon S3 or custom S3-compatible :class:`StorageProfile`."""
+    """Create an Amazon S3 or custom S3-compatible :class:`StorageProfile`.
+
+    The transport defaults to us-east-1 for signing. Only an explicit region
+    establishes location for transfer policy.
+    """
     resolved_endpoint = _coalesce_endpoint(endpoint, endpoint_url, label="s3_profile()")
     resolved_style = (
         addressing_style
@@ -548,6 +553,7 @@ def s3_profile(
         scheme="s3",
         endpoint=resolved_endpoint,
         region=region,
+        zone=zone,
         anonymous=anonymous,
         addressing_style=resolved_style,
         credentials_env_prefix=credentials_env_prefix,
@@ -627,6 +633,8 @@ def b2_profile(
 def gcs_profile(
     name: str,
     *,
+    region: Optional[str] = None,
+    zone: Optional[str] = None,
     project: Optional[str] = None,
     endpoint: Optional[str] = None,
     endpoint_url: Optional[str] = None,
@@ -641,6 +649,8 @@ def gcs_profile(
         name=name,
         provider="gcs",
         scheme="gs",
+        region=region,
+        zone=zone,
         endpoint=explicit_endpoint or "https://storage.googleapis.com",
         project=project,
         anonymous=anonymous,

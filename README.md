@@ -117,6 +117,11 @@ runplz colab      jobs/train.py [--detach] [--gpu A100,L4,T4]
 runplz cloudflare jobs/train.py [--detach]
 runplz slurm      jobs/train.py [--host login.cluster.edu] [--detach]
 
+# Preview a job and follow a group of calls
+runplz plan gcp jobs/train.py --duration-seconds 300 900 --prices rates.json --json
+runplz gcp jobs/train.py --group experiment-17 --stage train
+runplz group experiment-17 --watch 5 --html timeline.html
+
 # Inspect, follow, stop, or collect runs
 runplz ps [backend]                # list active runplz jobs
 runplz status [--outputs-dir out]  # state, last event, peak RSS/VRAM/walltime metrics
@@ -178,6 +183,8 @@ pip install 'runplz[obstore]'   # optional Rust-accelerated S3/R2/GCS transfers
 Backends shell out to standard vendor CLIs you already authenticate with (`docker`, `brev`, `ssh`/`rsync`, `gcloud`, `aws`, `modal`, `colab`, `wrangler`, `sbatch`/`squeue`/`sacct`).
 
 ## Documentation
+
+- [**Placement, quotas and group monitoring**](docs/planning.md) covers rate files, reservations, transfer budgets and offline timelines.
 
 - [**Backends & Config Reference**](docs/backends.md) — all 9 backends, `*Config` fields (`BrevConfig`, `SshConfig`, `GcpConfig`, `AwsConfig`, `ModalConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`), per-function `backend_config`, `local_nvme_gb`, and detached runs.
 - [**Storage, Volumes & Secrets**](docs/storage.md) — `runplz.storage` (`ref`, `volume`, `output`, `profile`), R2 / custom S3 `endpoint_url`, credential forwarding & Google ADC, transfer exclusions, and import rules.

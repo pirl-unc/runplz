@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.backends.ssh_common import (
     REMOTE_META_DIRNAME,
@@ -1038,6 +1039,7 @@ def run(
         "metadata_only": metadata_only,
     }
     _write_receipt(out_path, receipt)
+    monitor.event("queued")
 
     if effective_detach:
         print(
@@ -1048,6 +1050,7 @@ def run(
         return receipt
 
     offset = 0
+    observed_running = False
     while True:
         chunk, offset = _read_cluster_log_chunk(
             log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts
@@ -1056,10 +1059,14 @@ def run(
             sys.stdout.write(chunk)
             sys.stdout.flush()
         state = _query_squeue_state(slurm_job_id, host=effective_host, ssh_opts=ssh_opts)
+        if state == "RUNNING" and not observed_running:
+            monitor.event("running", allocated=True)
+            observed_running = True
         if state is None or state in _TERMINAL_STATES:
             break
         time.sleep(config.poll_interval_s)
 
+    monitor.event("publishing", teardown="released" if state in _TERMINAL_STATES else "unknown")
     # Final log flush after job leaves the queue.
     chunk, offset = _read_cluster_log_chunk(
         log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts

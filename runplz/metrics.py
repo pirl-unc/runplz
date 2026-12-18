@@ -25,6 +25,7 @@ __all__ = [
     "clear_run_metrics",
     "update_receipt_metrics",
     "read_receipt_metrics",
+    "record_execution",
     "format_metrics_summary",
 ]
 
@@ -308,6 +309,7 @@ def update_receipt_metrics(
     *,
     backend: Optional[str] = None,
     function: Optional[str] = None,
+    execution: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Merge ``metrics`` into ``<outputs_dir>/.runplz/run.json`` and persist atomically."""
     receipt_path = Path(outputs_dir) / RECEIPT_RELPATH
@@ -334,9 +336,22 @@ def update_receipt_metrics(
 
     existing = receipt.get("metrics") if isinstance(receipt.get("metrics"), Mapping) else None
     merged = merge_metrics(existing, metrics)
+    if execution:
+        receipt["execution"] = execution
     receipt["metrics"] = merged
     _atomic_write_json(receipt_path, receipt)
     return merged
+
+
+def record_execution(out_dir, execution):
+    """Augment a detached receipt without creating or replacing the authority record."""
+    path = Path(out_dir) / RECEIPT_RELPATH
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            _atomic_write_json(path, {**data, "execution": execution})
+    except (OSError, ValueError):
+        return
 
 
 def read_receipt_metrics(outputs_dir: Union[str, Path]) -> Optional[dict[str, Any]]:

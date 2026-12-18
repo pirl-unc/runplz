@@ -33,6 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.backends.provisioning import (
     ALREADY_EXISTS,
@@ -279,7 +280,16 @@ def run(
         nonlocal cfg
         for idx, (cand_machine, cand_accel, zone) in enumerate(attempts):
             cfg = replace(cfg, zone=zone, fallback_zones=())
+            from runplz.planning import hardware
+
             meta.update(zone=zone, machine_type=cand_machine, accelerator=cand_accel)
+            monitor.event(
+                "provisioning",
+                zone=zone,
+                region=zone.rsplit("-", 1)[0],
+                machine=cand_machine,
+                **hardware("gcp", cand_machine, cand_accel),
+            )
             try:
                 run_cli(
                     build_create_command(
@@ -303,6 +313,8 @@ def run(
                 # Project, instance and subnet names in the echoed command
                 # are not evidence of either a stockout or a create conflict.
                 reason = str(exc).lower().split("  stderr: ", 1)[-1]
+                if exc.kind in ("quota", "validation"):
+                    raise
                 if (
                     ALREADY_EXISTS in reason
                     or "timed out" in reason
@@ -343,6 +355,7 @@ def run(
                 raise CloudCliError(f"Cannot establish ownership of {name}. Check GCE manually.")
             meta.update(instance_id=str(info["id"]), launch_id=launch_id)
             created["unverified"] = False
+            monitor.event(allocated=True)
         created["ok"] = True
         if private_ssh:
             return _resolve_private_ssh(cfg, name)
@@ -371,6 +384,7 @@ def run(
                 print(f"+ WARNING: {exc}", file=sys.stderr)
                 return
             if state == "DELETED":
+                monitor.event(teardown="released")
                 return
             if state == "UNKNOWN":
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
@@ -956,6 +970,7 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> None:
             # thing dry-run exists to prevent.
             dry_run=cfg.dry_run,
         )
+        monitor.event(teardown="released")
 
     apply_teardown(
         on_finish=cfg.on_finish,
@@ -1073,6 +1088,8 @@ def status(outputs_dir: Path) -> int:
     launch = load_launch(outputs_dir)
     meta = launch["gcp"]
     vm_state = instance_state(meta)
+    if vm_state in ("DELETED", "STOPPED", "TERMINATED"):
+        monitor.observe(outputs_dir, "unknown", teardown="released")
     instance = meta["instance"]
     if vm_state == "RUNNING":
         from runplz import runs
@@ -1100,6 +1117,7 @@ def status(outputs_dir: Path) -> int:
             "Persistent disk retained. Restart the verified instance to use "
             "runplz collect --vm-local. Disk charges may continue."
         )
+    delivered = []
     for output in launch["outputs"]:
         name = output["name"]
         try:
@@ -1108,6 +1126,18 @@ def status(outputs_dir: Path) -> int:
             print(f"publication {name}: unavailable ({exc})")
         else:
             print(f"publication {name}: complete (compute {receipt.compute_status})")
+            delivered.append(receipt)
+    if delivered and len(delivered) == len(launch["outputs"]):
+        outcome = (
+            "succeeded" if all(r.compute_status == "succeeded" for r in delivered) else "failed"
+        )
+        monitor.observe(
+            outputs_dir,
+            outcome,
+            compute=outcome,
+            delivery="succeeded",
+            published_bytes=sum(f.size for r in delivered for d in r.destinations for f in d.files),
+        )
     return 0
 
 
@@ -1159,6 +1189,7 @@ def kill(outputs_dir: Path) -> int:
             return 0
         print(err or f"gcloud compute instances {verb} {instance} failed", file=sys.stderr)
         return int(r.returncode)
+    monitor.observe(outputs_dir, "unknown", teardown="released")
     past = "stopped" if verb == "stop" else "deleted"
     print(f"gcp instance {instance}: {past} (project={project}, zone={zone})")
     return 0

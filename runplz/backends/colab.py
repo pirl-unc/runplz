@@ -47,6 +47,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
@@ -1819,6 +1820,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
 
             exec_error: Optional[subprocess.CalledProcessError] = None
             try:
+                monitor.event("running")
                 _run_colab_exec(
                     [*base_cmd, "exec", "-s", session, "-f", str(local_runner), "--timeout", "0"],
                     dry_run=cfg.dry_run,

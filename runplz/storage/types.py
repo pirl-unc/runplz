@@ -247,6 +247,7 @@ class StorageProfile:
     addressing_style: Optional[str] = None
     credentials_env_prefix: Optional[str] = None
     options: tuple[tuple[str, str], ...] = ()
+    zone: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -268,6 +269,7 @@ class StorageProfile:
             "endpoint": self.endpoint,
             "account_id": self.account_id,
             "region": self.region,
+            "zone": self.zone,
             "project": self.project,
             "anonymous": self.anonymous,
             "addressing_style": self.addressing_style,
@@ -289,6 +291,7 @@ class StorageProfile:
             endpoint=data.get("endpoint"),
             account_id=data.get("account_id"),
             region=data.get("region"),
+            zone=data.get("zone"),
             project=data.get("project"),
             anonymous=bool(data.get("anonymous", False)),
             addressing_style=data.get("addressing_style"),
