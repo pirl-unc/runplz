@@ -25,6 +25,7 @@ __all__ = [
     "build_colab_mount_specs",
     "gpu_flag_for",
     "gpu_flags_for",
+    "gpu_memory_gb",
     "SESSION_PREFIX",
     "REMOTE_WORKSPACE",
     "REMOTE_OUT",
@@ -735,6 +736,11 @@ _tail_until_done(_JOB_LOG, _TAIL_OFFSET, _WORKER_PID, _DONE_FLAG)
 )
 
 
+def gpu_memory_gb(label: str) -> int:
+    """Return the per-device minimum guaranteed by a supported Colab flag."""
+    return _COLAB_VRAM_BY_MODEL[_COLAB_GPU_ALIASES[label.lower()]]
+
+
 def gpu_flags_for(
     gpu: Any,
     min_gpu_memory: Optional[float],
@@ -765,8 +771,14 @@ def gpu_flags_for(
                     f"GPU {item!r} is not supported on Google Colab. "
                     f"Supported Colab GPUs: {supported}."
                 )
+            if min_gpu_memory and _COLAB_VRAM_BY_MODEL[mapped] < min_gpu_memory:
+                continue
             if mapped not in flags:
                 flags.append(mapped)
+        if not flags:
+            raise ValueError(
+                f"No Colab GPU in {raw_items} meets min_gpu_memory={min_gpu_memory} GB per device"
+            )
         return flags
     assert min_gpu_memory is not None
     for vram_gb, model in _COLAB_VRAM_LADDER:

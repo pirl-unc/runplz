@@ -409,7 +409,7 @@ def _status_event_sections(raw_events: str) -> dict[str, str]:
             latest_sync = line
             continue
         latest_run = line
-        if _is_authoritative_status_event(event):
+        if name == "publication_unconfirmed" or _is_authoritative_status_event(event):
             authoritative = line
     return {
         "LAST_EVENT": authoritative or latest_run,
@@ -901,6 +901,7 @@ def collect(
     host_override: Optional[str] = None,
     run_id_override: Optional[str] = None,
     ssh_overrides: Optional[dict] = None,
+    vm_local: bool = False,
 ) -> int:
     """Selectively collect outputs across any backend or published output receipt (#231)."""
     from runplz.storage.publication import PUBLICATION_RECEIPT_RELPATH
@@ -910,6 +911,17 @@ def collect(
     pub_path = out_dir / PUBLICATION_RECEIPT_RELPATH
 
     receipt = None
+    if vm_local and (
+        manifest_backend != "gcp"
+        or host_override
+        or run_id_override
+        or destination
+        or ssh_overrides
+        or not read_manifest(out_dir).get("detached")
+    ):
+        raise ValueError(
+            "--vm-local requires a detached GCP run without destination or SSH overrides."
+        )
     use_receipt = pub_path.is_file()
     if (
         manifest_backend == "gcp"
@@ -920,7 +932,7 @@ def collect(
         from runplz.backends import gcp
 
         launch = gcp.load_launch(out_dir)
-        use_receipt = bool(launch["outputs"])
+        use_receipt = bool(launch["outputs"]) and not vm_local
         if use_receipt:
             receipt = gcp.recover_publication(launch, destination)
         else:

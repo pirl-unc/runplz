@@ -67,13 +67,21 @@ def test_slurm_config_validation_and_helpers():
     assert slurm.format_slurm_time(3661) == "01:01:01"
     assert slurm.format_slurm_time(90061) == "1-01:01:01"
 
-    fn_cpu = mock.Mock(gpu=None, min_gpus=1)
+    fn_cpu = mock.Mock(min_gpu_memory=None, gpu=None, min_gpus=1)
     assert slurm.resolve_gres(fn_cpu, SlurmConfig()) is None
     assert slurm.resolve_gres(fn_cpu, SlurmConfig(gres="gpu:h100:2")) == "gpu:h100:2"
-    assert slurm.resolve_gres(mock.Mock(gpu="A100", min_gpus=2), SlurmConfig()) == "gpu:a100:2"
-    assert slurm.resolve_gres(mock.Mock(gpu="any", min_gpus=1), SlurmConfig()) == "gpu:1"
     assert (
-        slurm.resolve_gres(mock.Mock(gpu=["L40S", "A100"], min_gpus=1), SlurmConfig())
+        slurm.resolve_gres(mock.Mock(min_gpu_memory=None, gpu="A100", min_gpus=2), SlurmConfig())
+        == "gpu:a100:2"
+    )
+    assert (
+        slurm.resolve_gres(mock.Mock(min_gpu_memory=None, gpu="any", min_gpus=1), SlurmConfig())
+        == "gpu:1"
+    )
+    assert (
+        slurm.resolve_gres(
+            mock.Mock(min_gpu_memory=None, gpu=["L40S", "A100"], min_gpus=1), SlurmConfig()
+        )
         == "gpu:l40s:1"
     )
 
@@ -84,6 +92,7 @@ def test_render_sbatch_script_all_runtimes_and_secret_redaction():
         name="train",
         image=img,
         gpu="A100",
+        min_gpu_memory=None,
         min_gpus=2,
         min_cpu=8,
         min_memory=32.5,

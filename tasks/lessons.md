@@ -187,3 +187,6 @@
   ignore every resource/partition/QoS/output directive while string-matching unit tests passed.
   Always assert structural header placement in tests and verify generated scheduler scripts
   against a real scheduler.
+- An SSH launcher can return status 1 while a detached worker is running.
+  Reconcile every nonzero response against the run-specific start event.
+  Verify the principal behind provider deletion before crediting guest cleanup.

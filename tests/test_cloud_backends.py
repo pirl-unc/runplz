@@ -119,7 +119,7 @@ def test_instance_name_survives_an_all_punctuation_input():
         ({"gpu": "A100-40GB", "min_gpus": 2}, "a2-highgpu-2g"),
         ({"gpu": "H100", "min_gpus": 8}, "a3-highgpu-8g"),
         ({"gpu": "L4"}, "g2-standard-4"),
-        ({"gpu": "T4"}, "n1-standard-8"),
+        ({"gpu": "T4"}, "n1-standard-2"),
     ],
 )
 def test_gcp_machine_type_derived_from_gpu(tmp_path, spec, expect_machine):

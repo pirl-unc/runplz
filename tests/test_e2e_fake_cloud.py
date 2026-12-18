@@ -72,7 +72,9 @@ def test_gcp_create_argv_is_what_gcloud_actually_receives(tmp_path, sandbox_bin)
     assert "--project=proj" in argv
     assert "--zone=us-central1-a" in argv
     assert "--format=json" in argv
-    assert "--labels=runplz=1" in argv, "runplz must label what it creates"
+    assert any(t.startswith("--labels=runplz=1,runplz-launch=") for t in argv), (
+        "runplz must label what it creates"
+    )
     assert "--provisioning-model=SPOT" in argv
     assert "--no-restart-on-failure" in argv, "a reclaimed spot box must stay down"
 
@@ -129,6 +131,62 @@ def test_gcp_retries_a_transient_create_failure(tmp_path, sandbox_bin):
     creates = fake_cloud.calls_matching(log, "create")
     assert len(creates) >= 2, f"transient failure was not retried: {creates}"
     assert fake_cloud.calls_matching(log, "delete"), "a retried create still needs teardown"
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_gcp_fallback_preserves_worker_budget_and_cleans_up_setup_failure(
+    tmp_path, sandbox_bin, detach
+):
+    log = fake_cloud.install(
+        sandbox_bin,
+        name="gcloud",
+        fail_times={"compute/instances/create": 3},
+        fail_message="ZONE_RESOURCE_POOL_EXHAUSTED: try again later",
+    )
+    fake_cloud.install_unreachable_ssh(sandbox_bin)
+    app, fn = _app(
+        tmp_path,
+        gcp_config=GcpConfig(
+            project="p",
+            zone="us-east1-b",
+            fallback_zones=("us-east1-c",),
+            ssh_ready_wait_seconds=1,
+            detach=detach,
+            discard_outputs=True,
+            subnet="private",
+            no_address=True,
+            boot_disk_gb=50,
+        ),
+    )
+    app.bind("gcp", worker_lifetime_seconds=1800)
+    with pytest.raises(Exception):
+        fn.with_options(gpu=["L4", "T4"], min_cpu=4, min_memory=15).remote()
+    attempts = fake_cloud.calls_matching(log, "create")
+    assert len(attempts) == 4
+    for command, (machine, zone) in zip(
+        attempts,
+        [
+            ("g2-standard-4", "b"),
+            ("g2-standard-4", "c"),
+            ("n1-standard-4", "b"),
+            ("n1-standard-4", "c"),
+        ],
+    ):
+        assert {
+            "--machine-type=" + machine,
+            "--zone=us-east1-" + zone,
+            "--max-run-duration=1800s",
+            "--instance-termination-action=DELETE",
+            "--no-address",
+            "--subnet=private",
+            "--boot-disk-size=50GB",
+        } <= set(command)
+    assert "--accelerator=type=nvidia-tesla-t4,count=1" in attempts[-1]
+    for action, count in [("describe", 2), ("ssh", 2), ("delete", 1)]:
+        calls = fake_cloud.calls_matching(log, action)
+        assert len(calls) == count, fake_cloud.calls(log)
+        assert all("--zone=us-east1-c" in cmd for cmd in calls)
+    assert not gcp.list_jobs(project="p")
 
 
 def test_gcp_does_not_retry_a_permanent_failure(tmp_path, sandbox_bin):

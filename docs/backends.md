@@ -42,6 +42,45 @@ All memory/disk fields are in **GB**; GPU counts are positive integers.
 
 **Ordered GPU fallback & worker hardware env vars:** pass an ordered list such as `gpu=["A100", "L4", "T4"]` (or CLI `--gpu A100,L4,T4`) to fail over immediately when the top tier hits deterministic capacity exhaustion (Colab HTTP 503 / `--high-mem` fallback, GCP `ZONE_RESOURCE_POOL_EXHAUSTED`, AWS `InsufficientInstanceCapacity`, Brev ranked search, Modal native fallback). Inside the worker, `runplz.bootstrap` exposes `$RUNPLZ_GPU` (e.g. `A100`, `L4`, `T4`) and `$RUNPLZ_GPU_VRAM_GB` across all backends via backend metadata or `nvidia-smi`.
 
+Treat `min_gpu_memory` as GB **per GPU**. An ordered list keeps the relative order
+of eligible models. For example, `gpu=["T4", "L4"], min_gpu_memory=24` excludes the
+16 GB T4. A request for two GPUs still requires 24 GB on each. Known undersized
+choices are excluded before allocation. For requests with this constraint, the
+worker checks device count and memory with `nvidia-smi` before loading the job.
+The check requires every visible card to meet the minimum in decimal GB. A
+missing probe or insufficient memory fails the job. Unknown hardware and pinned
+provider types can incur setup costs before this check.
+
+Brev reserves one available type per preferred model up to
+`instance_type_fallback_count`, then uses additional lower-cost types from the
+earlier models. A cap of one or a pinned type gives one create option. Slurm
+prints its single effective GRES request, using the first eligible preference
+unless `SlurmConfig.gres` overrides it.
+
+### Planning placement and worker lifetime
+
+Use `train.worker_plan("gcp", worker_lifetime_seconds=1800)` or
+`runplz plan gcp job.py --worker-lifetime-seconds 1800 --json` to inspect the
+effective worker policy offline. The JSON adds `worker` alongside the transfer
+plan. Use `--detach` to plan a detached submission. The placement list makes no
+capacity reservation.
+
+To require a provider deadline, use `app.bind("gcp", worker_lifetime_seconds=1800)`
+or `runplz gcp --worker-lifetime-seconds 1800 job.py`. GCE installs this deadline
+at creation, so setup consumes the budget even if the launcher disappears.
+Normal completion and cancellation still trigger early cleanup. Attached
+`max_runtime_seconds` stays a separate execution watchdog. On detached workers
+the earlier of the requested bound and the configured runtime limit applies.
+The plan reports the expiry action and storage consequences. A deadline can
+interrupt an active transfer. With attached deletion the provider can remove
+the boot disk before local retrieval, so allow time for setup and output sync.
+
+Other backends and GCE `on_finish="leave"` reject a required worker lifetime
+before provisioning. A Slurm allocation or Modal invocation can end on its own
+timer. Neither guarantees deletion of a VM. Launcher-side monitoring on AWS,
+Brev and SSH needs a live client. Local and user-owned machines keep their own
+lifecycle.
+
 `local_nvme_gb` exposes fast ephemeral scratch via `$RUNPLZ_SCRATCH` (automatically created by `runplz.bootstrap`). On GCP it attaches `ceil(local_nvme_gb / 375)` `--local-ssd=interface=NVME` partitions (snapped to valid GCE counts 1..8, 16, 24); on GCP/AWS/Brev/SSH `prepare_local_nvme_scratch()` formats/mounts unmounted local NVMe drives (RAID-0 when multiple + `mdadm`) at `/mnt/runplz-scratch` and bind-mounts `/scratch` into Docker containers.
 
 ## `local`
@@ -85,6 +124,7 @@ do not contact Google Cloud.
 |---|---|---|
 | `project`, `zone` | **required** | Explicit to prevent billing the wrong project |
 | `machine_type`, `accelerator` | derived | Override shape table |
+| `fallback_zones` | `()` | Additional distinct zones in the same region, in preference order |
 | `image_family`, `image_project` | Deep Learning VM | Ships NVIDIA drivers + Docker |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
 | `network`, `subnet` | default VPC | Pinned, never created |
@@ -99,6 +139,15 @@ do not contact Google Cloud.
 | `max_runtime_seconds` | `None` | Detached delete and stop default to seven days from VM startup, including setup |
 | `max_inactivity_seconds`, `inactivity_action` | `None`, `"diagnose"` | Attached jobs only |
 | `dry_run` | `False` | Print `gcloud` commands without executing |
+
+For example, `zone="us-east1-b", fallback_zones=("us-east1-c",)` tries each
+GPU in both zones before moving to the next model. Only confirmed placement
+failures advance. A timeout or name conflict requires verification in the
+original zone. A launch label and numeric instance ID protect attached and
+detached cleanup. With a [single T4](https://docs.cloud.google.com/compute/docs/gpus#n1-gpus),
+four vCPUs and 15 GB fit `n1-standard-4`. More than 15 GB needs a larger size.
+The [standard N1 catalog](https://docs.cloud.google.com/compute/docs/general-purpose-machines)
+also includes one- and two-vCPU options for smaller requests.
 
 ### Detached GCP runs
 
@@ -128,7 +177,21 @@ The launcher keeps connection and VM identity data under
 `${XDG_STATE_HOME:-~/.local/state}/runplz/gcp`. Use the same account and output
 directory for follow-up commands. Use a different `--outputs-dir` for each concurrent job.
 
+Before self-deletion the guest checks the current detached attempt's publication
+receipt for every required destination. A failed computation can still publish
+diagnostics successfully. Failed, missing or stale delivery evidence produces
+`publication_unconfirmed` and keeps the VM available for recovery. The GCE
+deadline **stops** a protected VM even if the guest never writes a receipt.
+The boot disk remains billable. Local SSD scratch is disposable.
+
+1. Run `runplz status --outputs-dir out` and verify the recorded instance and zone.
+2. If already stopped, restart the same verified VM. The [GCE duration resets on restart](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime).
+3. Use `runplz collect --vm-local --outputs-dir out` to recover job files over SSH.
+   Verify the recovered files before using `runplz kill --outputs-dir out`. An
+   explicit kill with the delete policy removes the VM and its disks.
+
 - Set `discard_outputs=True` only for disposable jobs or jobs that persist their own results.
+  This bypasses the delivery check and allows deletion at the deadline.
   VM-only files and logs disappear on deletion. If you need SSH access after completion,
   use `on_finish="leave"` and manage billing yourself. Stopped VMs must be restarted for SSH.
 - Give the guest service account permission to delete or stop its instance and to publish

@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -42,7 +43,6 @@ from runplz.backends.provisioning import (
     CloudCliError,
     RetryPolicy,
     apply_teardown,
-    gpu_candidates,
     gpu_count,
     is_capacity_error,
     make_instance_name,
@@ -69,6 +69,10 @@ __all__ = [
     "run",
     "ssh_alias",
     "uses_iap",
+    "placements",
+    "placement_gpu",
+    "worker_deadline",
+    "validate_detached_outputs",
     "iap_proxy_command",
     "parse_gcloud_ssh_dry_run",
     "build_vm_self_finish_hook",
@@ -137,6 +141,70 @@ def list_jobs(*, project: str, zone: str | None = None) -> list[JobRecord]:
     return rows
 
 
+def worker_deadline(
+    cfg, detached: bool, requested: Optional[int] = None
+) -> tuple[Optional[int], Optional[str]]:
+    """Return the GCE duration and termination action, independent of SSH timeouts."""
+    if requested is not None and (type(requested) is not int or not 30 <= requested <= 120 * 86400):
+        raise ValueError("GCE worker_lifetime_seconds must be between 30 seconds and 120 days")
+    if detached:
+        if cfg.max_inactivity_seconds is not None:
+            raise ValueError("GCP detach does not support max_inactivity_seconds")
+        if cfg.on_finish == "leave" and cfg.max_runtime_seconds is not None:
+            raise ValueError("GCP detach with on_finish='leave' cannot enforce max_runtime_seconds")
+    if cfg.on_finish == "leave":
+        if requested is not None:
+            raise ValueError("Cannot guarantee worker lifetime with on_finish='leave'")
+        return None, None
+    limit = requested
+    if detached:
+        runtime = cfg.max_runtime_seconds or _DEFAULT_DETACHED_RUNTIME
+        if not 30 <= runtime <= 120 * 86400:
+            raise ValueError("GCE max_runtime_seconds must be between 30 seconds and 120 days")
+        limit = min(runtime, requested) if requested is not None else runtime
+    if limit is None:
+        return None, None
+    # GCE cannot inspect delivery receipts. Preserve the persistent boot disk
+    # if the guest is interrupted while it still owns the only copy.
+    protect = detached and not cfg.discard_outputs
+    return limit, "STOP" if protect or cfg.on_finish == "stop" else "DELETE"
+
+
+def validate_detached_outputs(cfg, function) -> bool:
+    """Require a recovery destination before scheduling automatic deletion."""
+    durable = any(
+        d.target.scheme not in ("file", "local") and d.retention == "retain" and d.required
+        for d in function_outputs(function)
+    )
+    if not durable and cfg.on_finish == "delete" and not cfg.discard_outputs:
+        raise ValueError(
+            "Detached GCP deletion needs a required, retained remote outputs= "
+            "destination. Set discard_outputs=True for a disposable job or "
+            "use on_finish='leave' for SSH collection."
+        )
+    return durable
+
+
+def placement_gpu(machine, accelerator):
+    """Identify the selected model, including GPUs bundled with a GCE machine."""
+    for name, entry in GCP_GPUS.items():
+        if entry.attached:
+            if accelerator and accelerator.startswith(f"type={entry.accelerator},"):
+                return name
+        elif any(o.name == machine for o in entry.offerings):
+            return name
+    return accelerator
+
+
+def placements(cfg, function):
+    shapes = resolve_shapes(cfg, function)
+    return [
+        (machine, accelerator, zone)
+        for machine, accelerator in shapes
+        for zone in (cfg.zone, *cfg.fallback_zones)
+    ]
+
+
 def run(
     app,
     function,
@@ -145,50 +213,36 @@ def run(
     *,
     outputs_dir: str = "out",
     detach: Optional[bool] = None,
+    worker_lifetime_seconds: Optional[int] = None,
 ):
     cfg = resolve_backend_config(app, "gcp", function)
     detached = cfg.detach if detach is None else bool(detach)
+    limit, action = worker_deadline(cfg, detached, worker_lifetime_seconds)
     iap = uses_iap(cfg)
     private_ssh = iap or cfg.no_address or bool(cfg.ssh_key_path or cfg.ssh_user)
     if private_ssh:
         _validate_ssh_fields(cfg)
-    if detached:
-        if cfg.max_inactivity_seconds is not None:
-            raise ValueError("GCP detach does not support max_inactivity_seconds")
-        if cfg.on_finish == "leave" and cfg.max_runtime_seconds is not None:
-            raise ValueError("GCP detach with on_finish='leave' cannot enforce max_runtime_seconds")
-        if cfg.on_finish != "leave":
-            limit = cfg.max_runtime_seconds or _DEFAULT_DETACHED_RUNTIME
-            if not 30 <= limit <= 120 * 86400:
-                raise ValueError("GCE max_runtime_seconds must be between 30 seconds and 120 days")
+    if detached and cfg.on_finish != "leave":
+        durable = validate_detached_outputs(cfg, function)
+        print(
+            f"+ gcp: provider runtime limit {limit}s from VM startup ({action}). "
+            f"Ensure the VM service account can {cfg.on_finish} the instance.",
+            flush=True,
+        )
+        if not durable:
             print(
-                f"+ gcp: provider runtime limit {limit}s from VM startup. "
-                f"Ensure the VM service account can {cfg.on_finish} the instance.",
+                "+ WARNING: VM-local outputs will be inaccessible after teardown. "
+                "Set outputs= to durable storage or use on_finish='leave' for SSH collection.",
+                file=sys.stderr,
                 flush=True,
             )
-            durable = any(
-                d.target.scheme not in ("file", "local") and d.retention == "retain" and d.required
-                for d in function_outputs(function)
-            )
-            if not durable:
-                if cfg.on_finish == "delete" and not cfg.discard_outputs:
-                    raise ValueError(
-                        "Detached GCP deletion needs a required, retained remote outputs= "
-                        "destination. Set discard_outputs=True for a disposable job or "
-                        "use on_finish='leave' for SSH collection."
-                    )
-                print(
-                    "+ WARNING: VM-local outputs will be inaccessible after teardown. "
-                    "Set outputs= to durable storage or use on_finish='leave' for SSH collection.",
-                    file=sys.stderr,
-                    flush=True,
-                )
     name = make_instance_name(app.name, function.name)
-    if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.machine_type:
-        shape_candidates = resolve_shapes(cfg, function)
-    else:
-        shape_candidates = [resolve_shape(cfg, function)]
-    machine_type, accelerator = shape_candidates[0]
+    attempts = placements(cfg, function)
+    machine_type, accelerator, _ = attempts[0]
+    if cfg.dry_run or len(attempts) > 1:
+        for i, (machine, accel, zone) in enumerate(attempts, 1):
+            gpu = placement_gpu(machine, accel)
+            print(f"+ gcp: placement {i}: {machine} gpu={gpu} zone={zone}", flush=True)
 
     print(
         f"+ gcp: instance={name} zone={cfg.zone} machine-type={machine_type}"
@@ -209,8 +263,11 @@ def run(
         "on_finish": cfg.on_finish,
         "iap_tunnel": iap,
         "local_ssd": local_ssd,
+        "worker_lifetime_seconds": limit,
+        "termination_action": action,
+        "protected_outputs": detached and not cfg.discard_outputs and cfg.on_finish == "delete",
     }
-    launch_id = uuid.uuid4().hex if detached else None
+    launch_id = uuid.uuid4().hex
     submission = {}
 
     def record_launch(host_out, manifest, opts):
@@ -219,8 +276,10 @@ def run(
         submission["launch_state"] = "submitted"
 
     def provision():
-        last_exc: Optional[CloudCliError] = None
-        for idx, (cand_machine, cand_accel) in enumerate(shape_candidates):
+        nonlocal cfg
+        for idx, (cand_machine, cand_accel, zone) in enumerate(attempts):
+            cfg = replace(cfg, zone=zone, fallback_zones=())
+            meta.update(zone=zone, machine_type=cand_machine, accelerator=cand_accel)
             try:
                 run_cli(
                     build_create_command(
@@ -231,38 +290,38 @@ def run(
                         accelerator=cand_accel,
                         detached=detached,
                         launch_id=launch_id,
+                        worker_lifetime_seconds=worker_lifetime_seconds,
                     ),
                     label=f"gcloud compute instances create {name}",
                     timeout=900,
                     dry_run=cfg.dry_run,
-                    policy=GCP_RETRY_POLICY,
+                    # A lost response must not be followed by a second allocation.
+                    policy=RetryPolicy() if len(attempts) > 1 else GCP_RETRY_POLICY,
                 )
                 break
             except CloudCliError as exc:
-                if ALREADY_EXISTS in str(exc).lower():
-                    # A retried create whose first attempt actually landed. The box
-                    # exists and is billing, so it must be torn down — reporting
-                    # "was never created" here would be actively wrong.
-                    print(
-                        f"+ gcp: {name} already exists — an earlier attempt landed; "
-                        "continuing with it",
-                        flush=True,
+                # Project, instance and subnet names in the echoed command
+                # are not evidence of either a stockout or a create conflict.
+                reason = str(exc).lower().split("  stderr: ", 1)[-1]
+                if (
+                    ALREADY_EXISTS in reason
+                    or "timed out" in reason
+                    or (
+                        GCP_RETRY_POLICY.transient(reason)
+                        and not GCP_RETRY_POLICY.non_retriable(reason)
                     )
+                    and not is_capacity_error(reason, "gcp")
+                ):
+                    print(f"+ gcp: verifying uncertain create for {name} in {zone}", flush=True)
                     break
-                last_exc = exc
-                if idx + 1 < len(shape_candidates) and is_capacity_error(str(exc), "gcp"):
-                    next_m, next_a = shape_candidates[idx + 1]
+                if idx + 1 < len(attempts) and is_capacity_error(reason, "gcp"):
                     print(
-                        f"+ gcp: {cand_machine}"
-                        + (f" ({cand_accel})" if cand_accel else "")
-                        + f" unavailable (capacity); failing over to {next_m}"
-                        + (f" ({next_a})" if next_a else "")
-                        + "...",
+                        f"+ gcp: {cand_machine} unavailable in {zone}, trying next placement",
                         flush=True,
                     )
                     continue
-                raise last_exc
-        if detached and not cfg.dry_run:
+                raise
+        if not cfg.dry_run:
             # Even an ALREADY_EXISTS retry must prove that this launch owns
             # the VM before we dispatch or attempt cleanup by name.
             created["unverified"] = True
@@ -277,6 +336,7 @@ def run(
                 not isinstance(info, dict)
                 or not str(info.get("id", "")).isdigit()
                 or info.get("name") != name
+                or not isinstance(info.get("labels"), dict)
                 or (info.get("labels") or {}).get("runplz") != "1"
                 or (info.get("labels") or {}).get("runplz-launch") != launch_id
             ):
@@ -304,7 +364,7 @@ def run(
                 flush=True,
             )
             return
-        if detached and cfg.on_finish != "leave":
+        if not cfg.dry_run and cfg.on_finish != "leave":
             try:
                 state = instance_state(meta)
             except RuntimeError as exc:
@@ -366,7 +426,16 @@ def run(
             return "PREEMPTED"
         return None
 
-    post_exit_hook = build_vm_self_finish_hook(cfg, name, local_ssd=local_ssd) if detached else None
+    def guest_hook():
+        return build_vm_self_finish_hook(
+            cfg,
+            name,
+            local_ssd=local_ssd,
+            required_outputs=tuple(d.name for d in function_outputs(function) if d.required),
+        )
+
+    # The selected zone is not known until provision() returns.
+    post_exit_hook = (guest_hook if cfg.fallback_zones else guest_hook()) if detached else None
     manifest_extra = {"detached": detached, "gcp": meta}
 
     run_on_provisioned_vm(
@@ -495,7 +564,29 @@ def parse_gcloud_ssh_dry_run(output: str) -> tuple[Optional[str], Optional[str]]
     return (user, identity_file)
 
 
-def build_vm_self_finish_hook(cfg, name: str, *, local_ssd: bool = False) -> Optional[str]:
+# The VM host may only have system Python (Docker jobs). Fail closed on
+# malformed receipts, stale runs, incomplete destination sets or a missing interpreter.
+_PUBLICATION_CHECK = """
+import json, sys
+path, run, names = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    receipt = json.load(f)
+required = sorted(json.loads(names))
+published = []
+for d in receipt["destinations"]:
+    if d["required"] is True:
+        if d["status"] != "published" or not d.get("manifest_uri"):
+            sys.exit(1)
+        published.append(d["name"])
+sys.exit(0 if required and sorted(published) == required
+    and receipt["schema_version"] == 2 and receipt["delivery_ok"] is True
+    and receipt["run_id"] == run and receipt["attempt_id"] == "detached" else 1)
+"""
+
+
+def build_vm_self_finish_hook(
+    cfg, name: str, *, local_ssd: bool = False, required_outputs: tuple[str, ...] = ()
+) -> Optional[str]:
     """Shell snippet run on the VM after a detached workload exits.
 
     Tries ``gcloud compute instances delete|stop`` first, then falls back to
@@ -519,10 +610,28 @@ def build_vm_self_finish_hook(cfg, name: str, *, local_ssd: bool = False) -> Opt
     if local_ssd and not delete:
         url = shlex.quote(base_url + "/stop?discardLocalSsd=true")
         disks = " --discard-local-ssd=true"
+    guard = ""
+    if delete and not cfg.discard_outputs:
+        from runplz.storage.publication import PUBLICATION_RECEIPT_RELPATH
+
+        # Docker may write the atomic 0600 receipt as root. Run only the
+        # fixed, isolated validator as root in that case. Never source it.
+        guard = rf"""
+  local receipt="$RUNPLZ_WORKER_OUT/{PUBLICATION_RECEIPT_RELPATH}"
+  local -a reader=(python3 -IS)
+  if [[ -f "$receipt" && ! -r "$receipt" ]]; then
+    reader=(sudo -n /usr/bin/python3 -IS)
+  fi
+  if ! "${{reader[@]}}" -c {shlex.quote(_PUBLICATION_CHECK)} \
+    "$receipt" "$RUNPLZ_RUN_ID" {shlex.quote(json.dumps(required_outputs))}; then
+    runplz_event publication_unconfirmed || true
+    echo "runplz: publication unconfirmed. Use runplz collect --vm-local." >&2
+    return 0
+  fi"""
     # Keep diagnostics in run_driver.log. Avoid exposing the bearer token
     # in argv, and let an installed but broken CLI fall through to REST.
     return rf"""
-runplz_finish() {{
+runplz_finish() {{{guard}
   for attempt in 1 2 3; do
     if command -v gcloud >/dev/null 2>&1 &&
        timeout 60 gcloud compute instances {verb} {name_q} --project={project_q} \
@@ -551,7 +660,7 @@ runplz_finish
 
 def resolve_shapes(cfg, function) -> list[tuple]:
     """Return ordered ``(machine_type, accelerator_or_None)`` candidates (#272)."""
-    if cfg.machine_type:
+    if cfg.machine_type or cfg.accelerator:
         return [resolve_shape(cfg, function)]
     labels = resolve_gpu_labels(function, GCP_GPUS)
     if not labels:
@@ -587,7 +696,11 @@ def resolve_shape(cfg, function) -> tuple:
     An explicit `machine_type` wins outright — that's the escape hatch for
     shapes runplz has no table entry for.
     """
+    from runplz.backends.provisioning import check_pinned_memory
+
     label = resolve_gpu_label(function, GCP_GPUS)
+    if cfg.machine_type or cfg.accelerator:
+        check_pinned_memory(cfg.machine_type, function, GCP_GPUS, cfg.accelerator)
     count = gpu_count(function)
 
     if cfg.machine_type:
@@ -662,6 +775,7 @@ def build_create_command(
     accelerator,
     detached: bool = False,
     launch_id: Optional[str] = None,
+    worker_lifetime_seconds: Optional[int] = None,
 ) -> list:
     """Assemble the `gcloud compute instances create` argv."""
     cmd = [
@@ -715,11 +829,9 @@ def build_create_command(
         # Spot instances that GCP reclaims should stay down; a restart
         # would resume a box with no job on it and bill for it.
         cmd.append("--no-restart-on-failure")
-    if detached and cfg.on_finish in ("delete", "stop"):
-        cmd.append(
-            f"--max-run-duration={int(cfg.max_runtime_seconds or _DEFAULT_DETACHED_RUNTIME)}s"
-        )
-        term_action = "DELETE" if cfg.on_finish == "delete" else "STOP"
+    limit, term_action = worker_deadline(cfg, detached, worker_lifetime_seconds)
+    if limit is not None:
+        cmd.append(f"--max-run-duration={limit}s")
         cmd.append(f"--instance-termination-action={term_action}")
         if nvme_gb and term_action == "STOP":
             cmd.append("--discard-local-ssds-at-termination-timestamp=true")
@@ -940,11 +1052,12 @@ def instance_state(meta: dict) -> str:
         info = json.loads(r.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return "UNKNOWN"
-    if not isinstance(info, dict) or not info.get("status"):
+    if not isinstance(info, dict) or not isinstance(info.get("status"), str) or not info["status"]:
         return "UNKNOWN"
     labels = info.get("labels") or {}
     if (
-        not meta.get("instance_id")
+        not isinstance(labels, dict)
+        or not meta.get("instance_id")
         or str(info.get("id")) != meta["instance_id"]
         or not meta.get("launch_id")
         or labels.get("runplz-launch") != meta["launch_id"]
@@ -970,11 +1083,23 @@ def status(outputs_dir: Path) -> int:
         print(
             f"instance: {instance} ({vm_state}, zone={meta['zone']}, on_finish={meta['on_finish']})"
         )
+        if meta.get("protected_outputs"):
+            print(
+                f"GCE will stop the VM at {meta['worker_lifetime_seconds']}s from startup. "
+                f"For missing outputs use runplz collect --vm-local --outputs-dir "
+                f"{shlex.quote(str(outputs_dir))}. "
+                "Verify files before runplz kill."
+            )
         return rc
     print(
         f"backend: gcp\ninstance: {instance} ({vm_state})\nproject: {meta['project']}\n"
         f"zone: {meta['zone']}\nrun_id: {launch['run_id']}\non_finish: {meta['on_finish']}"
     )
+    if meta.get("protected_outputs") and vm_state in ("TERMINATED", "STOPPED", "STOPPING"):
+        print(
+            "Persistent disk retained. Restart the verified instance to use "
+            "runplz collect --vm-local. Disk charges may continue."
+        )
     for output in launch["outputs"]:
         name = output["name"]
         try:

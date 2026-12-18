@@ -63,3 +63,52 @@ collection recovers it after simulated VM deletion with a stale local receipt.
 All 58 GCP private SSH and detach cases pass, including preflight checks for local,
 optional and ephemeral destinations. Detached deletion requires a retained remote
 destination or explicit `discard_outputs=True`, including during dry runs.
+
+## GCP safety and worker placement (v5.4.0)
+
+- [x] #294. Resolve RPC and metrics state only under the bound job root. Skip all
+  clearing, receipt writes and stale reads on dry runs. Cover absolute paths,
+  sibling caller directories, failures and absent output trees.
+- [x] #288 / #298. Label every launch with an opaque ID. Check name, label and
+  numeric identity before SSH and again before cleanup. Allow explicitly listed
+  same-region fallback zones in GPU-major order. Advance only on definite
+  capacity failures. Resolve a lost create reply at the same placement or fail
+  closed. Show attempts offline and propagate actual placement everywhere.
+- [x] #287. Gate guest deletion on a current, complete required publication
+  receipt for both native and Docker. Preserve files and signal recovery on
+  missing or failed delivery. Permit explicit discard. Use provider STOP to
+  bound compute and preserve the boot disk when delivery is uncertain.
+  Offer verified VM-local collection and explain recovery and ongoing costs.
+- [x] #295. Expose the provider deadline, clock, resource, storage outcome and
+  effect of launcher loss in a common Python and offline CLI plan. Support an
+  explicit independent worker lifetime for attached and detached GCP. Reject
+  unsupported guarantees before launch. Preserve execution timeout semantics.
+- [x] #296 / #297 / #299. Filter each GPU by per-device memory before fallback,
+  include exclusions and limits in plans, check unknown allocations at runtime,
+  cap and balance Brev types, disclose single GRES choices and extend the
+  single-T4 standard N1 catalog. Test ordered, pinned and ineligible requests.
+- [x] #300. The live workload started despite SSH status 1. Reconcile every
+  failed startup response with the remote event before any teardown, remove
+  the early PID race and repeat the live test. Verify the deletion principal.
+- [x] Exercise offline provider fakes and emitted shell, run format, lint and
+  full tests. Use a uniquely named, capped private CPU-only GCE worker on the
+  existing subnet, verify IAP execution and guest deletion, check for leaks.
+  No firewall or IAM changes.
+
+### Review
+
+The first private VM ran the job even though the SSH launcher returned 1.
+After the startup fix, a fresh private CPU-only Ubuntu worker in us-east1-b
+completed native detached execution over IAP. The test used an explicit
+discard policy and a 900-second provider deadline. VM-local collection
+returned the expected 27 bytes. Compute Engine recorded the guest service
+account's deletion as DONE. Status reported DELETED and no audit VM or boot
+disk remained from either launch. No IAM or network changes were made.
+
+Tests exercise native and Docker publication guards, failed and incomplete
+delivery, matching and conflicting ownership, VM replacement, loss of the
+launcher response, cancellation, provider budgets, and forced zone failover.
+The GPU allocation and publication-failure scenarios used offline providers.
+
+Repository-local format and lint checks passed. The full suite passed with
+2,129 tests, seven skips and 95.25% coverage.

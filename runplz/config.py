@@ -310,7 +310,7 @@ class GcpConfig:
     # itself via a post-exit cleanup hook with a seven-day provider limit
     # unless max_runtime_seconds specifies another duration.
     detach: bool = False
-    # Explicitly allow a detached self-deleting VM without durable outputs.
+    # Explicitly allow deletion even when durable output delivery is unconfirmed.
     discard_outputs: bool = False
     # Build/pull a docker image on the instance (True) vs installing a
     # python venv natively (False). Same meaning as SshConfig.use_docker.
@@ -322,6 +322,8 @@ class GcpConfig:
     max_inactivity_seconds: Optional[int] = None
     inactivity_action: str = "diagnose"
     ssh_ready_wait_seconds: int = 1800
+    # Additional zones in the primary region, tried in order per GPU model.
+    fallback_zones: tuple[str, ...] = ()
     # Print every gcloud command instead of running it. Nothing is created,
     # nothing is billed — for checking what a config would actually do.
     dry_run: bool = False
@@ -341,6 +343,18 @@ class GcpConfig:
                 "zone='us-central1-a'). GPU availability is per-zone, so there "
                 "is no safe default."
             )
+        if not isinstance(self.fallback_zones, (tuple, list)):
+            raise ValueError("GcpConfig.fallback_zones must be an ordered sequence of zones.")
+        if self.fallback_zones:
+            zones = (self.zone, *self.fallback_zones)
+            if any(
+                not isinstance(z, str)
+                or not re.fullmatch(r"[a-z][a-z0-9-]*[0-9]-[a-z]", z)
+                or z[:-2] != self.zone[:-2]
+                for z in zones
+            ) or len(set(zones)) != len(zones):
+                raise ValueError("GcpConfig requires distinct zones in the same region.")
+            object.__setattr__(self, "fallback_zones", tuple(self.fallback_zones))
         if not isinstance(self.no_address, bool):
             raise ValueError("GcpConfig.no_address must be a bool.")
         if self.iap_tunnel is not None and not isinstance(self.iap_tunnel, bool):

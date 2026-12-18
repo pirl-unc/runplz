@@ -171,7 +171,32 @@ def _populate_gpu_env() -> None:
         break
 
 
+def _verify_gpu_memory(minimum_gb: float, count: int) -> None:
+    """Validate each assigned device before importing the job. GB are decimal."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        sizes = [int(n) for n in result.stdout.splitlines() if n.strip()]
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError("Cannot verify min_gpu_memory on this worker") from exc
+    if len(sizes) < count or any(mib * 2**20 < minimum_gb * 10**9 for mib in sizes):
+        raise RuntimeError(
+            f"Expected at least {count} GPU(s) with min_gpu_memory={minimum_gb} GB "
+            f"per GPU. Observed MiB per visible device: {sizes}"
+        )
+
+
 def main():
+    if os.environ.get("RUNPLZ_MIN_GPU_MEMORY_GB"):
+        _verify_gpu_memory(
+            float(os.environ["RUNPLZ_MIN_GPU_MEMORY_GB"]),
+            int(os.environ.get("RUNPLZ_MIN_GPUS", "1")),
+        )
     raw_profiles = os.environ.get("RUNPLZ_STORAGE_PROFILES")
     if raw_profiles:
         from runplz.storage.runtime import rehydrate_runtime_profiles

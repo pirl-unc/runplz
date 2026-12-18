@@ -803,6 +803,7 @@ def _record_local_event(
 
 def _remote_logging_shell(remote_run: RemoteRunContext) -> str:
     return (
+        f'RUNPLZ_WORKER_OUT="{remote_run.out_shell}"\n'
         f'RUNPLZ_EVENTS="{remote_run.events_shell}"\n'
         f'RUNPLZ_HEARTBEAT="{remote_run.heartbeat_shell}"\n'
         f'RUNPLZ_LAST_LOG="{remote_run.last_log_shell}"\n'
@@ -2993,10 +2994,10 @@ def launch_detached_and_wait(
         # Confirm the child in this same SSH session. A fast job can finish
         # and remove its VM before a second tunnel is established.
         launcher += (
-            "runplz_child=$!\n"
+            # A PID probe can fail while the child is starting (#300). Wait
+            # for the run-specific event, then reconcile via a new connection.
             f"for ((i=0; i<{DETACHED_START_TIMEOUT_S * 5}; i++)); do\n"
             f'  if grep -Fq remote_command_start "{events_file}"; then exit 0; fi\n'
-            '  kill -0 "$runplz_child" 2>/dev/null || exit 1\n'
             "  sleep 0.2\n"
             "done\n"
             'echo "Detached startup unconfirmed" >&2; exit 75\n'
@@ -3010,9 +3011,10 @@ def launch_detached_and_wait(
             ),
         )
     except subprocess.CalledProcessError as exc:
-        if not detach or not (exc.returncode == 75 or is_ssh_transport_failure(exc.returncode)):
+        if not detach:
             raise
-        # The launcher may have succeeded before the transport dropped.
+        # A nonzero launcher exit (even status 1) is not proof the guest
+        # failed to start. Reconcile without resubmitting the command.
         # A claim, container name or PID by itself does not confirm startup.
         startup = wait_for_detached_start(target, pid_file, events_file, ssh_opts=ssh_opts)
         if not startup.started:
@@ -4278,7 +4280,7 @@ def run_on_provisioned_vm(
     ssh_opts: Optional[SshOptions] = None,
     classify_termination: Optional[Callable[[], Optional[str]]] = None,
     detach: bool = False,
-    post_exit_hook: Optional[str] = None,
+    post_exit_hook: Optional[str | Callable[[], Optional[str]]] = None,
     manifest_extra: Optional[dict[str, Any]] = None,
     record_launch: Optional[Callable[[Path, dict, Optional[SshOptions]], None]] = None,
 ) -> None:
@@ -4337,7 +4339,11 @@ def run_on_provisioned_vm(
                     inactivity_action=inactivity_action,
                     ssh_opts=ssh_opts,
                     detach=detach,
-                    post_exit_hook=post_exit_hook,
+                    post_exit_hook=(
+                        post_exit_hook
+                        if isinstance(post_exit_hook, str) or post_exit_hook is None
+                        else post_exit_hook()
+                    ),
                     manifest_extra=manifest_extra,
                     record_launch=record_launch,
                 )

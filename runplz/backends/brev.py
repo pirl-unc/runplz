@@ -529,6 +529,13 @@ def _create_instance(name: str, *, cfg=None, image=None, function=None):
                 "`instance_type=...` on BrevConfig, or pre-create the instance."
             )
 
+    if function is not None and isinstance(getattr(function, "gpu", None), (tuple, list)):
+        print(
+            f"+ brev: effective types {instance_types} "
+            f"(limit {cfg.instance_type_fallback_count if cfg else 1}, "
+            f"pinned={bool(cfg and cfg.instance_type)})",
+            flush=True,
+        )
     cmd = ["brev", "create", name]
     for t in instance_types:
         cmd += ["--type", t]
@@ -915,27 +922,31 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     Returns `[]` on no match. When n == 1, returns a single-element list
     (or []).
     """
-    from runplz.backends.provisioning import gpu_candidates
+    from runplz.backends.provisioning import eligible_gpus
     from runplz.selector import pick_machines
 
-    # Ordered GPU fallback list (#272): search each tier in priority order and
-    # concatenate unique ranked types so `_create_instance` fails over cleanly.
-    gpu_list = gpu_candidates(getattr(function, "gpu", None))
+    gpu_list = eligible_gpus(getattr(function, "gpu", None), function.min_gpu_memory)
     if len(gpu_list) > 1:
-        merged: list[str] = []
-        per_tier = max(1, n)
+        # Reserve one unique slot per available model before adding extra
+        # offerings in priority order. Never exceed the configured type cap.
+        ranked: list[list[str]] = []
+        reserved: list[str] = []
         for gpu_name in gpu_list:
             sub_fn = (
                 function.with_options(gpu=gpu_name)
                 if hasattr(function, "with_options")
-                else (type("_FnProxy", (), {**vars(function), "gpu": gpu_name})())
+                else type("_FnProxy", (), {**vars(function), "gpu": gpu_name})()
             )
-            for candidate in _pick_instance_types(
-                sub_fn, n=per_tier, exclude_providers=exclude_providers
-            ):
-                if candidate not in merged:
-                    merged.append(candidate)
-        return merged[: max(n, len(gpu_list))]
+            types = _pick_instance_types(sub_fn, n=n, exclude_providers=exclude_providers)
+            ranked.append(types)
+            first = next((v for v in types if v not in reserved), None)
+            if first:
+                reserved.append(first)
+            if len(reserved) == n:
+                break
+        extra = list(dict.fromkeys(v for tier in ranked for v in tier if v not in reserved))
+        selected = set(reserved + extra[: n - len(reserved)])
+        return list(dict.fromkeys(v for tier in ranked for v in tier if v in selected))
 
     # gpu mode whenever the user named a model OR set any GPU-shaped
     # constraint (min_gpu_memory, multi-GPU). This is what makes
@@ -993,9 +1004,10 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     candidates = [_candidate_from_brev_row(row) for row in results]
     priced = [c for c in candidates if c is not None and c.hourly_usd is not None]
     if priced:
-        choices = pick_machines(priced, n=n)
+        choices = pick_machines(priced, n=len(priced))
         if choices:
-            names = [c.name for c in choices]
+            # Several regions can advertise the same type. They share one --type slot.
+            names = list(dict.fromkeys(c.name for c in choices))[:n]
             print(
                 f"+ selector picked {names!r}: top={choices[0].reason}",
                 flush=True,
@@ -1006,10 +1018,12 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     # Take the first N rows in Brev's own order (it already sorted by
     # price server-side).
     fallback = []
-    for row in results[:n]:
+    for row in results:
         t = _brev_row_type(row)
-        if t:
+        if t and t not in fallback:
             fallback.append(t)
+            if len(fallback) == n:
+                break
     return fallback
 
 

@@ -280,24 +280,33 @@ def test_gcp_treats_an_already_existing_box_as_created(tmp_path, capsys):
         min_disk = None
 
     torn_down = []
+    labels = {"runplz": "1"}
 
     def fake_run_cli(cmd, **kw):
         if "create" in cmd:
+            labels["runplz-launch"] = next(c for c in cmd if c.startswith("--labels=")).split("=")[
+                -1
+            ]
             raise prov.CloudCliError("The resource 'projects/p/...' already exists")
+        if "describe" in cmd:
+            return {"id": "41", "labels": labels, "name": cmd[4]}
         return mock.Mock(returncode=0, stdout="", stderr="")
 
     def fake_lifecycle(**kw):
         kw["provision"]()
         kw["teardown"]()
 
-    with mock.patch.object(gcp, "run_cli", fake_run_cli):
+    with (
+        mock.patch.object(gcp, "run_cli", fake_run_cli),
+        mock.patch.object(gcp, "instance_state", return_value="RUNNING"),
+    ):
         with mock.patch.object(gcp, "apply_on_finish", lambda cfg, n: torn_down.append(n)):
             with mock.patch.object(gcp, "run_on_provisioned_vm", fake_lifecycle):
                 gcp.run(App(), Fn(), [], {})
 
     assert torn_down, "an existing, billing box was left to run"
     out = capsys.readouterr().out
-    assert "already exists" in out
+    assert "verifying uncertain create" in out
     assert "was never created" not in out
 
 

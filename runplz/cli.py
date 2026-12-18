@@ -32,6 +32,7 @@ import argparse
 import importlib.util
 import inspect
 import io
+import json
 import sys
 import typing
 import warnings
@@ -124,6 +125,11 @@ def main(argv=None):
         action="store_true",
         help="Disable the default log-file capture. See --log-file.",
     )
+    p.add_argument(
+        "--worker-lifetime-seconds",
+        type=int,
+        help="Require a provider-enforced VM lifetime from startup.",
+    )
     args, entrypoint_argv = p.parse_known_args(argv)
 
     script_path = Path(args.script).resolve()
@@ -153,6 +159,7 @@ def main(argv=None):
             outputs_dir=args.outputs_dir,
             build=not args.no_build,
             detach=args.detach,
+            worker_lifetime_seconds=args.worker_lifetime_seconds,
             # The CLI knows the script being run, which beats the module a
             # function happens to be defined in — and hands bind() the answer
             # rather than making it shell out to git a second time.
@@ -749,6 +756,11 @@ def _collect_main(argv):
         action="store_true",
         help="Estimate selected file count, bytes, and disk headroom without downloading.",
     )
+    p.add_argument(
+        "--vm-local",
+        action="store_true",
+        help="Recover from the verified live GCP VM instead of object storage.",
+    )
     args = p.parse_args(argv)
     if args.timeout <= 0:
         p.error("--timeout must be positive")
@@ -770,6 +782,7 @@ def _collect_main(argv):
             max_bytes=int(args.max_mb * (1024**2)) if args.max_mb is not None else None,
             dry_run=bool(args.dry_run),
             destination=args.destination,
+            vm_local=args.vm_local,
             host_override=args.host,
             run_id_override=args.run_id,
             ssh_overrides=_ssh_overrides_from_args(args, p.error) or None,
@@ -794,6 +807,8 @@ def _plan_main(argv):
     p.add_argument("script", help="Path to a job script defining an App.")
     p.add_argument("--function", dest="fn_name", help="Function name to plan (default: first).")
     p.add_argument("--host", help="Optional compute host name (for ssh/shared mount routing).")
+    p.add_argument("--worker-lifetime-seconds", type=int)
+    p.add_argument("--detach", action="store_true", default=None)
     p.add_argument("--worker-id", help="Optional worker ID (for shared filesystem root lookup).")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit versioned JSON.")
     p.add_argument("--preflight", action="store_true", help="Run opt-in live/local preflight.")
@@ -849,8 +864,23 @@ def _plan_main(argv):
     )
     if args.preflight:
         plan = preflight_plan(plan, write_probe=args.write_probe)
-    print(plan.to_json() if args.as_json else plan.format_summary())
-    return 0 if plan.ok else 2
+    from runplz.backends.provisioning import CloudCliError
+
+    try:
+        worker = fn.worker_plan(
+            args.backend, detach=args.detach, worker_lifetime_seconds=args.worker_lifetime_seconds
+        )
+    except (CloudCliError, ValueError) as exc:
+        worker = {"error": str(exc)}
+    ok = plan.ok and "error" not in worker
+    if args.as_json:
+        print(json.dumps({**json.loads(plan.to_json()), "ok": ok, "worker": worker}, indent=2))
+    else:
+        print(plan.format_summary())
+        print("Worker plan" if "error" not in worker else "Worker plan BLOCKED")
+        for key, value in worker.items():
+            print(f"  {key}: {value}")
+    return 0 if ok else 2
 
 
 def _kill_main(argv, *, prog="kill"):

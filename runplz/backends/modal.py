@@ -35,6 +35,7 @@ __all__ = [
     "list_jobs",
     "APP_PREFIX",
     "CONTAINER_OUT",
+    "gpu_for",
 ]
 
 
@@ -763,10 +764,20 @@ def _modal_gpu_string(gpu, min_gpu_memory, min_gpus: int = 1):
     if gpu is None and min_gpu_memory is None:
         return None
     if isinstance(gpu, (list, tuple)):
-        return [_modal_single_gpu_string(item, min_gpu_memory, min_gpus) for item in gpu]
+        from runplz.backends.provisioning import eligible_gpus
+
+        return [
+            _modal_single_gpu_string(item, min_gpu_memory, min_gpus)
+            for item in eligible_gpus(gpu, min_gpu_memory)
+        ]
     if gpu is None:
         gpu = _modal_default_gpu_for_vram(min_gpu_memory)
     return _modal_single_gpu_string(gpu, min_gpu_memory, min_gpus)
+
+
+def gpu_for(function):
+    """Return the exact GPU spec Modal will receive."""
+    return _modal_gpu_string(function.gpu, function.min_gpu_memory, function.min_gpus or 1)
 
 
 def _modal_default_gpu_for_vram(min_gpu_memory) -> str:

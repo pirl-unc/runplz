@@ -44,6 +44,10 @@ __all__ = [
     "resolve_gpu_labels",
     "is_capacity_error",
     "gpu_count",
+    "eligible_gpus",
+    "gpu_vram_gb",
+    "check_pinned_memory",
+    "resolve_gpu_in_table",
     "select_machine",
     # Giving the machine back.
     "apply_teardown",
@@ -159,8 +163,8 @@ class RetryPolicy:
     deadline_s: Optional[int] = None
     # A timeout carries no output to classify, so it is retried on the
     # assumption that the command is idempotent. Both provisioning creates
-    # are: aws sends --client-token, and gcp treats "already exists" as
-    # success. Set False for anything that is not.
+    # are: aws sends --client-token, and gcp verifies the owner after
+    # a name conflict. Set False for anything that is not.
     retry_timeouts: bool = True
 
     @property
@@ -566,7 +570,7 @@ GCP_GPUS = {
         "nvidia-tesla-t4",
         "n1-standard",
         16,
-        _n1_offerings({1: (8, 16, 32), 2: (8, 16, 32), 4: (16, 32, 64, 96)}),
+        _n1_offerings({1: (1, 2, 4, 8, 16, 32), 2: (8, 16, 32), 4: (16, 32, 64, 96)}),
         attached=True,
     ),
     "V100": GpuShapes(
@@ -741,12 +745,73 @@ def gpu_candidates(gpu) -> list[str]:
     return [cleaned] if cleaned else []
 
 
+def check_pinned_memory(machine, function, table, accelerator=None):
+    minimum = getattr(function, "min_gpu_memory", None)
+    if not minimum:
+        return
+    for name, entry in table.items():
+        matches = (
+            entry.accelerator == accelerator
+            if entry.attached
+            else any(o.name == machine for o in entry.offerings)
+        )
+        if matches and entry.vram_gb < minimum:
+            raise CloudCliError(
+                f"Pinned {machine} ({name}) cannot meet min_gpu_memory={minimum} GB per device"
+            )
+
+
+def gpu_vram_gb(label: str) -> Optional[int]:
+    """Nominal per-card GB, including portable names, size and count suffixes."""
+    base = label.split(":", 1)[0].upper().rstrip("!")
+    explicit = re.fullmatch(r"(.+)-(\d+)GB", base)
+    if explicit:
+        base = explicit[1]
+    if base == "A100":
+        return int(explicit[2]) if explicit else 80
+    shape = GCP_GPUS.get(base) or AWS_GPUS.get(base)
+    if shape is not None:
+        return shape.vram_gb
+    return {"A10": 24, "H200": 141, "B200": 192, "G4": 96, "RTX-PRO-6000": 96}.get(
+        base, int(explicit[2]) if explicit else None
+    )
+
+
+def eligible_gpus(gpu, minimum) -> list[str]:
+    """Keep preference order. Unknown models require worker verification."""
+    names = gpu_candidates(gpu)
+    if not minimum:
+        return names
+    eligible = [n for n in names if (size := gpu_vram_gb(n)) is None or size >= minimum]
+    if names and not eligible:
+        raise ValueError(f"No GPU in {names} satisfies min_gpu_memory={minimum} GB per device")
+    return eligible
+
+
 def is_capacity_error(err: str, cloud: str) -> bool:
     """True when a cloud CLI failure indicates deterministic GPU/capacity exhaustion (#272)."""
     low = (err or "").lower()
     if cloud == "gcp":
+        if any(
+            word in low
+            for word in (
+                "quota",
+                "permission",
+                "billing",
+                "invalid",
+                "forbidden",
+                "unauthorized",
+                "timed out",
+            )
+        ):
+            return False
         return any(
-            pat in low for pat in ("zone_resource_pool_exhausted", "resource_exhausted", "stockout")
+            pat in low
+            for pat in (
+                "zone_resource_pool_exhausted",
+                "stockout",
+                "does not have enough resources available to fulfill the request",
+            )
         )
     if cloud == "aws":
         return any(
@@ -756,10 +821,13 @@ def is_capacity_error(err: str, cloud: str) -> bool:
     return False
 
 
-def _resolve_single_gpu_in_table(raw_label: str, table: dict, need_vram) -> Optional[str]:
+def resolve_gpu_in_table(raw_label: str, table: dict, need_vram) -> Optional[str]:
     label = raw_label.split(":", 1)[0].rstrip("!").strip()
     if label in table:
         return label
+    sized = re.fullmatch(r"(.+)-(\d+)GB", label.upper())
+    if sized and sized[1] in table and table[sized[1]].vram_gb == int(sized[2]):
+        return sized[1]
     # Portable aliases like bare "A100" -> "A100-40GB" / "A100-80GB".
     if label.upper() == "A100":
         prefer = "A100-80GB" if (need_vram is not None and float(need_vram) > 40) else "A100-40GB"
@@ -784,12 +852,15 @@ def resolve_gpu_labels(function, table: dict) -> list[str]:
     if candidates:
         resolved: list[str] = []
         for cand in candidates:
-            mapped = _resolve_single_gpu_in_table(cand, table, need_vram)
+            mapped = resolve_gpu_in_table(cand, table, need_vram)
+            if mapped is not None and need_vram and table[mapped].vram_gb < need_vram:
+                continue
             if mapped is not None and mapped not in resolved:
                 resolved.append(mapped)
         if not resolved:
             raise CloudCliError(
                 f"gpu={raw_gpu!r} has no mapping for this cloud. "
+                f"Requested min_gpu_memory={need_vram} GB per device. "
                 f"Known: {', '.join(sorted(table))}. "
                 f"Pass an explicit machine type to use a shape runplz "
                 f"doesn't know about."
@@ -811,7 +882,7 @@ def resolve_gpu_labels(function, table: dict) -> list[str]:
 def resolve_gpu_label(function, table: dict) -> Optional[str]:
     """Pick the primary GPU label to provision for, honouring min_gpu_memory.
 
-    `gpu=` wins when set. Otherwise `min_gpu_memory` selects the smallest
+    Explicit names must fit per-device memory. Otherwise select the smallest
     GPU in the table that fits, so `min_gpu_memory=40` doesn't silently
     land on a T4 that cannot hold the model.
     """
