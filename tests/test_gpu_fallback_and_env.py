@@ -191,11 +191,18 @@ def test_gcp_and_aws_ordered_gpu_fallback_failover_on_capacity(tmp_path: Path):
         "T4",
     ]
     shapes = gcp.resolve_shapes(gcp_app.gcp_config, gcp_train)
-    assert [m for m, _ in shapes] == ["a2-highgpu-1g", "g2-standard-4", "n1-standard-8"]
+    assert [m for m, _ in shapes] == ["a2-highgpu-1g", "g2-standard-4", "n1-standard-2"]
 
     gcp_create_cmds: list[list[str]] = []
 
     def fake_gcp_cli(cmd, **kwargs):
+        if "describe" in cmd:
+            label = next(v for v in gcp_create_cmds[-1] if v.startswith("--labels="))
+            return {
+                "name": cmd[4],
+                "id": "123",
+                "labels": {"runplz": "1", "runplz-launch": label.split("=")[-1]},
+            }
         gcp_create_cmds.append(list(cmd))
         if "--machine-type=a2-highgpu-1g" in cmd:
             raise provisioning.CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED: no A100 capacity")

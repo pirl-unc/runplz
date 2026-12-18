@@ -102,7 +102,7 @@ def test_create_command_emits_no_address_and_detached_safety_flags(tmp_path):
     assert "--no-address" in cmd
     assert "--scopes=cloud-platform" in cmd
     assert "--max-run-duration=7200s" in cmd
-    assert "--instance-termination-action=DELETE" in cmd
+    assert "--instance-termination-action=STOP" in cmd
 
 
 def test_create_command_preserves_explicit_scopes_and_stop_termination_action(tmp_path):
@@ -822,14 +822,15 @@ def test_launch_receipt_precedes_job_and_does_not_read_old_result(tmp_path, sand
 
 
 @pytest.mark.parametrize("started", [True, False])
-def test_transport_failure_requires_confirmed_monitor(started):
+@pytest.mark.parametrize("code", [1, 75, 255])
+def test_transport_failure_requires_confirmed_monitor(started, code):
     rr = sc.make_remote_run_context(backend="gcp", target="box", function_name="f")
     result = sc.DetachedRunStatus(sc.DetachedProcessState.UNKNOWN, started)
     with (
         mock.patch.object(
             sc,
             "retry_on_transport_failure",
-            side_effect=subprocess.CalledProcessError(255, ["ssh"]),
+            side_effect=subprocess.CalledProcessError(code, ["ssh"]),
         ),
         mock.patch.object(sc, "wait_for_detached_start", return_value=result),
     ):
@@ -911,7 +912,9 @@ esac
 
 @pytest.mark.parametrize("action,rest", [("stop", True), ("delete", True), ("delete", False)])
 def test_self_teardown_after_failed_installed_cli(tmp_path, action, rest):
-    hook = gcp.build_vm_self_finish_hook(GcpConfig(project="p", zone="z", on_finish=action), "box")
+    hook = gcp.build_vm_self_finish_hook(
+        GcpConfig(project="p", zone="z", on_finish=action, discard_outputs=True), "box"
+    )
     # All control-plane and power operations are shell functions.
     script = r"""
 set -euo pipefail
@@ -1148,3 +1151,32 @@ def test_ambiguous_startup_does_not_destroy_live_container_or_vm(tmp_path):
         teardown.assert_not_called()
         fakes["ssh_capture"].assert_not_called()
         fakes["rsync_down"].assert_not_called()
+
+
+def test_verified_vm_local_collection_when_delivery_fails(tmp_path, capsys):
+    _write_detached_gcp_manifest(tmp_path)
+    launch = gcp.load_launch(tmp_path)
+    launch["gcp"].update(protected_outputs=True, worker_lifetime_seconds=300)
+    launch["outputs"] = [{"name": "store"}]
+    with (
+        mock.patch.object(gcp, "load_launch", return_value=launch),
+        mock.patch.object(gcp, "instance_state", return_value="RUNNING") as state,
+        mock.patch.object(
+            gcp, "recover_publication", side_effect=RuntimeError("unavailable")
+        ) as recover,
+        mock.patch.object(runs, "_collect_ssh", return_value=0) as collect,
+        mock.patch.object(runs, "status", return_value=0),
+    ):
+        assert gcp.status(tmp_path) == 0
+        assert "collect --vm-local" in capsys.readouterr().out
+        assert cli.main(["collect", "--vm-local", "--outputs-dir", str(tmp_path)]) == 0
+        collect.assert_called_once()
+        recover.assert_not_called()
+        with pytest.raises(ValueError, match="vm-local"):
+            runs.collect(tmp_path, vm_local=True, host_override="other")
+        state.return_value = "TERMINATED"
+        assert gcp.status(tmp_path) == 0
+        assert "Persistent disk retained" in capsys.readouterr().out
+        with pytest.raises(RuntimeError, match="TERMINATED"):
+            runs.collect(tmp_path, vm_local=True)
+        collect.assert_called_once()

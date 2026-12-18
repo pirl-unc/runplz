@@ -132,11 +132,14 @@ def resolve_gres(function: Any, config: SlurmConfig) -> Optional[str]:
     """Derive a Slurm ``--gres`` specification from ``SlurmConfig`` or ``function.gpu``."""
     if config.gres:
         return config.gres
-    gpu = getattr(function, "gpu", None)
-    if not gpu:
+    from runplz.backends.provisioning import eligible_gpus
+
+    minimum = getattr(function, "min_gpu_memory", None)
+    choices = eligible_gpus(getattr(function, "gpu", None), minimum)
+    if not choices and not minimum:
         return None
     count = max(1, int(getattr(function, "min_gpus", 1) or 1))
-    gpu_name = gpu[0] if isinstance(gpu, (list, tuple)) else str(gpu)
+    gpu_name = choices[0] if choices else "any"
     norm = gpu_name.strip().lower()
     if not norm or norm == "any":
         return f"gpu:{count}"
@@ -376,6 +379,12 @@ def render_sbatch_script(
     """
     effective_config = apply_backend_config_overrides(config, "slurm", function)
     gres = resolve_gres(function, effective_config)
+    if isinstance(getattr(function, "gpu", None), (tuple, list)):
+        origin = "explicit override" if effective_config.gres else "first eligible preference"
+        print(
+            f"+ slurm: one GRES request ({origin}) --gres={gres}. GPU fallback unsupported.",
+            file=sys.stderr,
+        )
     partition, qos = resolve_partition_and_qos(function, effective_config)
     nvme_gb = function_local_nvme_gb(function)
     effective_gres = gres

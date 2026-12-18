@@ -271,7 +271,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
 def resolve_instance_types(cfg, function) -> list[str]:
     """Return ordered EC2 instance types matching ``function.gpu`` fallback list (#272)."""
     if cfg.instance_type:
-        return [cfg.instance_type]
+        return [resolve_instance_type(cfg, function)]
     labels = resolve_gpu_labels(function, AWS_GPUS)
     if not labels:
         return [select_machine(function, AWS_CPU_SHAPES, cloud="EC2").name]
@@ -300,6 +300,9 @@ def resolve_instance_types(cfg, function) -> list[str]:
 def resolve_instance_type(cfg, function) -> str:
     """Pick an EC2 instance type for the function's resource request."""
     if cfg.instance_type:
+        from runplz.backends.provisioning import check_pinned_memory
+
+        check_pinned_memory(cfg.instance_type, function, AWS_GPUS)
         return cfg.instance_type
 
     label = resolve_gpu_label(function, AWS_GPUS)

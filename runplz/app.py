@@ -730,6 +730,27 @@ class Function:
     def local(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
 
+    def worker_plan(
+        self,
+        backend: Optional[str] = None,
+        *,
+        detach: Optional[bool] = None,
+        worker_lifetime_seconds: Optional[int] = None,
+    ) -> dict:
+        """Explain effective worker placement and expiry offline, without allocating anything."""
+        from runplz.backends.worker_plan import plan_worker
+
+        selected = backend or self.app._backend
+        if not selected:
+            raise ValueError("Specify a backend or bind the app before planning.")
+        if selected == self.app._backend:
+            options = self.app._backend_kwargs
+            if detach is None:
+                detach = options.get("detach")
+            if worker_lifetime_seconds is None:
+                worker_lifetime_seconds = options.get("worker_lifetime_seconds")
+        return plan_worker(self, selected, detach, worker_lifetime_seconds)
+
     def remote(self, *args, **kwargs):
         controls, user_kwargs = self._split_call_kwargs(kwargs, _RETRY_CONTROL_KWARGS)
         _ensure_json_safe(args, user_kwargs)
@@ -1216,6 +1237,7 @@ class App:
         outputs_dir: str = "out",
         build: bool = True,
         detach: Optional[bool] = None,
+        worker_lifetime_seconds: Optional[int] = None,
         repo_root: Optional[Path] = None,
     ) -> "App":
         """Attach a backend to this App from pure Python, no CLI needed.
@@ -1233,6 +1255,8 @@ class App:
           detach: override detach mode on backends that support it (modal,
             cloudflare, slurm, colab, gcp). Return after submission; collect
             later with `runplz collect`.
+          worker_lifetime_seconds: require a provider deadline from VM startup.
+            Unsupported backends and retained workers reject this guarantee.
           repo_root: skip the git lookup and use this. The CLI knows the
             script being run, which is more authoritative than the module a
             function happens to be defined in — and it saves a second
@@ -1304,6 +1328,18 @@ class App:
                 "App.bind() needs at least one @app.function() declared so we "
                 "can locate the script's repo root, or an explicit repo_root."
             )
+        if worker_lifetime_seconds is not None:
+            from runplz.backends.gcp import worker_deadline
+
+            if backend != "gcp":
+                raise ValueError(
+                    f"{backend} cannot guarantee a worker lifetime after launcher loss"
+                )
+            for fn in self.functions.values():
+                cfg = self.resolve_config(backend, fn)
+                worker_deadline(
+                    cfg, cfg.detach if detach is None else detach, worker_lifetime_seconds
+                )
         # Recomputed from scratch on every bind, in precedence order, so no
         # branch can leave a stale value behind from a previous call.
         if repo_root is not None:
@@ -1315,6 +1351,8 @@ class App:
             self._repo_root_value = repo_root_for(Path(any_fn.module_file))
         self._backend = backend
         self._backend_kwargs = {"outputs_dir": outputs_dir}
+        if worker_lifetime_seconds is not None:
+            self._backend_kwargs["worker_lifetime_seconds"] = worker_lifetime_seconds
         if spec.accepts_detach and detach is not None:
             self._backend_kwargs["detach"] = detach
         # Which selector each backend takes comes from the registry too, so
@@ -1446,12 +1484,22 @@ class App:
             else None
         )
         dry_run = bool(getattr(active_cfg, "dry_run", False))
-        if not detached:
-            clear_rpc_result(outputs_dir)
-            clear_run_metrics(outputs_dir)
-            if resolved_out != Path(outputs_dir).resolve():
-                clear_rpc_result(resolved_out)
-                clear_run_metrics(resolved_out)
+        if function.min_gpu_memory is not None:
+            from runplz.backends.provisioning import eligible_gpus
+
+            eligible_gpus(function.gpu, function.min_gpu_memory)
+            # Carry effective overrides to the worker, which imports the original
+            # decorated function and cannot otherwise see with_options().
+            function = function.with_options(
+                env={
+                    **function.env,
+                    "RUNPLZ_MIN_GPU_MEMORY_GB": str(function.min_gpu_memory),
+                    "RUNPLZ_MIN_GPUS": str(function.min_gpus or 1),
+                }
+            )
+        if not detached and not dry_run:
+            clear_rpc_result(resolved_out)
+            clear_run_metrics(resolved_out)
 
         started_mono = time.monotonic()
         run_exc: Optional[BaseException] = None
@@ -1463,7 +1511,7 @@ class App:
         finally:
             if not detached and not dry_run:
                 elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
-                target_out = resolved_out if resolved_out.is_dir() else Path(outputs_dir).resolve()
+                target_out = resolved_out
                 if target_out.is_dir():
                     worker_metrics = read_run_metrics(target_out)
                     backend_metrics = read_receipt_metrics(target_out)
@@ -1484,16 +1532,10 @@ class App:
                         function=function.name,
                     )
 
-        if detached or ret is not None:
+        if detached or dry_run or ret is not None:
             return ret
-        found, decoded = read_rpc_result(outputs_dir)
-        if found:
-            return decoded
-        if resolved_out != Path(outputs_dir).resolve():
-            found, decoded = read_rpc_result(resolved_out)
-            if found:
-                return decoded
-        return None
+        found, decoded = read_rpc_result(resolved_out)
+        return decoded if found else None
 
 
 def _validate_shard_subdir(subdir: str) -> str:

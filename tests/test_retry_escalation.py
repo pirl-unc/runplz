@@ -349,6 +349,20 @@ def test_slurm_oom_and_preempted_retry_sbatch_progression(tmp_path):
     assert receipt["metrics"]["attempts"] == 4
 
 
+def _owned_gcp():
+    labels = {"runplz": "1"}
+
+    def cli(cmd, **kw):
+        if "create" in cmd:
+            labels["runplz-launch"] = next(c for c in cmd if c.startswith("--labels=")).split("=")[
+                -1
+            ]
+        if "describe" in cmd:
+            return {"id": "41", "labels": labels, "name": cmd[4]}
+
+    return cli
+
+
 def test_cross_backend_failure_classification_gcp_aws_local_modal_ssh(tmp_path):
     """Spot preemption on GCP/AWS, runtime cap on SSH, and exit 137 on Local/Modal."""
     repo, script = _make_repo(tmp_path)
@@ -408,7 +422,7 @@ def test_cross_backend_failure_classification_gcp_aws_local_modal_ssh(tmp_path):
     spot_fn.module_file = str(script)
     app_gcp.repo_root = repo
     with (
-        mock.patch.object(gcp, "run_cli"),
+        mock.patch.object(gcp, "run_cli", side_effect=_owned_gcp()),
         mock.patch.object(gcp, "_config_ssh"),
         mock.patch.object(gcp, "apply_on_finish"),
         mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
@@ -556,7 +570,7 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
         _completed(stdout=json.dumps({"status": "RUNNING"})),
     ):
         with (
-            mock.patch.object(gcp, "run_cli"),
+            mock.patch.object(gcp, "run_cli", side_effect=_owned_gcp()),
             mock.patch.object(gcp, "_config_ssh"),
             mock.patch.object(gcp, "apply_on_finish"),
             mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
