@@ -7,6 +7,7 @@ import re
 from datetime import date
 
 from runplz.backends import provisioning as prov
+from runplz.prices import SOURCES, list_prices
 from runplz.storage.planning import plan_transfers, preflight_plan
 from runplz.storage.runtime import function_local_nvme_gb
 
@@ -199,7 +200,10 @@ def plan_call(
     """Return the same JSON-compatible object as runplz plan --json."""
     if not backend:
         raise ValueError("Bind the app or specify a backend.")
-    if prices is not None:
+    supplied = prices is not None
+    if prices is None:
+        prices = list_prices()
+    else:
         if not isinstance(prices, dict) or not isinstance(prices.get("rates"), dict):
             raise ValueError("Expected dated prices with a rates mapping")
         date.fromisoformat(str(prices.get("as_of")))
@@ -232,7 +236,10 @@ def plan_call(
                 worker_zone=zone,
                 **transfer_options,
             )
-        item["estimate"] = _estimate(item, by_zone[zone].transfers, prices or {}, duration_seconds)
+        estimate = _estimate(item, by_zone[zone].transfers, prices, duration_seconds)
+        estimate["rate_source"] = "supplied" if supplied else "bundled"
+        estimate["rate_urls"] = [] if supplied else list(SOURCES)
+        item["estimate"] = estimate
     plan = by_zone[first["zone"]]
     if preflight:
         plan = preflight_plan(plan, write_probe=write_probe)

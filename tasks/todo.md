@@ -169,3 +169,19 @@ truncated write, cancellation, failed upload and two browser widths.
 For 1,000 synthetic jobs with six observations each, a local replay took
 about 53 ms and HTML generation about 8 ms. These measure driver overhead.
 Quota, provider inventory and workflow timings were not measured live.
+
+## Shared quota accounting and offline prices
+
+- [x] #304 Add an optional SQLite ledger for independent drivers on a single host.
+  Preserve the in-memory API. Acquire the write lock before reading pending
+  placements. Reserve only on a fresh matching quota observation and a fits
+  decision. Store only placement fields. Retain claims across a process exit
+  until explicit, idempotent release. No implicit TTL or provider writes.
+  Test with concurrent interpreters, stale data and distinct project/region scopes.
+- [x] #305 Supply a small dated USD rate snapshot for verified GCE on-demand
+  placements. Preserve site files, report provenance, and leave unpriced
+  components unknown. Keep ordinary planning offline and test partial costs,
+  stale and missing inputs, and CLI output.
+- [x] Run format, lint, tests and review. Bump the minor version for the new API.
+
+Review complete. One of four independent processes acquired the final GPU allocation. The other three saw exhausted quota. Checked the on-demand snapshot, override precedence and unknown regions. Format and lint passed. The full suite passed 2,148 tests, skipped 21 and reached 95.35% coverage.
