@@ -22,6 +22,8 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
 | `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
+| `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. |
+| `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
 | `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. |
 | `runplz.quota` | Explicit quota reads with `snapshot`, offline `assess` and process-local `Reservations`. |
 | `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |

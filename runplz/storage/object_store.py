@@ -1040,6 +1040,17 @@ class S3CompatibleProvider(StorageProvider):
             return custom_s3_ep, region, "path"
         return f"https://s3.{region}.amazonaws.com", region, "virtual"
 
+    def supports_version_delete(self, profile=None):
+        # A custom S3-compatible endpoint may ignore versionId entirely.
+        return self.name == "s3" and not (profile and profile.endpoint)
+
+    def delete_version(self, ref, *, profile=None):
+        if not self.supports_version_delete(profile) or not ref.version or ref.version == "null":
+            raise StorageUnsupportedError("An immutable AWS S3 version is required")
+        url, region = self._object_url(ref, profile, query={"versionId": ref.version})
+        response = self._request("DELETE", url, scheme=ref.scheme, region=region, profile=profile)
+        _raise_for_http_status(response, method="DELETE", url=url)
+
     def _object_url(
         self,
         ref: StorageRef,
@@ -1850,6 +1861,26 @@ class GCSProvider(StorageProvider):
             versioning=True,
             checksums=("sha256", "md5", "crc32c"),
         )
+
+    def supports_version_delete(self, profile=None):
+        return self._endpoint(profile) == "https://storage.googleapis.com"
+
+    def delete_version(self, ref, *, profile=None):
+        if (
+            not self.supports_version_delete(profile)
+            or not ref.version
+            or not ref.version.isdigit()
+            or int(ref.version) <= 0
+        ):
+            raise StorageUnsupportedError("A positive GCS generation is required")
+        bucket, key = _split_bucket_key(ref)
+        path = urllib.parse.quote(key, safe="")
+        url = (
+            f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{path}"
+            f"?ifGenerationMatch={ref.version}"
+        )
+        response = self._request("DELETE", url, profile=profile)
+        _raise_for_http_status(response, method="DELETE", url=url)
 
     def _endpoint(self, profile: Optional[StorageProfile]) -> str:
         if profile is not None and profile.endpoint:

@@ -65,6 +65,7 @@ class BackendSpec:
     # Only `local` can skip the image build and reuse a tagged image.
     accepts_no_build: bool = False
     accepts_detach: bool = False
+    supports_reuse: bool = False
 
 
 BACKENDS = {
@@ -132,6 +133,7 @@ BACKENDS = {
         ),
         BackendSpec(
             name="gcp",
+            supports_reuse=True,
             module="runplz.backends.gcp",
             required_config_attr="gcp_config",
             listing=ListingSpec(

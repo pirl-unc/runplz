@@ -509,7 +509,9 @@ def publish_volumes_after_run(
     return published
 
 
-def stage_into_container_paths(resolved: list[ResolvedVolume]) -> list[tuple[ResolvedVolume, Path]]:
+def stage_into_container_paths(
+    resolved: list[ResolvedVolume], *, cache_dir=None, counts=None
+) -> list[tuple[ResolvedVolume, Path]]:
     """Stage ``delivery == 'stage'`` / ``'publish'`` volumes directly at their container paths.
 
     Used inside ``runplz.bootstrap`` when a remote backend passes serialized
@@ -519,6 +521,34 @@ def stage_into_container_paths(resolved: list[ResolvedVolume]) -> list[tuple[Res
     for rv in resolved:
         target_path = Path(rv.target)
         if rv.delivery == "stage":
+            if (
+                cache_dir
+                and rv.lifetime == "cache"
+                and rv.access == "ro"
+                and rv.source.kind == "file"
+                and (rv.source.digest or "").startswith("sha256:")
+            ):
+                from runplz.storage.types import compute_sha256_file, verify_digest_value
+
+                digest = str(rv.source.digest)
+                cached = Path(cache_dir) / digest.split(":", 1)[1]
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                hit = (
+                    cached.is_file()
+                    and not cached.is_symlink()
+                    and compute_sha256_file(cached) == digest
+                )
+                if not hit:
+                    with tempfile.TemporaryDirectory(dir=cached.parent) as tmp:
+                        staged = Path(tmp) / "data"
+                        rv.source.materialize(staged)
+                        verify_digest_value(digest, compute_sha256_file(staged), label=rv.target)
+                        staged.replace(cached)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cached, target_path)
+                if counts is not None:
+                    counts["hits" if hit else "misses"] += 1
+                continue
             is_prefix = rv.source.kind == "prefix"
             if not is_prefix:
                 info = rv.source.stat()

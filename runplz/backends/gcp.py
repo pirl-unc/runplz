@@ -212,9 +212,83 @@ def run(
     args,
     kwargs,
     *,
+    outputs_dir="out",
+    detach=None,
+    worker_lifetime_seconds=None,
+    pool=None,
+):
+    if pool is None:
+        return _run(
+            app,
+            function,
+            args,
+            kwargs,
+            outputs_dir=outputs_dir,
+            detach=detach,
+            worker_lifetime_seconds=worker_lifetime_seconds,
+        )
+    plan = function.plan(
+        "gcp", reuse=pool.policy, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
+    )
+    if not plan["ok"]:
+        raise ValueError(plan["worker"].get("error") or plan["blocked_reasons"])
+    cfg = resolve_backend_config(app, "gcp", function)
+    first = plan["candidates"][0]
+    lifetime = plan["worker"]["lifetime"]["worker_lifetime_seconds"]
+    key = (cfg, plan["worker"]["placement"], first["boot_gb"], first["local_ssd_gb"], lifetime)
+
+    def healthy(meta):
+        state = instance_state(meta)
+        if state not in ("RUNNING", "STOPPED", "TERMINATED", "DELETED"):
+            from runplz.workers import WorkerLost
+
+            raise WorkerLost("Worker state is uncertain. Check the VM before replacing it.")
+        return state == "RUNNING"
+
+    with pool.lease(key, function.name, healthy) as worker:
+        _run(
+            app,
+            function,
+            args,
+            kwargs,
+            outputs_dir=outputs_dir,
+            detach=False,
+            worker_lifetime_seconds=lifetime,
+            worker=worker,
+            shared=pool.policy.share_scratch,
+        )
+        host_out = app.require_repo_root() / outputs_dir
+        worker.receipts.append(host_out)
+        required = [dest for dest in function_outputs(function) if dest.required]
+        if required:
+            from runplz.storage.publication import read_publication_receipt
+
+            receipt = read_publication_receipt(host_out / ".runplz/publication.json")
+            manifest = json.loads((host_out / ".runplz/run.json").read_text())
+            if (
+                receipt.run_id != manifest["run_id"]
+                or not receipt.delivery_ok
+                or any(receipt.destination(d.name).status != "published" for d in required)
+            ):
+                raise RuntimeError("Required publication unconfirmed. Preserving worker boot disk.")
+        cache = host_out / ".runplz/cache.json"
+        if cache.is_file():
+            counts = json.loads(cache.read_text())
+            monitor.event(cache_hits=counts["hits"], cache_misses=counts["misses"])
+        monitor.event(teardown="retained")
+
+
+def _run(
+    app,
+    function,
+    args,
+    kwargs,
+    *,
     outputs_dir: str = "out",
     detach: Optional[bool] = None,
     worker_lifetime_seconds: Optional[int] = None,
+    worker=None,
+    shared=False,
 ):
     cfg = resolve_backend_config(app, "gcp", function)
     detached = cfg.detach if detach is None else bool(detach)
@@ -237,8 +311,12 @@ def run(
                 file=sys.stderr,
                 flush=True,
             )
-    name = make_instance_name(app.name, function.name)
+    reused = worker is not None and worker.connection is not None
+    name = worker.meta["instance"] if reused else make_instance_name(app.name, function.name)
     attempts = placements(cfg, function)
+    if reused:
+        cfg = replace(cfg, zone=worker.meta["zone"], fallback_zones=())
+        attempts = [(worker.meta["machine_type"], worker.meta["accelerator"], cfg.zone)]
     machine_type, accelerator, _ = attempts[0]
     if cfg.dry_run or len(attempts) > 1:
         for i, (machine, accel, zone) in enumerate(attempts, 1):
@@ -268,6 +346,11 @@ def run(
         "termination_action": action,
         "protected_outputs": detached and not cfg.discard_outputs and cfg.on_finish == "delete",
     }
+    if worker is not None:
+        meta.update(termination_action="STOP", protected_outputs=True)
+        if reused:
+            meta.update(worker.meta)
+        monitor.event(worker_id=worker.id, worker_reused=int(reused))
     launch_id = uuid.uuid4().hex
     submission = {}
 
@@ -290,10 +373,14 @@ def run(
                 machine=cand_machine,
                 **hardware("gcp", cand_machine, cand_accel),
             )
+            if worker is not None and reused:
+                created["ok"] = True
+                monitor.event(allocated_at=worker.allocated_at)
+                return worker.connection
             try:
                 run_cli(
                     build_create_command(
-                        cfg,
+                        replace(cfg, on_finish="stop") if worker is not None else cfg,
                         function,
                         name=name,
                         machine_type=cand_machine,
@@ -358,11 +445,24 @@ def run(
             monitor.event(allocated=True)
         created["ok"] = True
         if private_ssh:
-            return _resolve_private_ssh(cfg, name)
-        _config_ssh(cfg)
-        return (ssh_alias(cfg, name), None)
+            connection = _resolve_private_ssh(cfg, name)
+        else:
+            _config_ssh(cfg)
+            connection = (ssh_alias(cfg, name), None)
+        if worker is not None:
+            import time
+
+            worker.connection = connection
+            worker.meta = meta
+            worker.allocated_at = time.time()
+            worker.release = release
+        return connection
 
     def teardown():
+        if worker is None or worker.connection is None:
+            release()
+
+    def release(preserve=False):
         # run_on_provisioned_vm always calls teardown, including when
         # provision() died before the create landed. Deleting a name that
         # was never created would warn about a phantom billing leak.
@@ -385,14 +485,26 @@ def run(
                 return
             if state == "DELETED":
                 monitor.event(teardown="released")
+                if worker is not None:
+                    for out in worker.receipts:
+                        monitor.observe(out, teardown="released")
                 return
             if state == "UNKNOWN":
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
                 return
+        finish = replace(cfg, on_finish="stop") if preserve else cfg
+        if preserve:
+            print(
+                f"+ preserving {name} boot disk after failure. Disk charges may continue.",
+                file=sys.stderr,
+            )
         if local_ssd:
-            apply_on_finish(cfg, name, local_ssd=True)
+            released = apply_on_finish(finish, name, local_ssd=True)
         else:
-            apply_on_finish(cfg, name)
+            released = apply_on_finish(finish, name)
+        if worker is not None:
+            for out in worker.receipts:
+                monitor.observe(out, teardown="released" if released else "failed")
 
     if cfg.dry_run:
         # Walk the provisioning and teardown commands without dispatching:
@@ -451,6 +563,8 @@ def run(
     # The selected zone is not known until provision() returns.
     post_exit_hook = (guest_hook if cfg.fallback_zones else guest_hook()) if detached else None
     manifest_extra = {"detached": detached, "gcp": meta}
+    if worker is not None:
+        manifest_extra["worker"] = {"id": worker.id, "shared": shared, "reused": reused}
 
     run_on_provisioned_vm(
         app=app,
@@ -937,10 +1051,13 @@ def _config_ssh(cfg, *, quiet: bool = False) -> None:
     )
 
 
-def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> None:
+def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> bool:
     """Stop / delete / leave the instance per `cfg.on_finish`."""
 
+    released = False
+
     def _act(on_finish: str) -> None:
+        nonlocal released
         verb = "delete" if on_finish == "delete" else "stop"
         cmd = [
             "gcloud",
@@ -970,6 +1087,7 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> None:
             # thing dry-run exists to prevent.
             dry_run=cfg.dry_run,
         )
+        released = True
         monitor.event(teardown="released")
 
     apply_teardown(
@@ -981,6 +1099,7 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> None:
             f"gcloud compute instances list --project={cfg.project} --filter='name={name}'"
         ),
     )
+    return released
 
 
 def _state_path(outputs_dir: Path) -> Path:
