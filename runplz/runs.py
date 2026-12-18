@@ -232,6 +232,9 @@ def status(
             if summary:
                 print(f"metrics: {summary}")
             return 0
+        if backend_name == "gcp" and manifest_local.get("detached"):
+            mod = importlib.import_module("runplz.backends.gcp")
+            return mod.status(outputs_dir)
         mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "status"):
             return mod.status(outputs_dir)
@@ -423,7 +426,12 @@ def kill(
     error, so an already-dead run prints its state and returns 0.
     """
     if not host_override and not run_id_override and not ssh_overrides:
-        mod = _detached_backend_module(read_manifest(outputs_dir).get("backend"))
+        manifest_local = read_manifest(outputs_dir)
+        backend_name = manifest_local.get("backend")
+        if backend_name == "gcp" and manifest_local.get("detached"):
+            mod = importlib.import_module("runplz.backends.gcp")
+            return mod.kill(outputs_dir)
+        mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "kill"):
             return mod.kill(outputs_dir)
     target, meta, manifest = resolve_target_and_meta(

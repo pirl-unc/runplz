@@ -74,7 +74,7 @@ Requires `--host <target>` (or `app.bind("ssh", host=...)`). User-owned box — 
 
 ## `GcpConfig`
 
-Provisions an ephemeral GCE VM via `gcloud`, configures SSH via `gcloud compute config-ssh`, runs via shared `ssh_common`, and deletes on exit (`--delete-disks=all`).
+Provisions an ephemeral GCE VM via `gcloud`, configures SSH via `gcloud compute config-ssh` (or tunnels over GCP Identity-Aware Proxy when `no_address=True` / `iap_tunnel=True`), runs via shared `ssh_common`, and deletes on exit (`--delete-disks=all`). With `detach=True` (or `runplz gcp --detach`), returns immediately after launching and delegates `on_finish` (`delete`/`stop`) to a VM-side post-exit hook (plus GCE `--max-run-duration` when `max_runtime_seconds` is set).
 
 | Field | Default | Notes |
 |---|---|---|
@@ -83,10 +83,14 @@ Provisions an ephemeral GCE VM via `gcloud`, configures SSH via `gcloud compute 
 | `image_family`, `image_project` | Deep Learning VM | Ships NVIDIA drivers + Docker |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
 | `network`, `subnet` | default VPC | Pinned, never created |
-| `service_account`, `scopes` | default | Optional GCE service account / scopes |
+| `no_address` | `False` | Omit external IP (`--no-address`) for private-subnet org policies |
+| `iap_tunnel` | `None` | Tunnel SSH/rsync via `gcloud compute start-iap-tunnel`; defaults to `no_address` |
+| `ssh_user`, `ssh_key_path` | `None`, `None` | Optional SSH overrides (auto-resolved from `gcloud compute ssh --dry-run` for IAP, including OS Login) |
+| `service_account`, `scopes` | default | Optional GCE service account / scopes (auto-sets `cloud-platform` scope for detached self-delete/stop when unset) |
 | `spot` | `False` | Spot VM; spot reclamation classifies as `PreemptedError` |
 | `on_finish` | `"delete"` | `"delete"`, `"stop"`, or `"leave"` |
-| `max_runtime_seconds`, `max_inactivity_seconds`, `inactivity_action` | `None`, `None`, `"diagnose"` | Same guardrails as `BrevConfig` |
+| `detach` | `False` | Launch detached with VM-side self-teardown; follow with `runplz status` / `tail` / `kill` / `collect` |
+| `max_runtime_seconds`, `max_inactivity_seconds`, `inactivity_action` | `None`, `None`, `"diagnose"` | Same guardrails as `BrevConfig` (detached runs also pass `--max-run-duration` + `--instance-termination-action`) |
 | `dry_run` | `False` | Print `gcloud` commands without executing |
 
 ## `AwsConfig`

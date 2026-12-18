@@ -110,7 +110,7 @@ Ways to invoke a decorated function:
 runplz local      jobs/train.py [--no-build]
 runplz brev       jobs/train.py [--instance my-box]
 runplz ssh        jobs/train.py --host gpu.example.com
-runplz gcp        jobs/train.py [--gpu A100,L4,T4]
+runplz gcp        jobs/train.py [--detach] [--gpu A100,L4,T4]
 runplz aws        jobs/train.py [--gpu A100,L4,T4]
 runplz modal      jobs/train.py [--detach] [--gpu A100,L4,T4]
 runplz colab      jobs/train.py [--detach] [--gpu A100,L4,T4]

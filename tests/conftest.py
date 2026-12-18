@@ -328,7 +328,15 @@ def _reject_billed_commands(request, call_args, call_kwargs):
         # name anywhere else is an argument to something we did not classify —
         # a wrapper, or an `env` whose assignments change lookup — so no PATH
         # of ours can vouch for what the child would find.
-        if word == program and _resolves_into_sandbox(program, arguments.get("env"), cwd):
+        #
+        # One narrow exception: when the launched program *itself* resolves to a
+        # test stub in `sandbox_bin` AND a secondary billed word in its argv
+        # (such as `gcloud compute ssh` or `ssh -o ProxyCommand="gcloud ..."`)
+        # *also* resolves to a stub in `sandbox_bin`, neither executable can
+        # reach live infrastructure.
+        if _resolves_into_sandbox(program, arguments.get("env"), cwd) and (
+            word == program or _resolves_into_sandbox(name, arguments.get("env"), cwd)
+        ):
             continue
         raise RuntimeError(
             f"test {request.node.nodeid} tried to run `{name}` for "

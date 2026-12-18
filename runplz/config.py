@@ -281,7 +281,21 @@ class GcpConfig:
     # Existing network / subnet to attach to. None → project default.
     network: Optional[str] = None
     subnet: Optional[str] = None
-    # Service account + scopes for the instance. None → project default.
+    # Omit external IP (`--no-address`), required by org policies enforcing
+    # `constraints/compute.vmExternalIpAccess`.
+    no_address: bool = False
+    # Tunnel SSH and rsync through Identity-Aware Proxy (`gcloud compute
+    # start-iap-tunnel`). None (default) enables IAP automatically when
+    # `no_address=True` and uses external-IP `config-ssh` otherwise.
+    iap_tunnel: Optional[bool] = None
+    # Optional SSH login user / private key override for IAP or private-IP SSH.
+    # None → resolved from `gcloud compute ssh --dry-run` (supports both OS
+    # Login and project-metadata keys).
+    ssh_user: Optional[str] = None
+    ssh_key_path: Optional[str] = None
+    # Service account + scopes for the instance. None → project default
+    # (or `cloud-platform` when `detach=True` with `on_finish` in delete/stop
+    # so the VM can invoke Compute Engine APIs to tear itself down).
     service_account: Optional[str] = None
     scopes: Optional[str] = None
     # Spot (preemptible) capacity. Cheaper, can be reclaimed mid-run.
@@ -291,6 +305,11 @@ class GcpConfig:
     # default because an ephemeral box nothing will reuse is a pure
     # billing leak if left running.
     on_finish: str = "delete"
+    # Launch the workload detached and return immediately without holding SSH
+    # open. When True, `on_finish` (`delete`/`stop`) is delegated to the VM
+    # itself via a post-exit cleanup hook (plus GCE `--max-run-duration` when
+    # `max_runtime_seconds` is set).
+    detach: bool = False
     # Build/pull a docker image on the instance (True) vs installing a
     # python venv natively (False). Same meaning as SshConfig.use_docker.
     use_docker: bool = True
@@ -320,6 +339,17 @@ class GcpConfig:
                 "zone='us-central1-a'). GPU availability is per-zone, so there "
                 "is no safe default."
             )
+        if not isinstance(self.no_address, bool):
+            raise ValueError("GcpConfig.no_address must be a bool.")
+        if self.iap_tunnel is not None and not isinstance(self.iap_tunnel, bool):
+            raise ValueError("GcpConfig.iap_tunnel must be a bool or None.")
+        if not isinstance(self.detach, bool):
+            raise ValueError("GcpConfig.detach must be a bool.")
+        if self.ssh_user is not None and not (
+            isinstance(self.ssh_user, str) and self.ssh_user.strip()
+        ):
+            raise ValueError("GcpConfig.ssh_user must be a non-empty string (or None).")
+        _validate_ssh_key_path("GcpConfig", self.ssh_key_path)
 
 
 @dataclass(frozen=True)

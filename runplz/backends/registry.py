@@ -151,6 +151,7 @@ BACKENDS = {
                     ),
                 )
             ),
+            accepts_detach=True,
         ),
         BackendSpec(
             name="aws",

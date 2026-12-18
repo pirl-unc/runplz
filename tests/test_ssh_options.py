@@ -227,14 +227,28 @@ def test_manifest_records_only_what_is_needed_to_reconnect():
         port=2200,
         identity_file="~/.ssh/k.pem",
         known_hosts_file="/tmp/runplz-known-hosts",
+        proxy_command="gcloud compute start-iap-tunnel box-1 %p --listen-on-stdin",
     )
     recorded = opts.to_dict()
     assert recorded == {
         "port": 2200,
         "identity_file": "~/.ssh/k.pem",
         "known_hosts_file": "/tmp/runplz-known-hosts",
+        "proxy_command": "gcloud compute start-iap-tunnel box-1 %p --listen-on-stdin",
     }
     assert SshOptions.from_dict(recorded) == opts
+
+
+def test_proxy_command_reaches_ssh_argv_and_rsync_transport():
+    proxy = "gcloud compute start-iap-tunnel box-1 %p --listen-on-stdin --project=p --zone=z"
+    opts = SshOptions(identity_file="/keys/gce", proxy_command=proxy)
+    argv = ssh_cmd_opts(opts)
+    assert f"ProxyCommand={proxy}" in argv
+    assert "ProxyUseFdpass=no" in argv
+    transport = rsync_ssh_transport(opts)
+    assert "ProxyCommand=" in transport
+    assert "start-iap-tunnel" in transport
+    assert "ProxyUseFdpass=no" in transport
 
 
 def test_default_options_record_nothing():

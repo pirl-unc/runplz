@@ -38,7 +38,11 @@ _GCLOUD_ROUTES = {
     ("compute", "instances", "create"): json.dumps(
         [{"name": "fake-instance", "status": "RUNNING"}]
     ),
+    ("compute", "instances", "describe"): json.dumps(
+        {"name": "fake-instance", "status": "RUNNING"}
+    ),
     ("compute", "config-ssh"): "",
+    ("compute", "ssh"): "",
     ("compute", "instances", "delete"): "",
     ("compute", "instances", "stop"): "",
     ("compute", "instances", "list"): "[]",
@@ -73,14 +77,20 @@ _OPTIONAL_OPTIONS = {
             "--maintenance-policy",
             "--boot-disk-size",
             "--boot-disk-type",
+            "--local-ssd",
             "--network",
             "--subnet",
+            "--no-address",
             "--service-account",
             "--scopes",
             "--provisioning-model",
             "--no-restart-on-failure",
+            "--max-run-duration",
+            "--instance-termination-action",
         },
+        "compute/instances/describe": {"--format"},
         "compute/config-ssh": {"--quiet"},
+        "compute/ssh": {"--tunnel-through-iap", "--dry-run", "--quiet"},
         "compute/instances/delete": {"--quiet", "--delete-disks"},
         "compute/instances/stop": {"--quiet"},
         "compute/instances/list": {"--zones"},
@@ -122,7 +132,9 @@ _REQUIRED_OPTIONS = {
             "--image-family",
             "--image-project",
         },
+        "compute/instances/describe": {"--project", "--zone"},
         "compute/config-ssh": {"--project"},
+        "compute/ssh": {"--project", "--zone"},
         "compute/instances/delete": {"--project", "--zone"},
         "compute/instances/stop": {"--project", "--zone"},
         # --filter is required, not incidental: a listing that dropped its
@@ -200,6 +212,7 @@ def _option_values() -> dict:
                 "--boot-disk-type": {
                     "choices": ["pd-standard", "pd-balanced", "pd-ssd", "pd-extreme"]
                 },
+                "--instance-termination-action": {"choices": ["DELETE", "STOP"]},
             },
         },
         "aws": {
@@ -510,6 +523,22 @@ else:
                 ],
             }}]}})
         sys.stdout.write(json.dumps({{"Reservations": reservations}}))
+    elif route_name == "compute/instances/describe":
+        iname = positional[3] if len(positional) > 3 else ""
+        if iname not in state or state[iname] == "DELETED":
+            sys.stderr.write(
+                f"ERROR: (gcloud.compute.instances.describe) The resource '{{iname}}' "
+                "was not found\\n"
+            )
+            sys.exit(1)
+        sys.stdout.write(json.dumps({{"name": iname, "status": state[iname]}}))
+    elif route_name == "compute/ssh":
+        iname = positional[2] if len(positional) > 2 else "fake-instance"
+        user = os.environ.get("RUNPLZ_FAKE_SSH_USER", "runner")
+        key = os.environ.get("RUNPLZ_FAKE_SSH_IDENTITY", "~/.ssh/google_compute_engine")
+        sys.stdout.write(
+            f"/usr/bin/ssh -i {{key}} -o IdentitiesOnly=yes {{user}}@compute.12345\\n"
+        )
     elif route_name == "compute/instances/list":
         # Same, for gcloud -- which already keys its state by instance name,
         # so nothing extra had to be recorded. DELETED and TERMINATED drop out
