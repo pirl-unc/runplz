@@ -31,6 +31,7 @@ _TERMINAL = {"failed", "succeeded", "cancelled"}
 _NAMES = (
     "group_id",
     "invocation_id",
+    "worker_id",
     "function",
     "backend",
     "stage",
@@ -45,6 +46,10 @@ _COUNTS = (
     "gpu_count",
     "vcpus",
     "published_bytes",
+    "worker_reused",
+    "completed_at",
+    "cache_hits",
+    "cache_misses",
     "allocated_at",
     "released_at",
     "timestamp",
@@ -154,6 +159,7 @@ class Invocation:
     """One logical call, kept across worker replacement and output cleanup."""
 
     def __init__(self, fn, shard=None):
+        self.pool = fn.app.worker_pool
         backend = fn.app._backend
         cfg = fn.app.resolve_config(backend, fn) if backend and fn.app.group_id else None
         self.identity = dict(
@@ -217,6 +223,8 @@ class Invocation:
                 fields.setdefault("compute", "succeeded")
             elif self.row["state"] == "running" and self.row["delivery"] == "none":
                 fields.setdefault("compute", "failed")
+        if self.pool and result in _TERMINAL:
+            fields["completed_at"] = time.time()
         self.emit(result, **fields)
         self.attempts.append({**self.row, "placements": self.placements})
         return {**self.row, "history": self.attempts}
@@ -310,17 +318,24 @@ def replay(events, *, stale_after=900, now=None, group_id=None):
         jobs.append(job)
     jobs.sort(key=lambda j: (j["history"][0].get("started_at", j["timestamp"]), j["invocation_id"]))
     active = [j for j in jobs if j["state"] in ("running", "publishing", "provisioning")]
+    allocated = {}
+    for j in jobs:
+        worker = j.get("worker_id")
+        observed = j.get("allocated_at") and not j.get("released_at")
+        if worker and j.get("released_at"):
+            allocated.pop(worker, None)
+        elif observed and (
+            j["state"] in ("running", "publishing", "provisioning")
+            or (worker and j["teardown"] == "retained" and now - j["timestamp"] <= stale_after)
+        ):
+            allocated[worker or j["invocation_id"]] = j.get("gpu_count", 0)
     return dict(
         schema_version=1,
         group_id=group_id,
         jobs=jobs,
         counts=dict(Counter(j["state"] for j in jobs)),
         in_progress=len(active),
-        known_allocated_gpus=sum(
-            j.get("gpu_count", 0)
-            for j in active
-            if j.get("allocated_at") and not j.get("released_at")
-        ),
+        known_allocated_gpus=sum(allocated.values()),
         known_published_bytes=sum(a.get("published_bytes", 0) for j in jobs for a in j["history"]),
     )
 

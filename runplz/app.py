@@ -186,6 +186,10 @@ class Retries:
 
 
 def _retryable(exc, retry_types):
+    from runplz.workers import WorkerLost
+
+    if isinstance(exc, WorkerLost):
+        return False
     if isinstance(exc, CloudCliError) and exc.kind in ("quota", "validation"):
         return False
     return isinstance(exc, retry_types)
@@ -680,7 +684,10 @@ class Function:
                 on_attempt(attempt)
             if attempt > 1:
                 if clean_dir_on_retry is not None and clean_dir_on_retry.exists():
-                    shutil.rmtree(clean_dir_on_retry, ignore_errors=True)
+                    if invocation.pool:
+                        invocation.pool.archive_attempt(clean_dir_on_retry, attempt - 1)
+                    else:
+                        shutil.rmtree(clean_dir_on_retry, ignore_errors=True)
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
@@ -824,6 +831,8 @@ class Function:
             slug = _SPAWN_SLUG_RE.sub("-", self.name).strip("-").lower()[:32] or "fn"
             rel_subdir = f"spawn-{slug}-{uuid.uuid4().hex[:8]}"
 
+        if self.app.worker_pool:
+            base_out = str(Path(base_out) / uuid.uuid4().hex)
         spawn_out_rel = str(Path(base_out) / rel_subdir)
         spawn_out_abs = (repo_root / spawn_out_rel).resolve()
         pos_list = list(args)
@@ -983,6 +992,8 @@ class Function:
         )
         base_out = str(self.app._backend_kwargs.get("outputs_dir", "out"))
 
+        if self.app.worker_pool:
+            base_out = str(Path(base_out) / uuid.uuid4().hex)
         shard_specs: list[tuple[int, tuple, dict, str, Path]] = []
         seen_subdirs: set[str] = set()
         for index, (pos, kw) in enumerate(calls):
@@ -1037,7 +1048,10 @@ class Function:
             for attempt in range(1, policy.max_retries + 2):
                 if attempt > 1:
                     if shard_out_abs.exists():
-                        shutil.rmtree(shard_out_abs, ignore_errors=True)
+                        if invocations[idx].pool:
+                            invocations[idx].pool.archive_attempt(shard_out_abs, attempt - 1)
+                        else:
+                            shutil.rmtree(shard_out_abs, ignore_errors=True)
                     if policy.delay > 0:
                         jitter = 0.75 + 0.5 * random.random()
                         time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
@@ -1163,6 +1177,7 @@ class App:
         # Runtime-populated by the CLI before local_entrypoint fires.
         self._backend: Optional[str] = None
         self._backend_kwargs: dict = {}
+        self.worker_pool = None
         # Two values, because three things can set a repo root and they do
         # not have the same lifetime:
         #   _repo_root_value    what dispatch uses (per-bind)
@@ -1265,6 +1280,12 @@ class App:
 
         return decorator
 
+    def reuse_workers(self, **limits):
+        """Scope attached calls to compatible workers with bounded lifetime."""
+        from runplz.workers import WorkerPool, WorkerReuse
+
+        return WorkerPool(self, WorkerReuse(**limits))
+
     def bind(
         self,
         backend: str,
@@ -1312,6 +1333,8 @@ class App:
         The CLI is preferred for CI/shared scripts; this is for notebooks
         and one-off runs where you already have `app` in scope.
         """
+        if self.worker_pool:
+            raise ValueError("Cannot rebind an App in a worker scope")
         spec = registry.get(backend)
         if detach is not None:
             if not isinstance(detach, bool):
@@ -1519,8 +1542,19 @@ class App:
         )
         if outputs_dir_override is not None:
             call_kwargs["outputs_dir"] = outputs_dir_override
+        invocation = _invocation or monitor.Invocation(function)
+        if invocation.pool:
+            call_kwargs["pool"] = invocation.pool
+            if outputs_dir_override is None:
+                call_kwargs["outputs_dir"] = str(
+                    Path(call_kwargs["outputs_dir"])
+                    / str(invocation.identity["invocation_id"])
+                    / f"attempt-{_attempt}"
+                )
         outputs_dir = call_kwargs.get("outputs_dir", "out")
         resolved_out = (repo_root / outputs_dir).resolve()
+        if invocation.pool:
+            invocation.pool.outputs.append(resolved_out)
         detached = self._is_detached_dispatch(call_kwargs, function)
         active_cfg = (
             resolve_backend_config(self, self._backend, function)
@@ -1528,7 +1562,6 @@ class App:
             else None
         )
         dry_run = bool(getattr(active_cfg, "dry_run", False))
-        invocation = _invocation or monitor.Invocation(function)
         if function.min_gpu_memory is not None:
             from runplz.backends.provisioning import eligible_gpus
 

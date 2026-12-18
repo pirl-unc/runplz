@@ -169,3 +169,49 @@ truncated write, cancellation, failed upload and two browser widths.
 For 1,000 synthetic jobs with six observations each, a local replay took
 about 53 ms and HTML generation about 8 ms. These measure driver overhead.
 Quota, provider inventory and workflow timings were not measured live.
+
+## Scoped workers and intermediate expiry (v5.6.0)
+
+### Specification and plan
+
+- [x] #293 Expose an opt-in App context for attached GCE Docker workers.
+  Keep the default independent. Declare support in the registry and return
+  offline errors for unsupported modes. Bound workers by a GCE STOP deadline,
+  an idle timer and a concurrency limit. Keep one active call per worker.
+  Match the real selected shape, disks, GPU, zone and effective configuration.
+  Validate VM identity before reuse and cleanup. A soft placement preference
+  permits fresh compatible capacity within the configured region. Hard worker
+  affinity fails with the producer identity on loss or incompatibility.
+- [x] Keep each image, container, output directory and receipt independent.
+  Explicitly share scratch only within one trusted worker. Cache read-only
+  digest-pinned staged files when requested, verify hits, refill from committed
+  references on replacement, and record worker and cache evidence. Stop on
+  ambiguous or failed delivery to preserve the boot disk. Ensure idle, scope
+  exit, cancellation and exception teardown paths converge.
+- [x] #290 Add named retention classes with per-class roots and grace periods.
+  Preserve default retention and legacy receipts. Pin file references by
+  version and digest. Bind cleanup eligibility to a verified completion manifest
+  for an exclusive, isolated attempt, successful compute and required delivery.
+- [x] Provide deterministic offline cleanup previews with exclusion reasons,
+  caller release or terminal timestamps and holds/live references. Recompute
+  before explicit execution. Verify ownership and current version, then delete
+  only exact versions on supported providers. Keep changed, ambiguous and
+  unversioned objects. No listing or recursive deletion. Document lifecycle
+  policy and noncurrent version caveats.
+- [x] Exercise fake clocks, GCE ownership, concurrency, publication loss,
+  immutable staging, retention and replacement races offline. Run format, lint,
+  tests and downstream compatibility checks. Track CI, release files and
+  the tag externally against the tested tree.
+
+### Review of v5.6.0
+
+Format and lint passed. The full suite passed with 2,185 tests, seven
+skips and 95.44% coverage. Two offline readers of a 16 MiB file performed
+one download on a reused worker and two with separate caches. The bootstrap
+verified corrupted cache recovery. Worker replacement, required affinity,
+cancellation and failed delivery used simulated GCE infrastructure.
+Cleanup tests used an in-memory versioned provider and fake cloud transports,
+including a concurrent same-content replacement and interrupted cleanup.
+Five downstream offline tests passed with cluster setup isolated. Generated
+CPU and GPU launcher blocks passed with mocked submission. No paid worker
+or live bucket was used for these tests.

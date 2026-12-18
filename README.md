@@ -184,6 +184,7 @@ Backends shell out to standard vendor CLIs you already authenticate with (`docke
 
 ## Documentation
 
+- [**Worker reuse and intermediate cleanup**](docs/reuse-and-retention.md) covers bounded GCE scopes, verified input caching, retention classes and exact-version expiry.
 - [**Placement, quotas and group monitoring**](docs/planning.md) covers rate files, reservations, transfer budgets and offline timelines.
 
 - [**Backends & Config Reference**](docs/backends.md) — all 9 backends, `*Config` fields (`BrevConfig`, `SshConfig`, `GcpConfig`, `AwsConfig`, `ModalConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`), per-function `backend_config`, `local_nvme_gb`, and detached runs.
