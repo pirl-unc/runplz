@@ -33,3 +33,33 @@ reviews belong on their PRs; durable operational rules live in
 - [x] [#271](https://github.com/pirl-unc/runplz/issues/271) / [#275](https://github.com/pirl-unc/runplz/issues/275): Non-interactive Colab OAuth re-attach hardening + `apt-get` skip-if-installed & transient exit-100 retries.
 - [x] [#272](https://github.com/pirl-unc/runplz/issues/272): Cross-backend ordered GPU fallback (`gpu=[...]`), fast capacity failover, and worker `RUNPLZ_GPU` / `RUNPLZ_GPU_VRAM_GB` env vars.
 - [x] [#273](https://github.com/pirl-unc/runplz/issues/273) / [#274](https://github.com/pirl-unc/runplz/issues/274): Always-written session receipts + shared periodic/SIGTERM output & checkpoint sync (`Retries(checkpoint_uri=...)`, `RUNPLZ_ATTEMPT`).
+
+## GCP review fixes for PR #280 (v5.3.0)
+
+- [x] #285 / #286. Execute the actual listing command against local files. Limit paired fake
+  provider exemptions to the two expected SSH/IAP shapes with verified paths. Test the
+  classifier without invoking providers.
+- [x] #281. Resolve the selected user and key for both private routes, run a bounded gcloud
+  connection for first-use authorization, use the internal address for direct SSH, and keep
+  dry runs offline. Test an initially unenrolled key and propagate setup failures.
+- [x] #282. Separate launcher-owned GCP connection and identity data from output transfers.
+  Exclude local SSH settings from downloads and reconstruct IAP from validated fields.
+  Match the launch record and GCE instance ID and label before destructive actions.
+- [x] #283. Confirm detached startup, tolerate failed Docker observations, retry guest cleanup
+  with HTTP and shutdown fallbacks, and apply a finite provider backstop. Reject unsupported
+  detached watchdog settings before a VM is created. Execute the emitted scripts with stubs.
+- [x] #284. Persist the launch before execution and return its receipt without a racing download.
+  Expose Docker logs, resolve published outputs by run after teardown, and surface retention
+  limits before launch. Test quick exits and reused output directories.
+- [x] Document the output retention rule, VM permissions, connection state, and runtime limits.
+  Exercise the fixes offline and track full suite, CI and release results on
+  [PR #280](https://github.com/pirl-unc/runplz/pull/280).
+
+### Review
+
+The regression tests run the emitted shell with stubbed cloud and Docker commands and
+exercise local rsync in both transfer modes. A bootstrap job publishes a file and
+collection recovers it after simulated VM deletion with a stale local receipt.
+All 58 GCP private SSH and detach cases pass, including preflight checks for local,
+optional and ephemeral destinations. Detached deletion requires a retained remote
+destination or explicit `discard_outputs=True`, including during dry runs.

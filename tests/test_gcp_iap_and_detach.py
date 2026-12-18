@@ -1,6 +1,9 @@
 """Tests for GCP private-subnet IAP SSH tunneling and detached VM self-teardown (#279)."""
 
+import dataclasses
 import json
+import subprocess
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -12,12 +15,18 @@ from runplz.backends import gcp, provisioning
 from runplz.backends import ssh_common as sc
 
 
+@pytest.fixture(autouse=True)
+def isolate_launch_state(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
 def _app(tmp_path: Path, **cfg_kwargs) -> tuple[App, object]:
     repo = tmp_path / "repo"
     repo.mkdir(parents=True, exist_ok=True)
     job = repo / "job.py"
     if not job.exists():
         job.write_text("# job\n")
+    cfg_kwargs.setdefault("discard_outputs", True)
     cfg_kwargs.setdefault("project", "my-proj")
     cfg_kwargs.setdefault("zone", "us-east1-b")
     app = App("ingest", gcp_config=GcpConfig(**cfg_kwargs))
@@ -41,6 +50,7 @@ def _app(tmp_path: Path, **cfg_kwargs) -> tuple[App, object]:
         ({"no_address": "yes"}, "no_address"),
         ({"iap_tunnel": "auto"}, "iap_tunnel"),
         ({"detach": "true"}, "detach"),
+        ({"discard_outputs": "yes"}, "discard_outputs"),
         ({"ssh_user": "   "}, "ssh_user"),
         ({"ssh_key_path": "/nonexistent/gce-key"}, "ssh_key_path"),
     ],
@@ -288,6 +298,14 @@ def test_gcp_detached_launch_skips_client_teardown_and_threads_hook_and_iap(tmp_
         )
 
     def fake_run_cli(cmd, **kw):
+        if "create" in cmd:
+            captured["launch_id"] = next(c for c in cmd if c.startswith("--labels")).split("=")[-1]
+        if "describe" in cmd:
+            return {
+                "id": "42",
+                "labels": {"runplz-launch": captured["launch_id"], "runplz": "1"},
+                "name": cmd[4],
+            }
         if "ssh" in cmd and "--dry-run" in cmd:
             return mock.Mock(
                 returncode=0,
@@ -365,7 +383,7 @@ def test_dispatch_to_target_detach_docker_skips_wait_and_container_rm(tmp_path):
     assert res.exit_code is None
     assert seen["container_cmd"] == "echo self-delete"
     assert seen["streamed"] is False
-    assert seen["synced_meta_only"] is True
+    assert seen["synced_meta_only"] is None
     assert seen["rm_called"] is False
 
 
@@ -390,8 +408,8 @@ def test_run_container_detached_embeds_post_exit_hook_and_hup_guard(tmp_path):
         )
     assert len(executed) == 1
     cmd = executed[0]
-    assert "trap '' HUP;" in cmd
-    assert "sudo docker rm -f runplz-c1" in cmd
+    assert "trap '' HUP" in cmd
+    assert "sudo docker rm runplz-c1" in cmd
     assert "gcloud compute instances delete box-1 --quiet" in cmd
 
 
@@ -412,6 +430,8 @@ def _write_detached_gcp_manifest(out_dir: Path, *, on_finish: str = "delete") ->
                 "detached": True,
                 "gcp": {
                     "instance": "runplz-box-1",
+                    "launch_id": "unique",
+                    "instance_id": "12345",
                     "project": "my-proj",
                     "zone": "us-east1-b",
                     "on_finish": on_finish,
@@ -420,6 +440,23 @@ def _write_detached_gcp_manifest(out_dir: Path, *, on_finish: str = "delete") ->
                 "remote_paths": {"meta": "~/runplz-runs/20261218-run-1/out/.runplz"},
             }
         )
+    )
+
+    gcp._save_launch(out_dir, json.loads((meta / "run.json").read_text()), None, ())
+
+
+def _vm(status="RUNNING"):
+    return mock.Mock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "name": "runplz-box-1",
+                "id": "12345",
+                "labels": {"runplz": "1", "runplz-launch": "unique"},
+                "status": status,
+            }
+        ),
+        stderr="",
     )
 
 
@@ -443,7 +480,7 @@ def test_detached_gcp_status_delegates_to_ssh_when_vm_running_and_handles_errors
         gcp.status(tmp_path)
 
     _write_detached_gcp_manifest(tmp_path)
-    running = mock.Mock(returncode=0, stdout=json.dumps({"status": "RUNNING"}), stderr="")
+    running = _vm()
     with (
         mock.patch.object(gcp.subprocess, "run", return_value=running),
         mock.patch.object(runs, "status", return_value=0) as ssh_status,
@@ -467,14 +504,17 @@ def test_detached_gcp_status_delegates_to_ssh_when_vm_running_and_handles_errors
 def test_detached_gcp_kill_handles_leave_stop_missing_meta_and_cli_error(tmp_path, capsys):
     # on_finish="leave" delegates to SSH process-tree kill instead of deleting the VM.
     _write_detached_gcp_manifest(tmp_path, on_finish="leave")
-    with mock.patch.object(runs, "kill", return_value=0) as ssh_kill:
+    with (
+        mock.patch.object(gcp.subprocess, "run", return_value=_vm()),
+        mock.patch.object(runs, "kill", return_value=0) as ssh_kill,
+    ):
         assert gcp.kill(tmp_path) == 0
     ssh_kill.assert_called_once()
 
     # on_finish="stop" issues `gcloud compute instances stop`.
     _write_detached_gcp_manifest(tmp_path, on_finish="stop")
     with mock.patch.object(
-        gcp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+        gcp.subprocess, "run", side_effect=[_vm(), mock.Mock(returncode=0, stdout="", stderr="")]
     ) as run_mock:
         assert gcp.kill(tmp_path) == 0
     argv = run_mock.call_args.args[0]
@@ -484,7 +524,9 @@ def test_detached_gcp_kill_handles_leave_stop_missing_meta_and_cli_error(tmp_pat
 
     # Non-not-found gcloud error propagates exit code.
     with mock.patch.object(
-        gcp.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="denied")
+        gcp.subprocess,
+        "run",
+        side_effect=[_vm(), mock.Mock(returncode=1, stdout="", stderr="denied")],
     ):
         assert gcp.kill(tmp_path) == 1
     assert "denied" in capsys.readouterr().err
@@ -559,7 +601,7 @@ def test_launch_detached_and_wait_returns_none_early_when_detach_true():
 def test_detached_gcp_kill_deletes_instance_and_is_idempotent(tmp_path, capsys):
     _write_detached_gcp_manifest(tmp_path, on_finish="delete")
     with mock.patch.object(
-        gcp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+        gcp.subprocess, "run", side_effect=[_vm(), mock.Mock(returncode=0, stdout="", stderr="")]
     ) as run_mock:
         rc = runs.kill(outputs_dir=tmp_path, host_override=None, run_id_override=None)
     assert rc == 0
@@ -592,7 +634,8 @@ def test_app_bind_and_cli_accept_detach_for_gcp(tmp_path):
     script = tmp_path / "repo" / "cli_job.py"
     script.write_text(
         "from runplz import App, GcpConfig, Image\n"
-        "app = App('c', gcp_config=GcpConfig(project='p', zone='us-east1-b', dry_run=True))\n"
+        "app = App('c', gcp_config=GcpConfig(project='p', zone='us-east1-b', "
+        "discard_outputs=True, dry_run=True))\n"
         "@app.function(image=Image.from_registry('ubuntu:22.04'))\n"
         "def f():\n"
         "    pass\n"
@@ -600,3 +643,508 @@ def test_app_bind_and_cli_accept_detach_for_gcp(tmp_path):
     with mock.patch.object(provisioning.subprocess, "run") as run_mock:
         cli.main(["gcp", "--detach", str(script)])
     run_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("iap", [True, False])
+def test_private_first_connection_uses_selected_key_and_route(tmp_path, iap):
+    key = tmp_path / "identity"
+    key.touch()
+    cfg = GcpConfig(
+        project="proj",
+        zone="z",
+        no_address=True,
+        iap_tunnel=iap,
+        ssh_user="alice",
+        ssh_key_path=str(key),
+    )
+    enrolled = set()
+
+    def enroll(cmd, **kwargs):
+        assert "alice@box" in cmd and f"--ssh-key-file={key}" in cmd
+        assert ("--tunnel-through-iap" if iap else "--internal-ip") in cmd
+        if "--command=true" in cmd:
+            enrolled.add(key)
+            return
+        assert "--dry-run" in cmd and enrolled == {key}
+        return mock.Mock(stdout=f"ssh -i {key} alice@10.2.3.4\n")
+
+    with mock.patch.object(gcp, "run_cli", side_effect=enroll):
+        target, opts = gcp._resolve_private_ssh(cfg, "box")
+    assert target == ("alice@box" if iap else "alice@10.2.3.4")
+    assert opts.identity_file == str(key)
+    assert bool(opts.proxy_command) == iap
+
+
+def test_private_resolution_fails_closed(tmp_path):
+    cfg = GcpConfig(project="proj", zone="z", no_address=True)
+    with mock.patch.object(gcp, "run_cli", side_effect=provisioning.CloudCliError("denied")):
+        with pytest.raises(provisioning.CloudCliError, match="denied"):
+            gcp._resolve_private_ssh(cfg, "box")
+    with mock.patch.object(gcp, "run_cli", return_value=mock.Mock(stdout="bad")):
+        with pytest.raises(provisioning.CloudCliError, match="resolve SSH"):
+            gcp._resolve_private_ssh(cfg, "box")
+    for bad in (dict(project="!"), dict(ssh_user="-o")):
+        with pytest.raises(ValueError, match="Invalid"):
+            gcp._validate_ssh_fields(GcpConfig(**{"zone": "z", "project": "p", **bad}))
+    with pytest.raises(ValueError, match="instance name"):
+        gcp.iap_proxy_command(cfg, "bad name")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"max_inactivity_seconds": 30},
+        {"max_runtime_seconds": 100, "on_finish": "leave"},
+        {"max_runtime_seconds": 12},
+        {"max_runtime_seconds": 121 * 86400},
+    ],
+)
+def test_unsupported_limits_fail_before_provision(tmp_path, policy):
+    app, fn = _app(tmp_path, detach=True, **policy)
+    with mock.patch.object(gcp, "run_cli") as cmd, pytest.raises(ValueError, match="seconds"):
+        gcp.run(app, fn, [], {})
+    cmd.assert_not_called()
+
+
+def test_detached_ownership_required_before_dispatch(tmp_path):
+    app, fn = _app(tmp_path, detach=True)
+    with mock.patch.object(gcp, "run_cli", side_effect=[None, {"id": 1}]) as cmd:
+        with pytest.raises(provisioning.CloudCliError, match="ownership"):
+            gcp.run(app, fn, [], {})
+    assert cmd.call_count == 2
+    assert "--max-run-duration=604800s" in cmd.call_args_list[0].args[0]
+
+
+@pytest.mark.parametrize("metadata_only", [True, False])
+@pytest.mark.live_ssh
+def test_local_settings_survive_real_local_rsync(tmp_path, metadata_only):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    sc.write_local_ssh_options(local, sc.SshOptions(port=1111))
+    sc.write_local_ssh_options(remote, sc.SshOptions(port=22222))
+    (remote / ".runplz/test.json").write_text("metadata")
+    with mock.patch.object(sc, "_remote_out_rsync", return_value=str(remote) + "/"):
+        sc.rsync_down("unused", local, metadata_only=metadata_only)
+    assert sc.read_local_ssh_options(local).port == 1111
+    assert (local / ".runplz/test.json").read_text() == "metadata"
+
+
+def test_gcp_control_record_is_independent_of_downloads(tmp_path):
+    _write_detached_gcp_manifest(tmp_path)
+    (tmp_path / ".runplz/ssh.json").write_text(
+        json.dumps({"proxy_command": "invalid", "identity_file": "/ignored"})
+    )
+    assert sc.read_local_ssh_options(tmp_path).proxy_command is None
+    opts = runs._recorded_ssh_opts(tmp_path)
+    assert opts.proxy_command.startswith("gcloud compute start-iap-tunnel runplz-box-1 ")
+    assert opts.identity_file is None
+    manifest = runs.read_manifest(tmp_path)
+    manifest["gcp"]["instance"] = "changed"
+    (tmp_path / ".runplz/run.json").write_text(json.dumps(manifest))
+    with mock.patch.object(gcp.subprocess, "run") as cmd:
+        assert gcp.kill(tmp_path) == 2
+        gcp._state_path(tmp_path).unlink()
+        assert gcp.kill(tmp_path) == 2
+        cmd.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["id", "name", "labels"])
+def test_replaced_instance_refuses_destructive_calls(tmp_path, field):
+    _write_detached_gcp_manifest(tmp_path)
+    vm = _vm()
+    vm.stdout = json.dumps({**json.loads(vm.stdout), field: None})
+    with mock.patch.object(gcp.subprocess, "run", return_value=vm) as cmd:
+        assert gcp.kill(tmp_path) == 2
+        assert cmd.call_count == 1 and "describe" in cmd.call_args.args[0]
+
+
+def test_kill_handles_missing_unreachable_and_already_stopped(tmp_path):
+    _write_detached_gcp_manifest(tmp_path, on_finish="stop")
+    for desc, rc in [
+        (_vm("TERMINATED"), 0),
+        (subprocess.TimeoutExpired("describe", 30), 2),
+        (mock.Mock(returncode=1, stderr="permission denied"), 2),
+    ]:
+        with mock.patch.object(gcp.subprocess, "run", side_effect=[desc]) as cmd:
+            assert gcp.kill(tmp_path) == rc
+            assert cmd.call_count == 1
+    with mock.patch.object(
+        gcp.subprocess, "run", side_effect=[_vm(), mock.Mock(returncode=1, stderr="was not found")]
+    ):
+        assert gcp.kill(tmp_path) == 0
+
+
+def test_launch_receipt_precedes_job_and_does_not_read_old_result(tmp_path, sandbox_bin):
+    from runplz.storage.runtime import write_rpc_result
+
+    app, fn = _app(tmp_path, detach=True, no_address=True)
+    app.bind("gcp")
+    out = app.repo_root / "out"
+    write_rpc_result(out, "old")
+    log = fake_cloud.install(sandbox_bin, name="gcloud")
+    fake_cloud.install_unreachable_ssh(sandbox_bin)
+    started = []
+
+    def quick_job(**kw):
+        launch = gcp.load_launch(out)
+        started.append(launch["run_id"])
+        assert kw["remote_run"].run_id == launch["run_id"]
+        assert kw["remote_run"].detached
+        assert gcp.launch_ssh_options(out) == kw["ssh_opts"]
+
+    with (
+        mock.patch.multiple(
+            sc,
+            **{
+                name: mock.DEFAULT
+                for name in (
+                    "wait_until_ssh_reachable",
+                    "prepare_remote_run",
+                    "ensure_remote_rsync",
+                    "rsync_up",
+                    "check_preconditions",
+                    "ensure_docker",
+                    "remote_has_nvidia",
+                    "build_image",
+                    "rsync_down",
+                )
+            },
+        ) as fakes,
+        mock.patch.object(sc, "run_container_detached", side_effect=quick_job),
+    ):
+        receipt = fn.remote()
+    assert started == [receipt["run_id"]]
+    assert receipt["launch_state"] == "submitted"
+    fakes["rsync_down"].assert_not_called()
+    assert not fake_cloud.calls_matching(log, "delete")
+    assert fake_cloud.calls_matching(log, "--command=true")
+    with mock.patch.object(gcp, "run", return_value=None):
+        assert fn.remote() is None
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_transport_failure_requires_confirmed_monitor(started):
+    rr = sc.make_remote_run_context(backend="gcp", target="box", function_name="f")
+    result = sc.DetachedRunStatus(sc.DetachedProcessState.UNKNOWN, started)
+    with (
+        mock.patch.object(
+            sc,
+            "retry_on_transport_failure",
+            side_effect=subprocess.CalledProcessError(255, ["ssh"]),
+        ),
+        mock.patch.object(sc, "wait_for_detached_start", return_value=result),
+    ):
+
+        def launch():
+            return sc.launch_detached_and_wait(
+                target="box", wrapped_command="true", remote_run=rr, detach=True
+            )
+
+        if started:
+            assert launch() is None
+        else:
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                launch()
+
+
+def test_real_detached_monitor_retries_wait_before_teardown_and_mirrors_logs(tmp_path):
+    app, fn = _app(tmp_path, detach=True)
+    rr = sc.make_remote_run_context(backend="gcp", target="box", function_name="t")
+    rr = dataclasses.replace(rr, detached=True)
+    with mock.patch.object(sc, "ssh_exec") as ssh:
+        sc.run_container_detached(
+            target="box",
+            container_name="test-box",
+            function=fn,
+            rel_script="job.py",
+            args=[],
+            kwargs={},
+            gpu_flag="",
+            app_name=app.name,
+            remote_run=rr,
+            post_exit_hook='echo finish >> "$HOME/actions"',
+        )
+    launcher = ssh.call_args.args[1]
+    assert "RUNPLZ_DETACHED=1" in launcher
+    # The child is a separate bash. Its only sudo is this fixture.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    commands = {
+        "sudo": """case "$2" in
+run) echo run >> "$HOME/actions";;
+logs) echo from-docker;;
+wait)
+    if ! grep -q retry "$HOME/actions"; then
+        echo retry >> "$HOME/actions"
+        exit 1
+    fi
+    echo exited >> "$HOME/actions"
+    echo 17;;
+rm) echo rm >> "$HOME/actions";;
+esac
+""",
+        "sleep": "exec /bin/sleep 0.05",
+    }
+    for name, body in commands.items():
+        path = tools / name
+        path.write_text("#!/bin/bash\n" + body + "\n")
+        path.chmod(0o700)
+    env = {"HOME": str(tmp_path), "PATH": f"{tools}:/bin:/usr/bin"}
+    subprocess.run(
+        ["bash", "-s"], input=launcher + "wait\n", env=env, text=True, check=True, timeout=5
+    )
+    for _ in range(100):
+        if "finish" in (tmp_path / "actions").read_text():
+            break
+        time.sleep(0.02)
+    assert (tmp_path / "actions").read_text().splitlines() == [
+        "run",
+        "retry",
+        "exited",
+        "rm",
+        "finish",
+    ]
+    assert (tmp_path / rr.last_log_rel).read_text().strip() == "from-docker"
+    events = [json.loads(line) for line in (tmp_path / rr.events_rel).read_text().splitlines()]
+    assert events[-1]["exit_code"] == 17
+    assert [e["event"] for e in events].count("remote_command_exit") == 1
+
+
+@pytest.mark.parametrize("action,rest", [("stop", True), ("delete", True), ("delete", False)])
+def test_self_teardown_after_failed_installed_cli(tmp_path, action, rest):
+    hook = gcp.build_vm_self_finish_hook(GcpConfig(project="p", zone="z", on_finish=action), "box")
+    # All control-plane and power operations are shell functions.
+    script = r"""
+set -euo pipefail
+gcloud() { echo cli; return 1; }
+timeout() { shift; "$@"; }
+sleep() { :; }
+sudo() { echo "fallback $*"; }
+runplz_event() { echo "$1"; }
+curl() {
+    if [[ "$*" == *metadata.google* ]]; then
+        echo '{"access_token": "stub"}'
+    else
+        read -r header
+        [[ "$header" == "Authorization: Bearer stub" ]] || exit 10
+        echo rest
+        [[ "$SUCCESS" == yes ]]
+    fi
+}
+"""
+    r = subprocess.run(
+        ["bash", "-s"],
+        input=script + hook,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/bin:/usr/bin", "SUCCESS": "yes" if rest else "no"},
+        check=True,
+        timeout=5,
+    )
+    if rest:
+        assert r.stdout.splitlines() == ["cli", "rest"]
+    else:
+        assert r.stdout.count("cli") == 3 and r.stdout.count("rest") == 3
+        assert "self_teardown_failed" in r.stdout and "shutdown -h now" in r.stdout
+
+
+def test_detached_publish_and_collect_after_vm_deletion(tmp_path, monkeypatch, capsys):
+    from runplz import _bootstrap, storage
+
+    out = tmp_path / "out"
+    remote = tmp_path / "vm"
+    remote.mkdir()
+    _write_detached_gcp_manifest(out)
+    manifest = runs.read_manifest(out)
+    dest = storage.output(tmp_path / "durable", name="archive")
+    gcp._save_launch(out, manifest, None, [dest])
+    script = tmp_path / "job.py"
+    script.write_text(
+        "import os\nfrom pathlib import Path\nfrom runplz import App, Image\n"
+        "app=App('job')\n@app.function(image=Image.from_registry('ubuntu'))\n"
+        "def work():\n    (Path(os.environ['RUNPLZ_OUT'])/'data.txt').write_text('current')\n"
+    )
+    for k, v in {
+        "RUNPLZ_SCRIPT": str(script),
+        "RUNPLZ_FUNCTION": "work",
+        "RUNPLZ_OUT": str(remote),
+        "RUNPLZ_RUN_ID": manifest["run_id"],
+        "RUNPLZ_DETACHED": "1",
+        "RUNPLZ_OUTPUTS": json.dumps([dest.to_dict()]),
+    }.items():
+        monkeypatch.setenv(k, v)
+    _bootstrap.main()
+    pub = out / ".runplz/publication.json"
+    pub.write_text('{"run_id":"stale"}')
+    with mock.patch.object(runs, "_collect_ssh", side_effect=AssertionError("VM is gone")):
+        assert runs.collect(out, dry_run=True) == 0
+        assert json.loads(pub.read_text())["run_id"] == "stale"
+        with mock.patch.object(gcp, "instance_state", return_value="DELETED"):
+            assert gcp.status(out) == 0
+            assert "compute succeeded" in capsys.readouterr().out
+        assert runs.collect(out) == 0
+        assert (out / "data.txt").read_text() == "current"
+        assert json.loads(pub.read_text())["run_id"] == manifest["run_id"]
+        with pytest.raises(ValueError, match="destination"):
+            runs.collect(out, destination="unknown")
+    marker = next((tmp_path / "durable").rglob(".runplz-manifest.json"))
+    data = json.loads(marker.read_text())
+    marker.write_text(json.dumps({**data, "run_id": "stale"}))
+    with mock.patch.object(gcp, "instance_state", return_value="DELETED"):
+        assert gcp.status(out) == 0
+        assert "unavailable" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="current GCP run"):
+        runs.collect(out)
+    data["files"][0]["uri"] = "file:///wrong"
+    marker.write_text(json.dumps(data))
+    with pytest.raises(RuntimeError, match="destination"):
+        runs.collect(out)
+
+
+def test_gcp_no_publication_does_not_use_stale_receipt(tmp_path):
+    _write_detached_gcp_manifest(tmp_path)
+    (tmp_path / ".runplz/publication.json").write_text('{"run_id":"stale"}')
+    with mock.patch.object(gcp, "instance_state", return_value="DELETED"):
+        with pytest.raises(RuntimeError, match="DELETED"):
+            runs.collect(tmp_path)
+        with pytest.raises(ValueError, match="no declared"):
+            runs.collect(tmp_path, destination="archive")
+        with pytest.raises(RuntimeError, match="DELETED"):
+            runs.tail(
+                outputs_dir=tmp_path,
+                host_override=None,
+                run_id_override=None,
+                lines=10,
+                follow=False,
+            )
+    with (
+        mock.patch.object(gcp, "instance_state", return_value="RUNNING"),
+        mock.patch.object(runs, "_collect_ssh", return_value=0) as collect,
+    ):
+        assert runs.collect(tmp_path) == 0
+        collect.assert_called_once()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_detached_delete_requires_durable_output_or_explicit_discard(tmp_path, dry_run):
+    from runplz import storage
+
+    app, fn = _app(tmp_path, detach=True, discard_outputs=False, dry_run=dry_run)
+    bucket = "gs://my-bucket/results"
+    with mock.patch.object(gcp, "run_cli") as cmd:
+        for output in (
+            None,
+            tmp_path / "vm-local",
+            storage.output(bucket, required=False),
+            storage.output(bucket, retention="ephemeral"),
+        ):
+            with pytest.raises(ValueError, match="discard_outputs=True"):
+                gcp.run(app, fn.with_options(outputs=output), [], {})
+        cmd.assert_not_called()
+    with (
+        mock.patch.object(gcp, "run_on_provisioned_vm") as dispatch,
+        mock.patch.object(gcp, "run_cli") as cmd,
+    ):
+        gcp.run(app, fn.with_options(outputs=bucket), [], {})
+        if dry_run:
+            assert cmd.called
+            dispatch.assert_not_called()
+        else:
+            dispatch.assert_called_once()
+
+
+def test_local_ssd_stop_at_runtime_limit_and_on_exit(tmp_path):
+    app, fn = _app(tmp_path, detach=True, on_finish="stop")
+    cfg = app.gcp_config
+    cmd = gcp.build_create_command(
+        cfg,
+        fn.with_options(local_nvme_gb=375),
+        name="box",
+        machine_type="n2-standard-4",
+        accelerator=None,
+        detached=True,
+    )
+    assert "--discard-local-ssds-at-termination-timestamp=true" in cmd
+    hook = gcp.build_vm_self_finish_hook(cfg, "box", local_ssd=True)
+    assert "--discard-local-ssd=true" in hook and "/stop?discardLocalSsd=true" in hook
+    with mock.patch.object(gcp, "run_cli") as call:
+        gcp.apply_on_finish(cfg, "box", local_ssd=True)
+    assert "--discard-local-ssd=true" in call.call_args.args[0]
+    _write_detached_gcp_manifest(tmp_path, on_finish="stop")
+    manifest = runs.read_manifest(tmp_path)
+    manifest["gcp"]["local_ssd"] = True
+    gcp._save_launch(tmp_path, manifest, None, [])
+    with mock.patch.object(
+        gcp.subprocess, "run", side_effect=[_vm(), mock.Mock(returncode=0)]
+    ) as call:
+        assert gcp.kill(tmp_path) == 0
+    assert "--discard-local-ssd=true" in call.call_args.args[0]
+
+
+@pytest.mark.parametrize("state", ["DELETED", "UNKNOWN", RuntimeError("replaced")])
+def test_cleanup_does_not_target_an_unverified_vm(tmp_path, state):
+    app, fn = _app(tmp_path, detach=True)
+
+    def lifecycle(**kwargs):
+        kwargs["provision"]()
+        kwargs["teardown"]()
+
+    def fake(cmd, **kw):
+        if "describe" in cmd:
+            return {
+                "id": "123",
+                "name": cmd[4],
+                "labels": {"runplz": "1", "runplz-launch": "token"},
+            }
+
+    with (
+        mock.patch.object(gcp.uuid, "uuid4", return_value=mock.Mock(hex="token")),
+        mock.patch.object(gcp, "run_on_provisioned_vm", side_effect=lifecycle),
+        mock.patch.object(gcp, "run_cli", side_effect=fake),
+        mock.patch.object(gcp, "instance_state", side_effect=[state]),
+        mock.patch.object(gcp, "apply_on_finish") as cleanup,
+    ):
+        gcp.run(app, fn, [], {})
+        cleanup.assert_not_called()
+
+
+def test_ambiguous_startup_does_not_destroy_live_container_or_vm(tmp_path):
+    app, fn = _app(tmp_path, detach=True)
+    with (
+        mock.patch.multiple(
+            sc,
+            **{
+                name: mock.DEFAULT
+                for name in (
+                    "wait_until_ssh_reachable",
+                    "prepare_remote_run",
+                    "ensure_remote_rsync",
+                    "rsync_up",
+                    "check_preconditions",
+                    "ensure_docker",
+                    "remote_has_nvidia",
+                    "build_image",
+                    "rsync_down",
+                    "ssh_capture",
+                )
+            },
+        ) as fakes,
+        mock.patch.object(
+            sc, "run_container_detached", side_effect=sc._UnconfirmedLaunch("ambiguous")
+        ),
+    ):
+        teardown = mock.Mock()
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            sc.run_on_provisioned_vm(
+                app=app,
+                function=fn,
+                args=[],
+                kwargs={},
+                backend="gcp",
+                label="box",
+                provision=lambda: ("box", None),
+                teardown=teardown,
+                detach=True,
+            )
+        teardown.assert_not_called()
+        fakes["ssh_capture"].assert_not_called()
+        fakes["rsync_down"].assert_not_called()

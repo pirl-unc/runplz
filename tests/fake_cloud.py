@@ -87,12 +87,21 @@ _OPTIONAL_OPTIONS = {
             "--no-restart-on-failure",
             "--max-run-duration",
             "--instance-termination-action",
+            "--discard-local-ssds-at-termination-timestamp",
         },
         "compute/instances/describe": {"--format"},
         "compute/config-ssh": {"--quiet"},
-        "compute/ssh": {"--tunnel-through-iap", "--dry-run", "--quiet"},
+        "compute/ssh": {
+            "--tunnel-through-iap",
+            "--dry-run",
+            "--quiet",
+            "--internal-ip",
+            "--ssh-key-file",
+            "--command",
+            "--ssh-flag",
+        },
         "compute/instances/delete": {"--quiet", "--delete-disks"},
-        "compute/instances/stop": {"--quiet"},
+        "compute/instances/stop": {"--quiet", "--discard-local-ssd"},
         "compute/instances/list": {"--zones"},
     },
     "aws": {
@@ -453,6 +462,8 @@ elif route_name in ("ec2/describe-instances#by-id", "ec2/wait/instance-running",
         state[instance_id] = "stopped"
 elif key == ("compute", "instances", "create") and len(positional) > 3:
     state[positional[3]] = "RUNNING"
+    names[positional[3]] = dict(pair.split("=", 1) for pair in
+                                (option_value("--labels") or "").split(",") if "=" in pair)
 elif (
     key in (("compute", "instances", "delete"), ("compute", "instances", "stop"))
     and len(positional) > 3
@@ -531,9 +542,12 @@ else:
                 "was not found\\n"
             )
             sys.exit(1)
-        sys.stdout.write(json.dumps({{"name": iname, "status": state[iname]}}))
+        sys.stdout.write(json.dumps({{"name": iname, "status": state[iname], "id": "12345",
+                                     "labels": names[iname]}}))
     elif route_name == "compute/ssh":
         iname = positional[2] if len(positional) > 2 else "fake-instance"
+        if "--command" in option_names:
+            sys.exit(0)
         user = os.environ.get("RUNPLZ_FAKE_SSH_USER", "runner")
         key = os.environ.get("RUNPLZ_FAKE_SSH_IDENTITY", "~/.ssh/google_compute_engine")
         sys.stdout.write(

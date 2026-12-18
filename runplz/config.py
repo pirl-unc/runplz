@@ -307,9 +307,11 @@ class GcpConfig:
     on_finish: str = "delete"
     # Launch the workload detached and return immediately without holding SSH
     # open. When True, `on_finish` (`delete`/`stop`) is delegated to the VM
-    # itself via a post-exit cleanup hook (plus GCE `--max-run-duration` when
-    # `max_runtime_seconds` is set).
+    # itself via a post-exit cleanup hook with a seven-day provider limit
+    # unless max_runtime_seconds specifies another duration.
     detach: bool = False
+    # Explicitly allow a detached self-deleting VM without durable outputs.
+    discard_outputs: bool = False
     # Build/pull a docker image on the instance (True) vs installing a
     # python venv natively (False). Same meaning as SshConfig.use_docker.
     use_docker: bool = True
@@ -345,6 +347,8 @@ class GcpConfig:
             raise ValueError("GcpConfig.iap_tunnel must be a bool or None.")
         if not isinstance(self.detach, bool):
             raise ValueError("GcpConfig.detach must be a bool.")
+        if not isinstance(self.discard_outputs, bool):
+            raise ValueError("GcpConfig.discard_outputs must be a bool.")
         if self.ssh_user is not None and not (
             isinstance(self.ssh_user, str) and self.ssh_user.strip()
         ):

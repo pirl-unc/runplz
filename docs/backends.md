@@ -74,7 +74,12 @@ Requires `--host <target>` (or `app.bind("ssh", host=...)`). User-owned box — 
 
 ## `GcpConfig`
 
-Provisions an ephemeral GCE VM via `gcloud`, configures SSH via `gcloud compute config-ssh` (or tunnels over GCP Identity-Aware Proxy when `no_address=True` / `iap_tunnel=True`), runs via shared `ssh_common`, and deletes on exit (`--delete-disks=all`). With `detach=True` (or `runplz gcp --detach`), returns immediately after launching and delegates `on_finish` (`delete`/`stop`) to a VM-side post-exit hook (plus GCE `--max-run-duration` when `max_runtime_seconds` is set).
+Use `no_address=True` for an internal-only VM. By default SSH and rsync use an IAP tunnel.
+The caller needs [IAP access and a firewall rule for SSH](https://cloud.google.com/iap/docs/using-tcp-forwarding).
+Set `iap_tunnel=False` to use the VM's internal IP from a connected network.
+The first connection runs a bounded `gcloud compute ssh --command=true` to register the
+selected key, then resolves the SSH identity for subsequent connections. Runplz dry runs
+do not contact Google Cloud.
 
 | Field | Default | Notes |
 |---|---|---|
@@ -83,15 +88,57 @@ Provisions an ephemeral GCE VM via `gcloud`, configures SSH via `gcloud compute 
 | `image_family`, `image_project` | Deep Learning VM | Ships NVIDIA drivers + Docker |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
 | `network`, `subnet` | default VPC | Pinned, never created |
-| `no_address` | `False` | Omit external IP (`--no-address`) for private-subnet org policies |
-| `iap_tunnel` | `None` | Tunnel SSH/rsync via `gcloud compute start-iap-tunnel`; defaults to `no_address` |
-| `ssh_user`, `ssh_key_path` | `None`, `None` | Optional SSH overrides (auto-resolved from `gcloud compute ssh --dry-run` for IAP, including OS Login) |
-| `service_account`, `scopes` | default | Optional GCE service account / scopes (auto-sets `cloud-platform` scope for detached self-delete/stop when unset) |
-| `spot` | `False` | Spot VM; spot reclamation classifies as `PreemptedError` |
+| `no_address` | `False` | Omit the external IP |
+| `iap_tunnel` | `None` | Defaults to `no_address` |
+| `ssh_user`, `ssh_key_path` | `None`, `None` | Optional SSH login and key overrides |
+| `service_account`, `scopes` | default | Detached delete and stop use `cloud-platform` unless scopes are specified |
+| `spot` | `False` | Spot VM, subject to reclamation |
 | `on_finish` | `"delete"` | `"delete"`, `"stop"`, or `"leave"` |
-| `detach` | `False` | Launch detached with VM-side self-teardown; follow with `runplz status` / `tail` / `kill` / `collect` |
-| `max_runtime_seconds`, `max_inactivity_seconds`, `inactivity_action` | `None`, `None`, `"diagnose"` | Same guardrails as `BrevConfig` (detached runs also pass `--max-run-duration` + `--instance-termination-action`) |
+| `detach` | `False` | Return a submission receipt once startup is confirmed |
+| `discard_outputs` | `False` | Allow detached deletion without durable output publication |
+| `max_runtime_seconds` | `None` | Detached delete and stop default to seven days from VM startup, including setup |
+| `max_inactivity_seconds`, `inactivity_action` | `None`, `"diagnose"` | Attached jobs only |
 | `dry_run` | `False` | Print `gcloud` commands without executing |
+
+### Detached GCP runs
+
+Declare a required, retained remote output destination when the VM will delete itself.
+
+```python
+from runplz import App, GcpConfig, Image
+
+app = App("batch", gcp_config=GcpConfig(
+    project="my-project", zone="us-central1-a", no_address=True,
+    detach=True, max_runtime_seconds=14400,
+))
+
+@app.function(image=Image.from_registry("python:3.12-slim"), outputs="gs://my-bucket/results")
+def report():
+    import os
+    from pathlib import Path
+
+    (Path(os.environ["RUNPLZ_OUT"]) / "report.txt").write_text("finished")
+```
+
+Run `runplz gcp --detach job.py` and follow with `runplz status` or `runplz tail -f`.
+Both Docker and native jobs record live logs on the VM. Use `runplz collect` after
+publication, even if the VM has gone away. For several named destinations, pass
+`--destination NAME`. Collection verifies the run ID in the committed output manifest.
+The launcher keeps connection and VM identity data under
+`${XDG_STATE_HOME:-~/.local/state}/runplz/gcp`. Use the same account and output
+directory for follow-up commands. Use a different `--outputs-dir` for each concurrent job.
+
+- Set `discard_outputs=True` only for disposable jobs or jobs that persist their own results.
+  VM-only files and logs disappear on deletion. If you need SSH access after completion,
+  use `on_finish="leave"` and manage billing yourself. Stopped VMs must be restarted for SSH.
+- Give the guest service account permission to delete or stop its instance and to publish
+  to the chosen destination. The [OAuth scope and IAM roles](https://docs.cloud.google.com/compute/docs/access/service-accounts)
+  both apply. Private VMs need network access to the APIs and package sources used by the job.
+- The guest retries failed cleanup through the Compute API, then tries shutdown. Check
+  `.runplz/run_driver.log` on the guest for diagnostics. A failed delete can leave stopped
+  disks billing. [GCE runtime limits](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)
+  provide a backstop from 30 seconds through 120 days. Stopping discards local SSD scratch.
+  Detached runs reject inactivity limits and reject runtime limits with `on_finish="leave"`.
 
 ## `AwsConfig`
 

@@ -1484,7 +1484,7 @@ class App:
                         function=function.name,
                     )
 
-        if ret is not None:
+        if detached or ret is not None:
             return ret
         found, decoded = read_rpc_result(outputs_dir)
         if found:
