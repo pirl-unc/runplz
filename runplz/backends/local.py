@@ -27,6 +27,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from runplz import monitor
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
 from runplz.storage.runtime import (
@@ -163,6 +164,7 @@ def run(
     run_env = {**os.environ, **secret_env} if secret_env else None
     try:
         try:
+            monitor.event("running")
             subprocess.run(cmd, check=True, env=run_env)
         except subprocess.CalledProcessError as exc:
             if exc.returncode in (137, 124):

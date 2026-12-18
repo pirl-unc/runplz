@@ -283,6 +283,30 @@ def status(
         print("source: local snapshot (remote unavailable; not live status)")
     if "EVENTS" in sections:
         sections.update(_status_event_sections(sections["EVENTS"]))
+    execution = manifest.get("execution")
+    if (
+        rc == 0
+        and isinstance(execution, dict)
+        and execution.get("group_id")
+        and manifest.get("run_id")
+    ):
+        # Only live run-specific observations extend freshness. A local
+        # fallback can be older than the last recorded worker event.
+        from runplz import monitor
+
+        try:
+            latest = json.loads(sections.get("LAST_EVENT") or "{}")
+        except ValueError:
+            latest = {}
+        if isinstance(latest, dict) and latest.get("run_id") == manifest.get("run_id"):
+            name = latest.get("event")
+            if name == "publication_unconfirmed":
+                monitor.observe(outputs_dir, "failed", delivery="failed")
+            elif name == "remote_command_exit" and type(latest.get("exit_code")) is int:
+                outcome = "succeeded" if latest["exit_code"] == 0 else "failed"
+                monitor.observe(outputs_dir, outcome)
+            elif name in ("remote_command_start", "bootstrap_start"):
+                monitor.observe(outputs_dir, "running")
     print(_format_status(target=target, manifest=manifest, sections=sections))
     return 0
 
@@ -759,6 +783,9 @@ def _collect_from_publication(
         dry_run=False,
     )
     write_publication_receipt(receipt_path, updated)
+    from runplz import monitor
+
+    monitor.observe(outputs_dir, publication=True)
     print(
         f"collected {preflight.selected_files} file(s) ({preflight.selected_bytes} bytes) "
         f"from published destination {dest_name!r} into {outputs_dir}"

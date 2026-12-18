@@ -18,6 +18,7 @@ import json
 import math
 import subprocess
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.backends.provisioning import (
     AWS_CPU_SHAPES,
@@ -45,6 +46,7 @@ __all__ = [
     "run",
     "resolve_instance_type",
     "resolve_instance_types",
+    "root_volume_gb",
     "instance_type_has_gpu",
     "resolve_ami",
     "build_run_instances_command",
@@ -157,7 +159,15 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         ami = cfg.ami or resolve_ami(cfg, function)
         created = None
         last_exc = None
+        from runplz.planning import hardware
+
         for idx, cand_type in enumerate(type_candidates):
+            monitor.event(
+                "provisioning",
+                machine=cand_type,
+                region=cfg.region,
+                **hardware("aws", cand_type, None),
+            )
             try:
                 created = run_cli(
                     build_run_instances_command(
@@ -178,7 +188,11 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 break
             except CloudCliError as exc:
                 last_exc = exc
-                if idx + 1 < len(type_candidates) and is_capacity_error(str(exc), "aws"):
+                if (
+                    idx + 1 < len(type_candidates)
+                    and exc.kind == "capacity"
+                    and is_capacity_error(str(exc), "aws")
+                ):
                     next_type = type_candidates[idx + 1]
                     print(
                         f"+ aws: {cand_type} unavailable (capacity); "
@@ -189,6 +203,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 raise last_exc
         instance_id = _instance_id_from(created)
         state["instance_id"] = instance_id
+        zone = (
+            created["Instances"][0].get("Placement", {}).get("AvailabilityZone")
+            if isinstance(created, dict)
+            else None
+        )
+        monitor.event(allocated=True, zone=zone)
         _wait_running(cfg, instance_id)
         ip = _public_ip(cfg, instance_id)
         # The target is only knowable after the box exists, so the options
@@ -363,6 +383,22 @@ def resolve_ami(cfg, function) -> str:
     return ami
 
 
+def root_volume_gb(cfg, function):
+    from runplz.storage.runtime import function_local_nvme_gb
+
+    nvme_gb = function_local_nvme_gb(function)
+    min_disk = getattr(function, "min_disk", None)
+    if not isinstance(min_disk, (int, float)) or isinstance(min_disk, bool):
+        min_disk = None
+    if cfg.volume_gb:
+        volume_gb = cfg.volume_gb
+    elif min_disk and nvme_gb:
+        volume_gb = math.ceil(float(min_disk) + float(nvme_gb))
+    else:
+        volume_gb = min_disk or nvme_gb
+    return int(volume_gb) if volume_gb else None
+
+
 def build_run_instances_command(
     cfg, function, *, name, instance_type, ami, root_device=None
 ) -> list:
@@ -401,18 +437,7 @@ def build_run_instances_command(
     if cfg.iam_instance_profile:
         cmd += ["--iam-instance-profile", f"Name={cfg.iam_instance_profile}"]
 
-    from runplz.storage.runtime import function_local_nvme_gb
-
-    nvme_gb = function_local_nvme_gb(function)
-    min_disk = getattr(function, "min_disk", None)
-    if not isinstance(min_disk, (int, float)) or isinstance(min_disk, bool):
-        min_disk = None
-    if cfg.volume_gb:
-        volume_gb = cfg.volume_gb
-    elif min_disk and nvme_gb:
-        volume_gb = math.ceil(float(min_disk) + float(nvme_gb))
-    else:
-        volume_gb = min_disk or nvme_gb
+    volume_gb = root_volume_gb(cfg, function)
     # The mapping is what pins DeleteOnTermination, so on_finish="delete"
     # takes the disk rather than leaving a billed EBS volume behind.
     #
@@ -549,6 +574,7 @@ def apply_on_finish(cfg, instance_id, *, name: str) -> None:
             policy=AWS_TEARDOWN_POLICY,
             dry_run=cfg.dry_run,
         )
+        monitor.event(teardown="requested")
 
     apply_teardown(
         on_finish=cfg.on_finish,

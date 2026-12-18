@@ -32,6 +32,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from runplz import monitor
 from runplz.backends import docker
 from runplz.backends.provisioning import RetryPolicy, retry_budget_spent
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
@@ -4046,6 +4047,7 @@ def dispatch_to_target(
             if mode == "docker":
                 bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
 
+        monitor.event("running")
         if mode == "container":
             exit_code = run_container_mode(
                 target=target,
@@ -4126,6 +4128,7 @@ def dispatch_to_target(
         # here races the worker's teardown and can destroy a healthy job on
         # transient transfer failure.
         if not detached_launched:
+            monitor.event("publishing")
             rsync_down(
                 target,
                 host_out,

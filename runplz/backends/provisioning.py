@@ -77,6 +77,29 @@ _NAME_SAFE_RE = re.compile(r"[^a-z0-9-]+")
 class CloudCliError(RuntimeError):
     """A vendor CLI call failed. Carries the stderr that explains why."""
 
+    @property
+    def kind(self) -> str:
+        message = str(self).lower().split("  stderr: ", 1)[-1]
+        if any(
+            token in message for token in ("quota", "vcpulimitexceeded", "instancelimitexceeded")
+        ):
+            return "quota"
+        if any(
+            word in message
+            for word in (
+                "permission",
+                "invalid",
+                "billing",
+                "unauthorized",
+                "forbidden",
+                "constraint",
+            )
+        ):
+            return "validation"
+        if is_capacity_error(message, "gcp") or is_capacity_error(message, "aws"):
+            return "capacity"
+        return "unknown"
+
 
 INSTANCE_PREFIX = "runplz-"
 _SLUG_LIMIT = 18
@@ -273,7 +296,7 @@ def run_with_retries(
                 print(f"+ {label} succeeded on attempt {attempt}", flush=True)
             return last
         err = stderr + stdout
-        if policy.non_retriable(err):
+        if policy.non_retriable(err) or CloudCliError(err).kind == "quota":
             print(
                 f"+ {label} attempt {attempt}/{total} hit a non-retriable "
                 f"error; bailing out rather than burning the retry budget",
@@ -918,12 +941,16 @@ def apply_teardown(
     ``run_action`` receives the on_finish value and does the provider-specific
     work; raising from it is how it reports failure.
     """
+    from runplz import monitor
+
     if on_finish == "leave":
+        monitor.event(teardown="retained")
         print(f"+ on_finish=leave: {target} left running{where}", flush=True)
         return
     try:
         run_action(on_finish)
     except Exception as exc:  # noqa: BLE001 - teardown must never propagate
+        monitor.event(teardown="failed")
         print(
             f"+ warning: on_finish={on_finish} failed for {target}: "
             f"{type(exc).__name__}: {exc}\n"

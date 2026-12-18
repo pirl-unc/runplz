@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.backends.provisioning import (
     CloudCliError,
@@ -156,6 +157,7 @@ def run(
     def provision():
         if not existed:
             _create_instance(instance, cfg=cfg, image=function.image, function=function)
+            monitor.event(allocated=True, machine=cfg.instance_type)
         else:
             # Existing instance — may have been stopped by a previous run's
             # `on_finish="stop"`. Resume it before SSH.
@@ -818,6 +820,7 @@ def _apply_on_finish(*, instance: str, cfg) -> None:
                 f"stderr: {(r.stderr or '').strip()[:500]}"
             )
         _verify_post_action_state(action, instance)
+        monitor.event(teardown="released")
 
     apply_teardown(
         on_finish=cfg.on_finish,

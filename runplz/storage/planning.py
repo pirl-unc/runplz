@@ -227,8 +227,17 @@ class TransferPlan:
     total_known_scratch_bytes: int
     schema_version: int = 1
 
+    @property
+    def bytes_by_mover(self) -> dict[str, int]:
+        totals = {"provider": 0, "worker": 0, "submitter": 0}
+        for item in self.transfers:
+            if not item.blocked and item.bytes_mover in totals:
+                totals[item.bytes_mover] += item.estimated_bytes or 0
+        return totals
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "bytes_by_mover": self.bytes_by_mover,
             "schema_version": self.schema_version,
             "backend": self.backend,
             "function_name": self.function_name,
@@ -253,6 +262,7 @@ class TransferPlan:
         lines = [
             f"Transfer Plan (v{self.schema_version}) — {self.function_name} on "
             f"{self.backend} ({worker_kind} worker)",
+            f"  known bytes by mover: {self.bytes_by_mover}",
             f"  status: {'OK' if self.ok else 'BLOCKED'}",
             (
                 f"  known transfer bytes: {_fmt_bytes(self.total_known_transfer_bytes)}, "
@@ -265,7 +275,7 @@ class TransferPlan:
                 f"  - {t.target_path} [{t.access}] {flag} "
                 f"src={redact_uri(t.source_uri)} mover={t.bytes_mover} "
                 f"size={_fmt_bytes(t.estimated_bytes)} region={t.region or 'unknown'} "
-                f"boundary={t.persistence_boundary}"
+                f"boundary={t.persistence_boundary} locality={t.cost_class}"
             )
             if t.blocked and t.reason:
                 lines.append(f"      reason: {t.reason}")
@@ -319,16 +329,48 @@ def _persistence_boundary_for(ref: StorageRef, *, delivery: str, backend: str) -
     return "durable_store"
 
 
-def _cost_class_for(strategy: str, scope: str, region: Optional[str]) -> str:
-    if strategy == "mount":
-        return "none"
-    if scope in ("submitter_local", "worker_local", "shared_filesystem"):
-        return "local_io"
-    if strategy == "relay":
+def _restriction(ref, region, policy):
+    for key, value, allowed in (
+        ("Scheme", ref.scheme, policy.allowed_schemes),
+        ("Profile", ref.profile, policy.allowed_profiles),
+        ("Region", region, policy.allowed_regions),
+    ):
+        if allowed is not None and value not in allowed:
+            if key == "Region" and not value:
+                return f"Region is unknown while allowed_regions={allowed} requires proof."
+            return f"{key} {value!r} is disallowed by policy ({allowed})."
+    return None
+
+
+def _location(ref, profile):
+    provider = {"s3": "aws", "gs": "gcp", "gcs": "gcp", "r2": "cloudflare", "b2": "b2"}.get(
+        ref.scheme
+    )
+    if not profile:
+        return provider, None, None
+    # A private S3-compatible endpoint need not be hosted on AWS.
+    if (
+        profile.endpoint
+        and provider in ("aws", "gcp")
+        and profile.endpoint != "https://storage.googleapis.com"
+    ):
+        provider = None
+    region = (profile.region or "").lower()
+    return provider, None if region in ("", "auto", "unknown") else region, profile.zone
+
+
+def _locality(source, destination):
+    cloud, region, zone = source
+    other, dest_region, dest_zone = destination
+    if not (cloud and other and region and dest_region):
+        return "unknown"
+    if cloud != other:
         return "cross_provider_egress"
-    if region:
-        return "same_region"
-    return "unknown"
+    if region != dest_region:
+        return "cross_region"
+    if zone and dest_zone:
+        return "same_zone" if zone == dest_zone else "cross_zone"
+    return "same_region"
 
 
 def _plan_single_volume(
@@ -341,6 +383,7 @@ def _plan_single_volume(
     policy: TransferPolicy,
     size_estimates: dict[str, Optional[int]],
     bounded_read_targets: set[str],
+    worker_location: tuple,
 ) -> PlannedTransfer:
     caps = BACKEND_VOLUME_CAPABILITIES[backend]
     if isinstance(raw, str):
@@ -394,11 +437,11 @@ def _plan_single_volume(
             remedy=f"Register storage profile {src.profile!r} before planning/running.",
         )
 
-    region = prof.region.lower() if (prof and prof.region) else None
+    location = _location(src, prof)
+    region = location[1]
     scope = classify_location_scope(src)
-
-    # Check allowed schemes / profiles / regions policy
-    if policy.allowed_schemes is not None and src.scheme not in policy.allowed_schemes:
+    restriction = _restriction(src, region, policy)
+    if restriction:
         return PlannedTransfer(
             target_path=target,
             access=raw.access,
@@ -408,54 +451,15 @@ def _plan_single_volume(
             estimated_bytes=est,
             region=region,
             blocked=True,
-            reason=f"Scheme {src.scheme!r} is disallowed by policy ({policy.allowed_schemes}).",
-            remedy=(
-                "Move input/output to an allowed scheme or update TransferPolicy.allowed_schemes."
-            ),
+            reason=restriction,
+            remedy="Use an approved storage profile, scheme and region.",
         )
-    if policy.allowed_profiles is not None and src.profile not in policy.allowed_profiles:
-        return PlannedTransfer(
-            target_path=target,
-            access=raw.access,
-            strategy="blocked",
-            source_uri=safe_uri,
-            source_profile=src.profile,
-            estimated_bytes=est,
-            region=region,
-            blocked=True,
-            reason=f"Profile {src.profile!r} is disallowed by policy ({policy.allowed_profiles}).",
-            remedy="Use an approved StorageProfile or update TransferPolicy.allowed_profiles.",
-        )
-    if policy.allowed_regions is not None:
-        if region is None:
-            return PlannedTransfer(
-                target_path=target,
-                access=raw.access,
-                strategy="blocked",
-                source_uri=safe_uri,
-                source_profile=src.profile,
-                estimated_bytes=est,
-                region=None,
-                blocked=True,
-                reason=(
-                    f"Region for {safe_uri} is unknown while "
-                    f"allowed_regions={policy.allowed_regions} requires proof."
-                ),
-                remedy="Pin region=... on the StorageProfile so region policy can be verified.",
-            )
-        if region not in policy.allowed_regions:
-            return PlannedTransfer(
-                target_path=target,
-                access=raw.access,
-                strategy="blocked",
-                source_uri=safe_uri,
-                source_profile=src.profile,
-                estimated_bytes=est,
-                region=region,
-                blocked=True,
-                reason=f"Region {region!r} is disallowed by policy ({policy.allowed_regions}).",
-                remedy="Use a replica/profile in an allowed region.",
-            )
+    locality = (
+        "local_io"
+        if scope in ("worker_local", "shared_filesystem")
+        or (scope == "submitter_local" and backend == "local")
+        else _locality(location, worker_location)
+    )
 
     try:
         provider, _ = resolve_provider(src)
@@ -486,7 +490,7 @@ def _plan_single_volume(
             persistence_boundary="durable_store",
             estimated_bytes=est,
             region=region,
-            cost_class=_cost_class_for("range_read", scope, region),
+            cost_class=locality,
         )
 
     native_ok = src.scheme in caps.native_schemes and prov_caps.mount
@@ -593,7 +597,7 @@ def _plan_single_volume(
         persistence_boundary=_persistence_boundary_for(src, delivery=strategy, backend=backend),
         estimated_bytes=0 if strategy == "mount" else est,
         region=region,
-        cost_class=_cost_class_for(strategy, scope, region),
+        cost_class="none" if strategy == "mount" else locality,
     )
 
 
@@ -610,20 +614,27 @@ def _plan_copy_pair(
     est = size_estimates.get(safe_src)
     src_prof, src_err = _lookup_profile_offline(src.profile)
     dst_prof, dst_err = _lookup_profile_offline(dst.profile)
-    if src_err or dst_err:
-        return PlannedTransfer(
-            target_path=f"copy:{safe_src}->{safe_dst}",
-            access="rw",
-            strategy="blocked",
-            source_uri=safe_src,
-            source_profile=src.profile,
-            destination_uri=safe_dst,
-            destination_profile=dst.profile,
-            estimated_bytes=est,
-            blocked=True,
-            reason=src_err or dst_err,
-            remedy="Register missing source/destination storage profile.",
-        )
+    origin, destination = _location(src, src_prof), _location(dst, dst_prof)
+    for side, ref, loc, error in (
+        ("Source", src, origin, src_err),
+        ("Destination", dst, destination, dst_err),
+    ):
+        reason = error or _restriction(ref, loc[1], policy)
+        if reason:
+            return PlannedTransfer(
+                target_path=f"copy:{safe_src}->{safe_dst}",
+                access="rw",
+                strategy="blocked",
+                source_uri=safe_src,
+                source_profile=src.profile,
+                destination_uri=safe_dst,
+                destination_profile=dst.profile,
+                estimated_bytes=est,
+                blocked=True,
+                reason=f"{side}: {reason}",
+                remedy="Use registered, permitted storage endpoints.",
+            )
+    locality = _locality(origin, destination)
     src_prov, _ = resolve_provider(src)
     dst_prov, _ = resolve_provider(dst)
     same_provider = src_prov.name == dst_prov.name and src.scheme == dst.scheme
@@ -641,8 +652,8 @@ def _plan_copy_pair(
             bytes_mover="provider",
             persistence_boundary="durable_store",
             estimated_bytes=est,
-            region=(dst_prof.region.lower() if (dst_prof and dst_prof.region) else None),
-            cost_class="same_region",
+            region=destination[1],
+            cost_class=locality,
         )
 
     # Provider pair has no direct remote_copy capability!
@@ -679,8 +690,8 @@ def _plan_copy_pair(
         bytes_mover="submitter" if backend == "local" else "worker",
         persistence_boundary="durable_store",
         estimated_bytes=est,
-        region=(dst_prof.region.lower() if (dst_prof and dst_prof.region) else None),
-        cost_class="cross_provider_egress",
+        region=destination[1],
+        cost_class=locality,
         fallback_requires_consent=not (policy.allow_fallback_copy or policy.allow_submitter_relay),
     )
 
@@ -692,6 +703,8 @@ def plan_transfers(
     fn_name: str = "function",
     compute_host: Optional[str] = None,
     worker_id: Optional[str] = None,
+    worker_region: Optional[str] = None,
+    worker_zone: Optional[str] = None,
     policy: Optional[TransferPolicy] = None,
     size_estimates: Optional[dict[str, Optional[int]]] = None,
     bounded_read_targets: Optional[set[str]] = None,
@@ -703,6 +716,13 @@ def plan_transfers(
         raise StorageConfigError(f"Unknown backend {backend!r} for transfer planning.")
     pol = policy or TransferPolicy()
     sizes = dict(size_estimates or {})
+    if any(v is not None and (type(v) is not int or v < 0) for v in sizes.values()):
+        raise StorageConfigError("Size estimates must be non-negative integer bytes or None.")
+    location = (
+        backend if backend in ("gcp", "aws", "cloudflare") else None,
+        worker_region.lower() if worker_region else None,
+        worker_zone,
+    )
     bounded = set(bounded_read_targets or ())
 
     planned: list[PlannedTransfer] = []
@@ -719,6 +739,7 @@ def plan_transfers(
             policy=pol,
             size_estimates=sizes,
             bounded_read_targets=bounded,
+            worker_location=location,
         )
         planned.append(entry)
 
@@ -735,6 +756,7 @@ def plan_transfers(
                 policy=pol,
                 size_estimates=sizes,
                 bounded_read_targets=bounded,
+                worker_location=location,
             )
         )
 
@@ -772,7 +794,7 @@ def plan_transfers(
             unknowns.append(f"{t.target_path}: region unknown")
         if t.cost_class == "unknown":
             unknowns.append(f"{t.target_path}: transfer cost unknown")
-        if t.strategy in ("stage", "publish", "relay", "range_read"):
+        if t.strategy in ("stage", "publish", "relay", "range_read", "remote_copy"):
             if t.estimated_bytes is None:
                 unknowns.append(f"{t.target_path}: byte size unknown")
                 unknown_transfer_targets.append(t.target_path)

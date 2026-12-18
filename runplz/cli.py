@@ -55,6 +55,8 @@ def main(argv=None):
         pass
 
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "group":
+        return _group_main(argv_list[1:])
     if argv_list and argv_list[0] == "ps":
         return _ps_main(argv_list[1:])
     if argv_list and argv_list[0] in ("tail", "logs"):
@@ -125,6 +127,8 @@ def main(argv=None):
         action="store_true",
         help="Disable the default log-file capture. See --log-file.",
     )
+    p.add_argument("--group", help="Persist invocation events under a shared run ID")
+    p.add_argument("--stage", help="Stage label for this launch")
     p.add_argument(
         "--worker-lifetime-seconds",
         type=int,
@@ -160,6 +164,8 @@ def main(argv=None):
             build=not args.no_build,
             detach=args.detach,
             worker_lifetime_seconds=args.worker_lifetime_seconds,
+            group_id=args.group,
+            stage=args.stage,
             # The CLI knows the script being run, which beats the module a
             # function happens to be defined in — and hands bind() the answer
             # rather than making it shell out to git a second time.
@@ -792,8 +798,71 @@ def _collect_main(argv):
         return 2
 
 
+def _group_main(argv):
+    import math
+    import tempfile
+    import time
+
+    from runplz import dashboard, monitor
+
+    parser = argparse.ArgumentParser(
+        prog="runplz group", description="Inspect a local group or list known group IDs."
+    )
+    parser.add_argument("group_id", nargs="?")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--watch", type=float, metavar="SECONDS")
+    parser.add_argument("--stale-after", type=float, default=900)
+    parser.add_argument("--html", type=Path, metavar="FILE")
+    opts = parser.parse_args(argv)
+    if opts.watch is not None and (not math.isfinite(opts.watch) or opts.watch < 1):
+        parser.error("--watch must be at least one second")
+    if not opts.group_id:
+        if opts.watch or opts.html:
+            parser.error("Specify a group ID for watch or HTML output")
+        names = monitor.groups()
+        print(json.dumps(names) if opts.json else "\n".join(names))
+        return 0
+    try:
+        while True:
+            result = monitor.group_status(opts.group_id, stale_after=opts.stale_after)
+            if opts.html:
+                page = dashboard.render(result, refresh=opts.watch)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=opts.html.parent, delete=False
+                ) as stream:
+                    stream.write(page)
+                Path(stream.name).replace(opts.html)
+            if opts.json:
+                print(json.dumps(result), flush=True)
+            else:
+                print(
+                    opts.group_id,
+                    result["counts"],
+                    "known published bytes",
+                    result["known_published_bytes"],
+                )
+                for job in result["jobs"]:
+                    print(
+                        job["stage"] or job["function"],
+                        job["backend"],
+                        job.get("shard", "-"),
+                        job["state"],
+                        "attempt",
+                        job["attempt"],
+                        job["invocation_id"],
+                    )
+            if not opts.watch:
+                return 0
+            time.sleep(opts.watch)
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
 def _plan_main(argv):
-    from runplz.storage.planning import TransferPolicy, plan_transfers, preflight_plan
+    from runplz.storage.planning import TransferPolicy
 
     p = argparse.ArgumentParser(
         prog="runplz plan",
@@ -807,8 +876,22 @@ def _plan_main(argv):
     p.add_argument("script", help="Path to a job script defining an App.")
     p.add_argument("--function", dest="fn_name", help="Function name to plan (default: first).")
     p.add_argument("--host", help="Optional compute host name (for ssh/shared mount routing).")
+    p.add_argument("--gpu", help="Use the same GPU override as dispatch.")
     p.add_argument("--worker-lifetime-seconds", type=int)
     p.add_argument("--detach", action="store_true", default=None)
+    p.add_argument(
+        "--duration-seconds",
+        nargs="+",
+        type=float,
+        help="Predicted seconds, optionally a low and high pair.",
+    )
+    p.add_argument("--prices", type=Path, help="Dated JSON rate file")
+    p.add_argument("--sizes", type=Path, help="JSON byte estimates by target")
+    p.add_argument("--quota-snapshot", type=Path)
+    p.add_argument(
+        "--live-quota", action="store_true", help="Read current GCE project and region quota usage"
+    )
+    p.add_argument("--quota-max-age", type=int, default=300)
     p.add_argument("--worker-id", help="Optional worker ID (for shared filesystem root lookup).")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit versioned JSON.")
     p.add_argument("--preflight", action="store_true", help="Run opt-in live/local preflight.")
@@ -830,6 +913,8 @@ def _plan_main(argv):
         print(f"Script not found: {script_path}", file=sys.stderr)
         return 2
     app = _load_app(script_path)
+    if args.gpu is not None:
+        _apply_cli_gpu_override(app, args.gpu, p.error)
     if not app.functions:
         print(f"No @app.function found in {script_path}", file=sys.stderr)
         return 2
@@ -853,34 +938,62 @@ def _plan_main(argv):
         allow_submitter_relay=args.allow_relay,
         allow_fallback_copy=args.allow_fallback_copy,
     )
-    plan = plan_transfers(
-        args.backend,
-        dict(getattr(fn, "volumes", {}) or {}),
-        fn_name=fn.name,
-        compute_host=args.host,
-        worker_id=args.worker_id,
-        policy=policy,
-        outputs=getattr(fn, "outputs", ()),
-    )
-    if args.preflight:
-        plan = preflight_plan(plan, write_probe=args.write_probe)
-    from runplz.backends.provisioning import CloudCliError
+
+    def read(path):
+        return json.loads(path.read_text()) if path else None
 
     try:
-        worker = fn.worker_plan(
-            args.backend, detach=args.detach, worker_lifetime_seconds=args.worker_lifetime_seconds
+        duration = args.duration_seconds
+        report = fn.plan(
+            args.backend,
+            compute_host=args.host,
+            worker_id=args.worker_id,
+            policy=policy,
+            preflight=args.preflight,
+            write_probe=args.write_probe,
+            detach=args.detach,
+            worker_lifetime_seconds=args.worker_lifetime_seconds,
+            duration_seconds=duration[0] if duration and len(duration) == 1 else duration,
+            prices=read(args.prices),
+            size_estimates=read(args.sizes),
+            quota_snapshot=read(args.quota_snapshot),
+            live_quota=args.live_quota,
+            quota_max_age=args.quota_max_age,
         )
-    except (CloudCliError, ValueError) as exc:
-        worker = {"error": str(exc)}
-    ok = plan.ok and "error" not in worker
+    except (ValueError, OSError, TypeError, AttributeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if args.as_json:
-        print(json.dumps({**json.loads(plan.to_json()), "ok": ok, "worker": worker}, indent=2))
+        print(json.dumps(report, indent=2))
     else:
-        print(plan.format_summary())
-        print("Worker plan" if "error" not in worker else "Worker plan BLOCKED")
-        for key, value in worker.items():
+        print(f"Transfer Plan — {fn.name} on {args.backend}  {'OK' if report['ok'] else 'BLOCKED'}")
+        print(
+            "Known transfer bytes",
+            report["bytes_by_mover"],
+            "scratch",
+            report["total_known_scratch_bytes"],
+        )
+        for item in report["transfers"]:
+            print(
+                item["target_path"], item["strategy"], item["cost_class"], item["estimated_bytes"]
+            )
+        for message in report["blocked_reasons"] + report["unknowns"] + report["checks"]:
+            print(message)
+        print("Worker plan")
+        for key, value in report["worker"].items():
             print(f"  {key}: {value}")
-    return 0 if ok else 2
+        for candidate in report["candidates"]:
+            print(
+                candidate["machine"],
+                candidate["zone"],
+                "estimated USD",
+                candidate["estimate"]["total_usd"],
+            )
+            for reason in candidate["estimate"]["unknowns"]:
+                print(" ", reason)
+            if "quota" in candidate:
+                print("  Quota", candidate["quota"])
+    return 0 if report["ok"] else 2
 
 
 def _kill_main(argv, *, prog="kill"):

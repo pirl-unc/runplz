@@ -1,0 +1,341 @@
+"""Small, versioned, local invocation journal. No logs, raw paths or arguments."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+import time
+import uuid
+from collections import Counter
+from contextvars import ContextVar
+from pathlib import Path
+
+__all__ = ["Invocation", "event", "group_status", "groups", "label", "observe", "replay"]
+
+_ACTIVE: ContextVar[Invocation | None] = ContextVar("runplz_invocation", default=None)
+_STATES = {
+    "queued",
+    "provisioning",
+    "running",
+    "publishing",
+    "retrying",
+    "cancelled",
+    "succeeded",
+    "failed",
+    "unknown",
+}
+_TERMINAL = {"failed", "succeeded", "cancelled"}
+_NAMES = (
+    "group_id",
+    "invocation_id",
+    "function",
+    "backend",
+    "stage",
+    "zone",
+    "region",
+    "machine",
+    "gpu",
+)
+_COUNTS = (
+    "shard",
+    "attempt",
+    "gpu_count",
+    "vcpus",
+    "published_bytes",
+    "allocated_at",
+    "released_at",
+    "timestamp",
+    "elapsed_seconds",
+    "cpu_total_seconds",
+    "peak_vram_mb",
+    "max_rss_mb",
+    "started_at",
+)
+_OUTCOMES = {
+    "compute": {"unknown", "succeeded", "failed"},
+    "delivery": {"unknown", "succeeded", "failed", "none"},
+    "teardown": {"unknown", "retained", "released", "failed", "requested"},
+}
+
+
+def label(value):
+    if value is not None and (
+        not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}", value)
+    ):
+        raise ValueError("Use a short group or stage label without spaces or paths")
+    return value
+
+
+def _root():
+    return (
+        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "runplz" / "groups"
+    )
+
+
+def groups():
+    return sorted(f.stem for f in _root().glob("*.jsonl"))
+
+
+def _safe(raw):
+    # Apply the same whitelist when reading untrusted or older events.
+    row = {"schema_version": 1}
+    for key in _NAMES:
+        try:
+            row[key] = label(raw.get(key))
+        except ValueError:
+            row[key] = None
+    for key in _COUNTS:
+        value = raw.get(key)
+        maximum = 253402300799 if key.endswith("_at") or key == "timestamp" else 1e24
+        if type(value) in (int, float) and 0 <= value < maximum and math.isfinite(value):
+            row[key] = value
+    for key, allowed in {**_OUTCOMES, "state": _STATES}.items():
+        value = raw.get(key)
+        row[key] = value if isinstance(value, str) and value in allowed else "unknown"
+    return row
+
+
+def _append(row):
+    if not row.get("group_id"):
+        return
+    path = _root() / (label(row["group_id"]) + ".jsonl")
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(
+            path, os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        try:
+            # A truncated previous append cannot consume the next complete record.
+            size = os.lseek(fd, 0, os.SEEK_END)
+            prefix = ""
+            if size:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    prefix = "\n"
+            os.write(fd, (prefix + json.dumps(row, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"runplz group recording unavailable ({exc.strerror})", file=sys.stderr)
+
+
+def _signature(path):
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
+def _published(path):
+    try:
+        receipt = json.loads(path.read_text())
+        if receipt["schema_version"] != 2 or type(receipt["delivery_ok"]) is not bool:
+            return {}
+        size = sum(
+            f["size"]
+            for d in receipt["destinations"]
+            if d["status"] == "published"
+            for f in d["files"]
+        )
+        return dict(
+            compute=receipt["compute_status"],
+            delivery="succeeded" if receipt["delivery_ok"] else "failed",
+            published_bytes=size,
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+class Invocation:
+    """One logical call, kept across worker replacement and output cleanup."""
+
+    def __init__(self, fn, shard=None):
+        backend = fn.app._backend
+        cfg = fn.app.resolve_config(backend, fn) if backend and fn.app.group_id else None
+        self.identity = dict(
+            group_id=None if getattr(cfg, "dry_run", False) else fn.app.group_id,
+            invocation_id=uuid.uuid4().hex,
+            function=fn.name,
+            stage=fn.stage or fn.app.stage,
+            backend=backend,
+            shard=shard,
+            delivery="unknown" if fn.outputs else "none",
+        )
+        self.attempts = []
+        self.row = {}
+        if self.identity["group_id"]:
+            self.emit("queued", attempt=1)
+
+    def emit(self, state=None, **changes):
+        self.row = _safe(
+            {
+                **self.identity,
+                **self.row,
+                **changes,
+                "state": state or self.row.get("state"),
+                "timestamp": time.time(),
+            }
+        )
+        if changes.get("machine") and state == "provisioning":
+            self.placements.append(self.row)
+        _append(self.row)
+
+    def retry(self, attempt):
+        self.row = {}
+        self.emit("retrying", attempt=attempt)
+
+    def start(self, out, attempt):
+        self.pub = out / ".runplz/publication.json"
+        self.inspect_publication = self.identity["delivery"] != "none"
+        self.signature = _signature(self.pub) if self.inspect_publication else None
+        self.row = {}
+        self.placements = []
+        self.emit("provisioning", attempt=attempt, started_at=time.time())
+        self.token = _ACTIVE.set(self)
+
+    def finish(self, detached, error, metrics):
+        _ACTIVE.reset(self.token)
+        fields = {
+            k: metrics.get(k)
+            for k in ("elapsed_seconds", "peak_vram_mb", "cpu_total_seconds", "max_rss_mb")
+        }
+        if self.inspect_publication and self.signature != _signature(self.pub):
+            fields.update(_published(self.pub))
+        if detached and error is None:
+            result = "running" if self.row.get("state") == "running" else "queued"
+        else:
+            result = (
+                "failed"
+                if error or fields.get("delivery") == "failed" or fields.get("compute") == "failed"
+                else "succeeded"
+            )
+            if not error:
+                fields.setdefault("compute", "succeeded")
+            elif self.row["state"] == "running" and self.row["delivery"] == "none":
+                fields.setdefault("compute", "failed")
+        self.emit(result, **fields)
+        self.attempts.append({**self.row, "placements": self.placements})
+        return {**self.row, "history": self.attempts}
+
+
+def event(state=None, *, allocated=False, **fields):
+    """Backend lifecycle events are scoped to one dispatch thread."""
+    current = _ACTIVE.get()
+    if current:
+        if allocated:
+            fields["allocated_at"] = time.time()
+        if fields.get("teardown") == "released":
+            fields["released_at"] = time.time()
+        current.emit(state, **fields)
+
+
+def observe(
+    out,
+    state=None,
+    *,
+    publication=False,
+    teardown=None,
+    compute=None,
+    delivery=None,
+    published_bytes=None,
+):
+    """Merge subsequent observations from an explicit status or collection command."""
+    try:
+        raw = json.loads((Path(out) / ".runplz/run.json").read_text())["execution"]
+        row = _safe(raw)
+    except (ValueError, OSError, KeyError, AttributeError, TypeError):
+        return
+    if not row["group_id"] or not row["invocation_id"]:
+        return
+    if published_bytes is not None:
+        row["published_bytes"] = published_bytes
+    if compute:
+        row["compute"] = compute
+    if delivery:
+        row["delivery"] = delivery
+    if teardown:
+        row["teardown"] = teardown
+        if teardown == "released":
+            row["released_at"] = time.time()
+    if publication:
+        observed = _published(Path(out) / ".runplz/publication.json")
+        if not observed:
+            return
+        row.update(observed)
+        if row["delivery"] == "failed" or row["compute"] == "failed":
+            state = "failed"
+        elif row["delivery"] == "succeeded" and row["compute"] == "succeeded":
+            state = "succeeded"
+    _append(_safe({**row, "state": state or row["state"], "timestamp": time.time()}))
+
+
+def replay(events, *, stale_after=900, now=None, group_id=None):
+    """Fold by invocation and attempt, ordering by observation time within each."""
+    now = time.time() if now is None else now
+    if not math.isfinite(stale_after) or stale_after <= 0:
+        raise ValueError("stale_after must be positive")
+    indexed = {}
+    for raw in events:
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            continue
+        row = _safe(raw)
+        if not row.get("invocation_id") or not row.get("timestamp") or not row.get("attempt"):
+            continue
+        if group_id and row["group_id"] != group_id:
+            continue
+        attempt = row["attempt"]
+        job = indexed.setdefault((row["group_id"], row["invocation_id"]), {})
+        prev = job.get(attempt)
+        if prev:
+            if prev["timestamp"] > row["timestamp"]:
+                prev, row = row, prev
+            if prev["state"] in _TERMINAL and row["state"] not in _TERMINAL:
+                row.update({k: prev[k] for k in ("state", "compute", "delivery")})
+            if prev["teardown"] == "released":
+                row["teardown"] = "released"
+                row["released_at"] = prev.get("released_at", prev["timestamp"])
+            if "published_bytes" in prev and "published_bytes" not in row:
+                row["published_bytes"] = prev["published_bytes"]
+        job[attempt] = row
+    jobs = []
+    for attempts in indexed.values():
+        history = [attempts[k] for k in sorted(attempts)]
+        job: dict = dict(history[-1], history=history)
+        if job["state"] not in _TERMINAL and now - job["timestamp"] > stale_after:
+            job["state"] = "stale"
+        jobs.append(job)
+    jobs.sort(key=lambda j: (j["history"][0].get("started_at", j["timestamp"]), j["invocation_id"]))
+    active = [j for j in jobs if j["state"] in ("running", "publishing", "provisioning")]
+    return dict(
+        schema_version=1,
+        group_id=group_id,
+        jobs=jobs,
+        counts=dict(Counter(j["state"] for j in jobs)),
+        in_progress=len(active),
+        known_allocated_gpus=sum(
+            j.get("gpu_count", 0)
+            for j in active
+            if j.get("allocated_at") and not j.get("released_at")
+        ),
+        known_published_bytes=sum(a.get("published_bytes", 0) for j in jobs for a in j["history"]),
+    )
+
+
+def group_status(group_id, *, stale_after=900):
+    path = _root() / (label(group_id) + ".jsonl")
+
+    def rows():
+        with path.open("rb") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+    return replay(rows() if path.is_file() else (), group_id=group_id, stale_after=stale_after)

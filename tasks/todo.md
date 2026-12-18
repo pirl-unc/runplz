@@ -112,3 +112,60 @@ The GPU allocation and publication-failure scenarios used offline providers.
 
 Repository-local format and lint checks passed. The full suite passed with
 2,129 tests, seven skips and 95.25% coverage.
+
+## Transfer, placement, quotas and grouped monitoring (v5.5.0)
+
+- [x] #289 Validate both copy endpoints, including unresolved profiles and
+  unknown regions. Classify locality separately from who transfers bytes.
+  Include each known logical copy once in the overall budget and expose
+  provider, worker and submitter totals. Check strict budgets and staging.
+- [x] #291 Build a serializable Function.plan and CLI report on the existing
+  selectors. Carry effective region, zone, hardware, scratch and boot volumes,
+  provisioning model and ordered alternatives. Accept dated, caller-supplied
+  USD rates and duration intervals including separate setup and rounding.
+  Leave unknown prices and durations explicit. Record actual worker events
+  and allocation windows in receipts where the provider confirms them.
+- [x] #301 Evaluate timestamped project and region quotas against the same
+  per-candidate requests. Allow supplied snapshots and explicit GCE reads.
+  Check GPU count, CPU, disk and scratch, pending reservations and freshness.
+  Distinguish headroom from capacity. Return unknown for incomplete evidence.
+  Prevent concurrent callers in one process from reserving the same headroom.
+- [x] #292 Support opt-in run groups across CLI and Python calls. Assign
+  invocation, stage, shard and attempt identity before dispatch. Persist
+  allowlisted event records outside output cleanup, replay on restart, show
+  last observations and distinguish compute, publication and teardown.
+  Provide JSON, watch and a standalone offline timeline. Test concurrent
+  fanout, retries, bad delivery, missing workers, stale data and redaction.
+- [x] Verify generated CLI scripts and mixed CPU/GPU fanout with small offline
+  fixtures, benchmark repeated planning and event replay. Run format, lint,
+  full tests and public API checks. Use PR checks, PyPI hashes and the tag
+  as external release evidence.
+
+### Dashboard design review
+
+Use ink #172c43, water #16699b, teal #117564, amber #945710, brick #b2333a
+and ice #f0f6fa. Avenir Next with system fallbacks for labels and tabular
+figures. Use one aligned time scale with status-colored attempt bars.
+Compare a grid of totals with an integrated job ledger.
+
+    [jobs] [busy] [data]       |    Group             time extent
+    [list of current states]   |    Work     ──── occupied workers
+                               |    stage    ├───┤  retry    bytes
+
+Choose the ledger. Operators can align overlapping attempts with worker
+occupancy, inspect retries and see delivery failures beside compute. Keep
+text left-aligned, numeric columns right-aligned, compress lanes for narrow
+screens and retain text labels, keyboard navigation and no network requests.
+
+### Review of v5.5.0
+
+Format, lint and the full local suite passed with 2,160 tests, seven skips
+and 95.33% coverage. Checked the documented example via Python and CLI.
+The two-zone plan returned both accelerator choices. A 24 GB minimum excluded
+the smaller model. With eight simultaneous two-GPU requests and three free
+GPUs, one reservation succeeded. Checked a generated launch, replay after a
+truncated write, cancellation, failed upload and two browser widths.
+
+For 1,000 synthetic jobs with six observations each, a local replay took
+about 53 ms and HTML generation about 8 ms. These measure driver overhead.
+Quota, provider inventory and workflow timings were not measured live.

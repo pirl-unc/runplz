@@ -410,3 +410,65 @@ def test_planning_additional_branches_shorthand_budgets_and_worker_preflight(tmp
             preflight_plan(p_modal, context="invalid")
     finally:
         storage.unregister_profile("p-allowed")
+
+
+def test_copy_policy_and_locality():
+    gib = 2**30
+    storage.profile("west", "s3", region="us-west-2", zone="a", register=True)
+    storage.profile("east", "s3", region="us-east-1", register=True)
+    storage.profile("bucket", "gs", region="us-central1", register=True)
+    storage.profile("unspecified", "s3", register=True)
+    try:
+        src = storage.ref("s3://example-west/a", profile="west")
+        dst = storage.ref("s3://example-east/b", profile="east")
+
+        def copy(target=dst, size=gib, **kwargs):
+            return plan_transfers(
+                "local",
+                {},
+                copy_pairs=[(src, target)],
+                size_estimates={src.uri: size},
+                policy=TransferPolicy(**kwargs),
+            )
+
+        assert not copy(allowed_regions=("us-west-2",)).ok
+        assert not copy(allowed_profiles=("west",)).ok
+        assert not copy(allowed_profiles=("east",)).ok
+        assert not copy(storage.ref("gs://other/b", profile="bucket"), allowed_schemes=("s3",)).ok
+        assert not copy(storage.ref("s3://other/c"), allowed_regions=("us-west-2",)).ok
+        unlocated = storage.ref("s3://other/c", profile="unspecified")
+        assert not copy(unlocated, allowed_regions=("us-west-2", "us-east-1")).ok
+        assert copy(unlocated).transfers[0].cost_class == "unknown"
+        assert not copy(max_transfer_bytes=gib - 1).ok
+        assert not copy(size=None, max_transfer_bytes=gib).ok
+        plan = copy(allowed_regions=("us-west-2", "us-east-1"))
+        assert plan.ok and plan.total_known_transfer_bytes == gib
+        assert plan.bytes_by_mover == dict(provider=gib, worker=0, submitter=0)
+        assert plan.transfers[0].cost_class == "cross_region"
+        assert plan.transfers[0].strategy == "remote_copy"
+        assert copy(storage.ref("s3://other/b", profile="east")).transfers[0].region == "us-east-1"
+        same = plan_transfers("aws", {}, copy_pairs=[(dst, dst.join("b"))])
+        assert same.transfers[0].cost_class == "same_region"
+
+        def stage(backend, region=None, zone=None):
+            return (
+                plan_transfers(
+                    backend,
+                    {"/x": storage.volume(src, mode="stage")},
+                    worker_region=region,
+                    worker_zone=zone,
+                )
+                .transfers[0]
+                .cost_class
+            )
+
+        assert stage("gcp") == "unknown"
+        assert stage("slurm", "us-west-2") == "unknown"
+        assert stage("gcp", "us-central1") == "cross_provider_egress"
+        assert stage("aws", "us-west-2", "a") == "same_zone"
+        assert stage("aws", "us-west-2", "b") == "cross_zone"
+        with pytest.raises(StorageConfigError):
+            copy(size=-1)
+    finally:
+        for name in ("west", "east", "bucket", "unspecified"):
+            storage.unregister_profile(name)

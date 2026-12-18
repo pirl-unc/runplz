@@ -50,6 +50,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.config import resolve_backend_config
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
@@ -482,6 +483,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     extra_secret_env = {k: v for k, v in secret_env.items() if os.environ.get(k) != v}
     try:
         try:
+            monitor.event("queued" if detached else "running")
             if extra_secret_env:
                 subprocess.run(cmd, check=True, env={**os.environ, **extra_secret_env})
             else:
