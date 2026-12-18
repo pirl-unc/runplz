@@ -192,6 +192,7 @@ def plan_call(
     worker_lifetime_seconds=None,
     preflight=False,
     write_probe=False,
+    reuse=None,
     quota_snapshot=None,
     live_quota=False,
     quota_max_age=300,
@@ -213,13 +214,41 @@ def plan_call(
         duration_seconds = list(map(_number, duration_seconds))
         if len(duration_seconds) != 2 or duration_seconds[0] > duration_seconds[1]:
             raise ValueError("Use an ordered duration range in seconds.")
+    from runplz.backends import registry
+
+    if reuse is None and fn.app.worker_pool:
+        reuse = fn.app.worker_pool.policy
+    if reuse:
+        bound = (
+            fn.app._backend_kwargs.get("worker_lifetime_seconds")
+            if backend == fn.app._backend
+            else None
+        )
+        worker_lifetime_seconds = min(
+            v for v in (worker_lifetime_seconds, bound, reuse.lifetime_seconds) if v is not None
+        )
     try:
+        if reuse and not registry.get(backend).supports_reuse:
+            raise ValueError(f"{backend} does not support scoped worker reuse")
         worker = fn.worker_plan(
             backend, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
         )
+        if reuse:
+            reuse.validate(backend, fn.app.resolve_config(backend, fn), worker["detached"])
+            worker["lifetime"].update(
+                termination_action="STOP",
+                storage="Preserve boot disk on deadline. Local SSD is discarded.",
+            )
     except (ValueError, prov.CloudCliError) as exc:
         worker = {"backend": backend, "error": str(exc)}
+    worker["reuse_supported"] = registry.get(backend).supports_reuse
+    worker["reuse"] = reuse.describe() if reuse else None
     candidates = placements_for(fn, worker)
+    if reuse and "error" not in worker:
+        try:
+            reuse.validate_candidates(fn, candidates)
+        except ValueError as exc:
+            worker["error"] = str(exc)
     first = candidates[0]
     # A function can try many accelerator models per zone. Only the
     # location changes transfer locality. Avoid repeating large manifests.

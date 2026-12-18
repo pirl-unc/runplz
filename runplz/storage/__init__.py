@@ -42,6 +42,7 @@ __all__ = [
     "PublicationReceipt",
     "StorageProfile",
     "ObjectInfo",
+    "RetentionProfile",
     # Typed errors
     "StorageError",
     "StorageConfigError",
@@ -77,6 +78,7 @@ from runplz.storage.registry import (
     register_provider,
     unregister_profile,
 )
+from runplz.storage.retention import RetentionProfile
 from runplz.storage.types import (
     ObjectInfo,
     StorageProfile,
@@ -85,7 +87,7 @@ from runplz.storage.types import (
 )
 
 # Submodules searched lazily by ``__getattr__`` for advanced/plumbing imports so
-# ``dir(storage)`` and ``storage.__all__`` stay focused on the 22 user symbols.
+# ``dir(storage)`` and ``storage.__all__`` stay focused on the user-facing symbols.
 _SUBMODULES = (
     "runplz.storage.types",
     "runplz.storage.registry",

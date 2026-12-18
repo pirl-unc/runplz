@@ -21,11 +21,18 @@ def _size(n):
 
 def _occupancy(attempts, start, span):
     changes = {}
-    for row in attempts:
+    intervals = {}
+    for index, row in enumerate(attempts):
         if "allocated_at" not in row:
             continue
+        key = row.get("worker_id") or index
         a = row["allocated_at"]
         b = row.get("released_at", row["timestamp"])
+        if key in intervals:
+            first, last = intervals[key]
+            a, b = min(a, first), max(b, last)
+        intervals[key] = (a, b)
+    for a, b in intervals.values():
         if b > a:
             changes[a] = changes.get(a, 0) + 1
             changes[b] = changes.get(b, 0) - 1
@@ -51,7 +58,7 @@ def _job(job, start, span):
     for index, a in enumerate(job["history"]):
         status = job["state"] if index == len(job["history"]) - 1 else a["state"]
         left = a.get("started_at", a["timestamp"])
-        width = max(0, a["timestamp"] - left)
+        width = max(0, a.get("completed_at", a["timestamp"]) - left)
         title = f"Attempt {a['attempt']} · {status} · {width:.1f}s"
         bars.append(
             f'<i class="{status}" title="{title}" '
@@ -61,6 +68,10 @@ def _job(job, start, span):
         placement = " / ".join(
             str(s) for s in (a["machine"], a["zone"] or a["region"], a["gpu"]) if s
         )
+        if a.get("worker_reused"):
+            placement += " · reused worker"
+        if "cache_hits" in a and "cache_misses" in a:
+            placement += f" · Cache hits {a['cache_hits']} / {a['cache_hits'] + a['cache_misses']}"
         details.append(f"""<li><b>{title}</b> &nbsp; {_clock(left)} UTC &nbsp;
         {escape(placement) or "Placement unknown"}
         <br>Compute {a["compute"]} &nbsp; Delivery {a["delivery"]} &nbsp; Teardown {a["teardown"]}
@@ -118,7 +129,7 @@ def render(report, *, refresh=None):
     <h1>{group}</h1><div class="counts">{summary}</div>
     <p>{len(jobs)} jobs &nbsp; / &nbsp; {len(rows)} attempts
     &nbsp; / &nbsp; {report["in_progress"]} active
-    &nbsp; / &nbsp; {report["known_allocated_gpus"]} GPUs observed in use
+    &nbsp; / &nbsp; {report["known_allocated_gpus"]} GPUs allocated
     &nbsp; / &nbsp; {_size(report["known_published_bytes"])} published across attempts</p>
     <div class="line overhead"><b>Worker occupancy</b><div class="lane">{graph}</div>
     <b>{f"Peak {peak}" if peak else "Unknown"}</b></div>

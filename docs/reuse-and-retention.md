@@ -1,0 +1,156 @@
+# Reusing workers and expiring handoffs
+
+## Use one worker for compatible calls
+
+Calls normally allocate independently. To reuse a VM, bind an App and put
+the calls in a worker scope. The first supported backend is attached GCE
+with Docker. A scope belongs to one trusted application run. It never
+discovers or borrows an existing VM by name.
+
+```python
+from runplz import App, GcpConfig, Image, storage
+from runplz.workers import WorkerReuse
+
+app = App("batch", gcp_config=GcpConfig(
+    project="example", zone="us-east1-b", boot_disk_gb=100,
+))
+image = Image.from_registry("python:3.12").pip_install("runplz>=5.6")
+
+@app.function(image=image, gpu="L4")
+def summarize():
+    from pathlib import Path
+    return Path("/input/data").stat().st_size
+
+limits = dict(lifetime_seconds=3600, idle_seconds=120, max_concurrency=1)
+plan = summarize.plan("gcp", reuse=WorkerReuse(**limits))
+print(plan["worker"]["reuse_supported"], plan["worker"].get("error"))
+```
+
+For a previously published file, use its exact receipt to prepare the job.
+The following code assumes the driver has loaded a successful `receipt`.
+Run dispatch code in a local entrypoint or under a main guard.
+
+```python
+from runplz.storage.publication import resolve_published_artifact
+
+data = resolve_published_artifact(receipt, "handoff", "data.bin")
+job = summarize.with_options(volumes={
+    "/input/data": storage.volume(data, mode="stage", lifetime="cache")
+})
+app.bind("gcp", group_id="batch-17")
+with app.reuse_workers(**limits) as scope:
+    first = job.remote()
+    second = job.remote()
+    print(scope.outputs)
+```
+
+A lease handles one call at a time. Increase `max_concurrency` to allow
+multiple VMs for independent work. Finish spawned futures inside the scope.
+Closing it releases idle workers, refuses queued requests and retires busy
+workers when their calls return. Avoid rebinding the app during a scope.
+
+- The default `affinity="prefer"` tries compatible idle workers first.
+  Compatibility requires matching effective GCP configuration, ordered
+  hardware and zone candidates, boot and local SSD sizes and lifetime.
+  Requests for smaller or different hardware can allocate separately. The
+  region and zone choices come solely from the call's GCP configuration.
+  A lost VM can be replaced and a committed input staged again.
+- Use `affinity="require"` with one worker if the next task needs that
+  exact machine. Also set `share_scratch=True` to share `RUNPLZ_SCRATCH`
+  at `/scratch` between those calls. Use the same local SSD request
+  throughout the chain. Without a local SSD, scratch uses the boot disk.
+  Lost or expired workers raise `WorkerLost` with the first producer name.
+  Start a fresh scope with a committed input or rerun that producer.
+  Scratch is disposable and must never be the only copy of a required result.
+- Each call has its own container, remote run root and local receipt.
+  Only staged, read-only, SHA-256-pinned files marked `lifetime="cache"`
+  use the worker cache. The worker checks the digest before reusing bytes,
+  then copies them into the container. Budget space for the cache, per-call
+  work and outputs. Use separate scopes for different trust boundaries.
+  The execution receipt includes worker ID, actual placement, reuse and cache
+  counts. Placement estimates assume cold starts. Inspect receipts to see
+  which allocations and transfers were shared.
+
+The idle timer runs on the driver. The effective maximum lifetime also uses
+a GCE STOP deadline starting at VM startup. A shorter bound set at bind time
+wins. Successful scope exit honors `on_finish`. Failure or cancellation
+requests a stop to keep the boot disk recoverable. The same deadline
+protects against launcher loss. Stopped VMs can incur disk charges and
+lose local SSD contents. Inspect the instance and run ID in the receipt,
+recover required files, and explicitly retire the stopped instance when
+safe. A hard deadline can interrupt a long-running call.
+
+## Choose retention by destination
+
+```python
+policy = storage.RetentionProfile("batch", {
+    "handoff": ("gs://example-bucket/work", 3600),
+    "diagnostics": ("gs://example-bucket/logs", 7 * 86400),
+    "report": ("gs://example-bucket/reports", None),
+})
+
+outputs = (
+    policy.output("handoff", include=("data.bin",)),
+    policy.output("diagnostics", include=("logs/**",)),
+    policy.output("report", include=("report.json",)),
+)
+```
+
+Pass `outputs` to the producer's decorator. A root can also be a
+`storage.ref(..., profile="...")` for a named transport profile.
+Supply each root once. Only the chosen destinations are serialized.
+`None` means retain indefinitely. The ordinary `storage.output` default
+is retained. Legacy ephemeral receipts have no expiry authority.
+
+Load the local publication receipt and use a committed file reference as
+above. File references pin the recorded version or generation where
+available and include the SHA-256 digest. An unversioned provider cannot
+restore an overwritten object. Use verified materialization for such files.
+
+## Preview and explicitly clean a released attempt
+
+```python
+from runplz.storage.publication import read_publication_receipt
+
+receipt = read_publication_receipt("out/.runplz/publication.json")
+data = resolve_published_artifact(receipt, "handoff", "data.bin")
+# While a consumer can still retry, keep its input live.
+print(policy.preview(receipt, live_refs=[data], holds=["diagnostics"]))
+
+# Persist this timestamp when the last consumer releases the input.
+# Reuse that saved timestamp on later cleanup passes.
+def expire(released_at, active_references, holds):
+    opts = dict(released_at=released_at, live_refs=active_references, holds=holds)
+    preview = policy.preview(receipt, **opts)
+    print(preview["eligible_bytes"], preview["destinations"])
+    if preview["eligible_bytes"]:
+        return policy.cleanup(receipt, confirm=True, **opts)
+```
+
+The application owns consumer state, including retries, references shared
+by other runs and administrative holds. Serialize cleanup with admission of
+new consumers. Supply a trusted local receipt and profile. Pass the last
+release time or `terminal_at` in Unix seconds. The grace interval starts
+at the latest supplied timestamp or publication, whichever is later.
+A live reference or hold on a run ID, destination name, prefix or file
+protects the entire destination. No timer deletes data automatically.
+
+Preview uses local declarations only. Cleanup re-evaluates policy using
+the current clock, checks the live completion manifest and compares the
+entire file inventory to the receipt. It skips failed delivery, unsuccessful
+compute, ambiguous paths, retained data, unknown versions and reconstructed
+or shared outputs. Each delete targets an exact committed identity. A
+replacement can block cleanup without losing the replacement. Interrupted
+cleanup can be repeated. The completion marker is removed last. Inspect
+per-destination status for skipped, incomplete or already absent objects.
+
+Automatic eligibility requires an adapter that enforces conditional deletion.
+[Cloud Storage generation matching](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete)
+and [version-specific S3 deletion](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+are supported on standard endpoints. Custom endpoints, unversioned S3,
+local files and unsupported providers are skipped. Cleanup never lists or
+recursively removes a prefix. Deleted bytes count accepted payload deletes.
+Soft delete, retention locks, lifecycle rules and noncurrent versions can
+delay or prevent reclamation. Deleting a current S3 version can expose an
+older version. Configure bucket policy separately and ensure it cannot
+expire live inputs or diagnostic copies earlier than intended.

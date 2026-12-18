@@ -93,6 +93,17 @@ class FakeStorageProvider(StorageProvider):
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         return self._caps
 
+    def supports_version_delete(self, profile=None):
+        return self._caps.versioning
+
+    def delete_version(self, ref, *, profile=None):
+        if not self.supports_version_delete(profile) or not ref.version:
+            raise StorageUnsupportedError("An immutable version is required")
+        with self._lock:
+            self._maybe_fail("delete")
+            self.stat(ref, profile=profile)
+            del self._objects[self._key(ref, profile)]
+
     def _namespace(self, ref: StorageRef, profile: Optional[StorageProfile]) -> str:
         if profile is not None:
             return f"profile:{profile.name}"

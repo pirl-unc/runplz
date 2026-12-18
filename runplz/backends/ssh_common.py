@@ -3979,7 +3979,9 @@ def dispatch_to_target(
 
     # Pre-built images (and minimal cloud images) need not ship rsync.
     ensure_remote_rsync(target, ssh_opts=ssh_opts)
-    rsync_up(repo, target, outputs_dir=outputs_dir, remote_run=remote_run, ssh_opts=ssh_opts)
+    lease = (manifest_extra or {}).get("worker")
+    exclude_out = app._backend_kwargs["outputs_dir"] if lease else outputs_dir
+    rsync_up(repo, target, outputs_dir=exclude_out, remote_run=remote_run, ssh_opts=ssh_opts)
 
     container_name: Optional[str] = None
     exit_code: Optional[int] = None
@@ -4044,8 +4046,18 @@ def dispatch_to_target(
             scratch_host_dir = prepare_local_nvme_scratch(
                 target, remote_run=remote_run, ssh_opts=ssh_opts
             )
-            if mode == "docker":
-                bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
+        if lease:
+            root = f"{scratch_host_dir or '/var/tmp'}/runplz-{lease['id']}"
+            if any(v.lifetime == "cache" for v in staged_volumes):
+                bind_mounts.append(f"{root}/cache:/runplz-cache:rw")
+                function = function.with_options(
+                    env={**function.env, "RUNPLZ_INPUT_CACHE": "/runplz-cache"}
+                )
+            if lease["shared"] or scratch_host_dir:
+                directory = "shared" if lease["shared"] else remote_run.run_id
+                scratch_host_dir = f"{root}/{directory}"
+        if scratch_host_dir and mode == "docker":
+            bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
 
         monitor.event("running")
         if mode == "container":

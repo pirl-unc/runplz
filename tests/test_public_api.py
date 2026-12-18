@@ -28,6 +28,8 @@ PUBLIC_MODULES = (
         "runplz.errors",
         "runplz.metrics",
         "runplz.planning",
+        "runplz.workers",
+        "runplz.storage.retention",
         "runplz.quota",
         "runplz.monitor",
         "runplz.dashboard",

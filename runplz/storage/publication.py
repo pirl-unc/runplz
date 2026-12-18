@@ -88,6 +88,8 @@ class OutputDestination:
     conflict_policy: str = "fail"
     isolate_runs: bool = True
     volume_id: Optional[str] = None
+    retention_profile: Optional[str] = None
+    grace_seconds: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -101,6 +103,17 @@ class OutputDestination:
             raise StorageConfigError(
                 f"OutputDestination.conflict_policy must be one of {_VALID_CONFLICTS}; "
                 f"got {self.conflict_policy!r}."
+            )
+        if self.grace_seconds is not None and (
+            not self.retention_profile
+            or type(self.grace_seconds) is not int
+            or self.grace_seconds < 0
+            or self.retention != "ephemeral"
+            or not self.isolate_runs
+            or self.conflict_policy == "overwrite"
+        ):
+            raise StorageConfigError(
+                "Expiry requires isolated ephemeral output and a nonnegative grace period."
             )
         # Validate filter eagerly
         _ = self.selection_filter
@@ -127,6 +140,8 @@ class OutputDestination:
             "collection_profile": self.collection_profile,
             "required": self.required,
             "retention": self.retention,
+            "retention_profile": self.retention_profile,
+            "grace_seconds": self.grace_seconds,
             "conflict_policy": self.conflict_policy,
             "isolate_runs": self.isolate_runs,
             "volume_id": self.volume_id,
@@ -142,6 +157,8 @@ class OutputDestination:
             collection_profile=data.get("collection_profile"),
             required=bool(data.get("required", True)),
             retention=str(data.get("retention", "retain")),
+            retention_profile=data.get("retention_profile"),
+            grace_seconds=data.get("grace_seconds"),
             conflict_policy=str(data.get("conflict_policy", "fail")),
             isolate_runs=bool(data.get("isolate_runs", True)),
             volume_id=data.get("volume_id"),
@@ -204,6 +221,11 @@ class DestinationStatus:
     bytes_skipped: int = 0
     error: Optional[str] = None
     retry_requires_original_worker: bool = False
+    retention_profile: Optional[str] = None
+    grace_seconds: Optional[int] = None
+    manifest_version: Optional[str] = None
+    manifest_sha256: Optional[str] = None
+    exclusive: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +233,8 @@ class DestinationStatus:
             "status": self.status,
             "required": self.required,
             "retention": self.retention,
+            "retention_profile": self.retention_profile,
+            "grace_seconds": self.grace_seconds,
             "target_uri": redact_uri(self.target_uri),
             "target_profile": self.target_profile,
             "manifest_uri": redact_uri(self.manifest_uri) if self.manifest_uri else None,
@@ -220,6 +244,9 @@ class DestinationStatus:
             "bytes_skipped": self.bytes_skipped,
             "error": self.error,
             "retry_requires_original_worker": self.retry_requires_original_worker,
+            "manifest_version": self.manifest_version,
+            "manifest_sha256": self.manifest_sha256,
+            "exclusive": self.exclusive,
         }
 
     @classmethod
@@ -229,6 +256,8 @@ class DestinationStatus:
             status=str(data["status"]),
             required=bool(data.get("required", True)),
             retention=str(data.get("retention", "retain")),
+            retention_profile=data.get("retention_profile"),
+            grace_seconds=data.get("grace_seconds"),
             target_uri=str(data["target_uri"]),
             target_profile=data.get("target_profile"),
             manifest_uri=data.get("manifest_uri"),
@@ -238,6 +267,9 @@ class DestinationStatus:
             bytes_skipped=int(data.get("bytes_skipped", 0)),
             error=data.get("error"),
             retry_requires_original_worker=bool(data.get("retry_requires_original_worker", False)),
+            manifest_version=data.get("manifest_version"),
+            manifest_sha256=data.get("manifest_sha256"),
+            exclusive=data.get("exclusive") is True,
         )
 
 
@@ -469,6 +501,36 @@ def _publish_single_file(
     )
 
 
+def _commit_manifest(dest, payload, ref, provider, profile):
+    # A verified preexisting object may belong to somebody else. A resumed
+    # or reconstructed publication never grants new deletion authority.
+    owned = (
+        dest.grace_seconds is not None
+        and dest.conflict_policy == "fail"
+        and "rebuilt_from" not in payload
+    )
+    if dest.retention_profile:
+        payload.update(
+            exclusive=owned,
+            retention=dest.retention,
+            retention_profile=dest.retention_profile,
+            grace_seconds=dest.grace_seconds,
+            isolated=dest.isolate_runs,
+        )
+    data = json.dumps(payload, indent=2).encode("utf-8")
+    exclusive = dest.grace_seconds is not None
+    info = provider.put(
+        ref, data, overwrite=not exclusive, if_none_match=exclusive, profile=profile
+    )
+    return dict(
+        exclusive=owned,
+        manifest_version=info.version,
+        manifest_sha256=compute_sha256_bytes(data),
+        retention_profile=dest.retention_profile,
+        grace_seconds=dest.grace_seconds,
+    )
+
+
 def _publish_one_destination(
     dest: OutputDestination,
     files: Sequence[tuple[str, Path]],
@@ -571,13 +633,9 @@ def _publish_one_destination(
             "total_bytes": sum(f.size for f in published_files),
             "files": [f.to_dict() for f in published_files],
         }
-        provider.put(
-            manifest_ref,
-            json.dumps(manifest_payload, indent=2).encode("utf-8"),
-            overwrite=True,
-            profile=profile,
-        )
+        commit = _commit_manifest(dest, manifest_payload, manifest_ref, provider, profile)
         return DestinationStatus(
+            **commit,
             name=dest.name,
             status="published",
             required=dest.required,
@@ -823,7 +881,12 @@ def _rebuild_destination_from_durable(
                 )
                 continue
 
-            src_ref = parse_ref(src_file.uri, profile=src_file.profile, digest=src_file.sha256)
+            src_ref = parse_ref(
+                src_file.uri,
+                profile=src_file.profile,
+                digest=src_file.sha256,
+                version=src_file.version,
+            )
             src_provider, src_profile = resolve_provider(src_ref)
             same_prov = src_provider.name == dst_provider.name and src_ref.scheme == obj_ref.scheme
             if same_prov and dst_provider.capabilities(dst_profile).remote_copy:
@@ -880,13 +943,9 @@ def _rebuild_destination_from_durable(
             "total_bytes": sum(f.size for f in published),
             "files": [f.to_dict() for f in published],
         }
-        dst_provider.put(
-            manifest_ref,
-            json.dumps(manifest_payload, indent=2).encode("utf-8"),
-            overwrite=True,
-            profile=dst_profile,
-        )
+        commit = _commit_manifest(dest, manifest_payload, manifest_ref, dst_provider, dst_profile)
         return DestinationStatus(
+            **commit,
             name=dest.name,
             status="published",
             required=dest.required,
@@ -934,8 +993,10 @@ def resolve_published_artifact(
         return parse_ref(dest.target_uri, profile=dest.target_profile, kind="prefix")
     norm = rel_path.lstrip("/")
     for f in dest.files:
-        if f.path == norm:
-            return parse_ref(f.uri, profile=f.profile, kind="file", digest=f.sha256)
+        if f.path == norm and f.verified:
+            return parse_ref(
+                f.uri, profile=f.profile, kind="file", digest=f.sha256, version=f.version
+            )
     raise StorageNotFoundError(
         f"Artifact {norm!r} not found in published destination {destination_name!r}."
     )

@@ -1,0 +1,299 @@
+"""Exercise real allocation, dispatch and staging paths with an offline VM."""
+
+import json
+import threading
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from runplz import App, GcpConfig, Image, Retries, dashboard, monitor, storage, workers
+from runplz.backends import gcp
+from runplz.backends import ssh_common as ssh
+from runplz.storage.types import compute_sha256_bytes
+from runplz.storage.volumes import stage_into_container_paths
+from runplz.workers import WorkerLost, WorkerReuse
+
+
+@pytest.fixture
+def vm(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App("reuse", gcp_config=GcpConfig(project="fake", zone="us-east1-b", boot_disk_gb=40))
+    data = b"payload"
+    src = storage.ref("memory://reuse/data")
+    src.put(data)
+    src = storage.ref(src, digest=compute_sha256_bytes(data))
+
+    @app.function(
+        image=Image.from_registry("python"),
+        gpu="L4",
+        volumes={"/input": storage.volume(src, mode="stage", lifetime="cache")},
+    )
+    def producer():
+        pass
+
+    producer.module_file = str(tmp_path / "job.py")
+    app.bind("gcp", group_id="tests", repo_root=tmp_path)
+    state = SimpleNamespace(
+        app=app,
+        fn=producer,
+        creates=[],
+        calls=[],
+        deletes=[],
+        stops=[],
+        status="RUNNING",
+        fail=None,
+        now=100,
+    )
+    monkeypatch.setattr(workers, "time", SimpleNamespace(monotonic=lambda: state.now))
+
+    def cloud(cmd, **kwargs):
+        verb = cmd[3]
+        if verb == "create":
+            state.creates.append(cmd)
+            state.status = "RUNNING"
+        elif verb == "describe":
+            launch = next(x for x in state.creates[-1] if x.startswith("--labels=")).split(
+                "runplz-launch="
+            )[1]
+            return dict(
+                name=cmd[4],
+                id=str(len(state.creates)),
+                labels={"runplz": "1", "runplz-launch": launch},
+            )
+        elif verb == "stop":
+            state.stops.append(cmd)
+        elif verb == "delete":
+            state.deletes.append(cmd)
+        else:
+            pytest.fail(cmd)
+
+    def check(meta):
+        if state.status == "foreign":
+            raise RuntimeError("identity changed")
+        return state.status
+
+    def start(**kw):
+        state.calls.append(kw)
+        if state.fail:
+            raise state.fail
+        out = tmp_path / "remote" / kw["remote_run"].run_id
+        out.mkdir(parents=True)
+        counts = dict(hits=0, misses=0)
+        for v in kw["staged_volumes"]:
+            stage_into_container_paths(
+                [replace(v, target=str(out / "input"))],
+                cache_dir=tmp_path / kw["target"],
+                counts=counts,
+            )
+            assert (out / "input").read_bytes() == data
+            (out / "input").write_bytes(b"isolated")
+        (out / "counts").write_text(json.dumps(counts))
+
+    def collect(target, local_out, *, remote_run, **kw):
+        meta = local_out / ".runplz"
+        meta.mkdir(parents=True, exist_ok=True)
+        (meta / "run.json").write_text(json.dumps(dict(run_id=remote_run.run_id)))
+        if not state.fail:
+            (meta / "cache.json").write_text(
+                (tmp_path / "remote" / remote_run.run_id / "counts").read_text()
+            )
+        if kw["metadata_only"]:
+            (meta / "publication.json").write_text(
+                json.dumps(
+                    dict(
+                        schema_version=2,
+                        run_id=remote_run.run_id,
+                        attempt_id="1",
+                        compute_status="succeeded",
+                        delivery_ok=False,
+                        destinations=[
+                            dict(
+                                name="default",
+                                required=True,
+                                status="failed",
+                                retention="retain",
+                                target_uri="gs://out/x",
+                            )
+                        ],
+                    )
+                )
+            )
+
+    monkeypatch.setattr(gcp, "run_cli", cloud)
+    monkeypatch.setattr(gcp, "instance_state", check)
+    monkeypatch.setattr(gcp, "_config_ssh", Mock())
+    for name in (
+        "wait_until_ssh_reachable",
+        "prepare_remote_run",
+        "ensure_remote_rsync",
+        "rsync_up",
+        "ensure_docker",
+        "build_image",
+        "ssh_capture",
+        "fetch_failure_tail",
+    ):
+        monkeypatch.setattr(ssh, name, Mock(return_value=None))
+    monkeypatch.setattr(ssh, "remote_has_nvidia", Mock(return_value=True))
+    monkeypatch.setattr(ssh, "stream_and_wait", Mock(return_value=0))
+    monkeypatch.setattr(ssh, "run_container_detached", start)
+    monkeypatch.setattr(ssh, "rsync_down", collect)
+    return state
+
+
+LIMITS = dict(lifetime_seconds=300, idle_seconds=30)
+
+
+def test_scoped_calls_and_cache(vm):
+    with vm.app.reuse_workers(**LIMITS, affinity="require", share_scratch=True) as pool:
+        assert vm.fn.plan()["worker"]["lifetime"]["termination_action"] == "STOP"
+        vm.fn.remote()
+        vm.fn.remote()
+        assert len(vm.creates) == 1 and not vm.deletes
+        assert "--max-run-duration=300s" in vm.creates[0]
+        assert "--instance-termination-action=STOP" in vm.creates[0]
+        first, second = vm.calls
+        assert first["bind_mounts"] == second["bind_mounts"]
+        assert first["scratch_path"] == "/scratch"
+        assert first["container_name"] != second["container_name"]
+        assert len(set(pool.outputs)) == 2
+        receipts = [json.loads((d / ".runplz/run.json").read_text()) for d in pool.outputs]
+        assert receipts[0]["run_id"] != receipts[1]["run_id"]
+        a, b = [r["execution"] for r in receipts]
+        assert a["worker_id"] == b["worker_id"]
+        report = monitor.group_status("tests")
+        assert report["known_allocated_gpus"] == 1
+        page = dashboard.render(report)
+        assert "Peak 1" in page and "Cache hits 1 / 1" in page
+        with pytest.raises(ValueError, match="rebind"):
+            vm.app.bind("local")
+        assert a["cache_misses"] == b["cache_hits"] == 1
+        assert b["worker_reused"] == 1 and a["worker_reused"] == 0
+        with pytest.raises(ValueError, match="Incompatible"):
+            vm.fn.with_options(gpu="T4").remote()
+        with pytest.raises(ValueError, match="nested"):
+            with vm.app.reuse_workers(**LIMITS):
+                pass
+    assert len(vm.deletes) == 1
+    assert monitor.group_status("tests")["known_allocated_gpus"] == 0
+    assert monitor.group_status("tests")["jobs"][0]["teardown"] == "released"
+    with vm.app.reuse_workers(**LIMITS):
+        vm.fn.remote()
+    assert len(vm.creates) == 2
+    assert vm.calls[-1]["bind_mounts"] != first["bind_mounts"]
+    assert vm.calls[-1]["scratch_path"] is None
+
+
+def test_replacement_and_idle(vm):
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        vm.fn.remote()
+        vm.status = "DELETED"
+        vm.fn.remote()
+        assert len(vm.creates) == 2 and not vm.deletes
+        assert json.loads((pool.outputs[-1] / ".runplz/cache.json").read_text())["misses"] == 1
+        vm.fn.with_options(gpu="T4").remote()
+        assert len(vm.deletes) == 1 and len(vm.creates) == 3
+        vm.now += 31
+        vm.fn.with_options(gpu="T4").remote()
+        assert len(vm.creates) == 4
+        vm.now += 310
+        pool.expire_idle()
+        assert len(vm.deletes) == 3  # first VM disappeared independently
+    with pytest.raises(WorkerLost):
+        with pool.lease("key", "x", lambda meta: True):
+            pass
+
+
+def test_require_and_ownership(vm):
+    with vm.app.reuse_workers(**LIMITS, affinity="require"):
+        vm.fn.remote()
+        vm.status = "DELETED"
+        with pytest.raises(WorkerLost, match="producer"):
+            vm.fn.remote(retries=2)
+    assert len(vm.creates) == 1 and not vm.deletes
+    with vm.app.reuse_workers(**LIMITS):
+        vm.fn.remote()
+        vm.status = "foreign"
+        with pytest.raises(RuntimeError, match="identity"):
+            vm.fn.remote()
+    assert not vm.deletes and not vm.stops
+
+
+def test_failed_output_and_interrupt_stop(vm):
+    with vm.app.reuse_workers(**LIMITS):
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            vm.fn.with_options(outputs=storage.output("gs://out/x")).remote()
+        vm.fail = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            vm.fn.remote()
+    assert len(vm.stops) == 2 and not vm.deletes
+
+
+def test_limits_and_plans(vm):
+    for kw in [
+        dict(max_concurrency=0),
+        dict(idle_seconds=400),
+        dict(share_scratch=True),
+        dict(affinity="other"),
+        dict(affinity="require", max_concurrency=2),
+    ]:
+        with pytest.raises(ValueError):
+            WorkerReuse(**{**LIMITS, **kw})
+    policy = WorkerReuse(**LIMITS)
+    assert not vm.fn.plan("aws", reuse=policy)["ok"]
+    assert not vm.fn.plan("gcp", reuse=policy, detach=True)["ok"]
+    assert not vm.fn.with_options(min_disk=90).plan(reuse=policy)["ok"]
+    assert not vm.fn.with_options(backend_config={"gcp": {"machine_type": "n2-standard-2"}}).plan(
+        reuse=policy
+    )["ok"]
+    assert not vm.fn.with_options(backend_config={"gcp": {"use_docker": False}}).plan(reuse=policy)[
+        "ok"
+    ]
+    assert not vm.creates
+
+
+def test_concurrency(vm):
+    barrier = threading.Barrier(2)
+    with vm.app.reuse_workers(**LIMITS, max_concurrency=2) as pool:
+
+        def work():
+            with pool.lease(1, "job", lambda meta: True) as w:
+                w.connection = ("test", None)
+                barrier.wait(timeout=5)
+                return w.id
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            assert len(set(f.result() for f in [executor.submit(work) for _ in range(4)])) == 2
+
+
+def test_queued_retries_preserve_failed_receipts(vm, monkeypatch):
+    real = ssh.run_container_detached
+
+    def start(**kw):
+        if len(vm.calls) % 2 == 0:
+            vm.fail = RuntimeError("worker failure")
+        else:
+            vm.fail = None
+        real(**kw)
+
+    monkeypatch.setattr(ssh, "run_container_detached", start)
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        retry = Retries(1, delay=0)
+        vm.fn.spawn(retries=retry).get()
+        vm.fn.map([1], retries=retry)
+        assert len(set(pool.outputs)) == 4
+        assert all((path / ".runplz/run.json").is_file() for path in pool.outputs)
+        assert len(vm.stops) == 2
+
+
+def test_health_unknown_and_deadline(vm):
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        vm.fn.remote()
+        pool.expire_idle()
+        vm.status = "UNKNOWN"
+        with pytest.raises(WorkerLost, match="uncertain"):
+            vm.fn.remote(retries=2)
+    assert len(vm.creates) == 1 and not vm.deletes

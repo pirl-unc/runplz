@@ -732,6 +732,13 @@ class StorageProvider(ABC):
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         """Return the capabilities supported by this provider (and profile)."""
 
+    def supports_version_delete(self, profile=None) -> bool:
+        """Only providers enforcing immutable identity during deletion can opt in."""
+        return False
+
+    def delete_version(self, ref: StorageRef, *, profile=None) -> None:
+        raise StorageUnsupportedError(f"{self.name} cannot delete an exact object version")
+
     @abstractmethod
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
         """Return metadata for ``ref`` or raise :class:`StorageNotFoundError`."""
