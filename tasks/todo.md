@@ -289,3 +289,16 @@ Three loopback trials with 96 MiB synthetic objects and a 2 ms delay per
 256 KiB per stream gave median times of 1.2213 s to 0.4457 s for one object
 and 1.2180 s to 0.4744 s for two simultaneous objects. The billed 60 GiB
 same-region comparison remains unmeasured.
+
+### CI follow-up for #313
+
+- [x] Keep the group journal tail inspection and the entire record append
+  under one file lock. Finish short writes before releasing the lock. Keep
+  existing damaged-tail recovery and best-effort monitoring on IO failure.
+- [x] Force concurrent short writes, verify every record is whole, repeat
+  the original failing case, rerun format, lint, full suite and CI.
+
+Review for #313. The short-write reproducer failed before the fix and passed
+afterwards. Repeated the original concurrent scenario 40 times and checked
+2,400 distinct records from eight local processes. Format and lint passed.
+The full suite passed 2,238 tests, skipped seven and reached 95.48% coverage.

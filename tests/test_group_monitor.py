@@ -324,3 +324,31 @@ def main():
             rows = monitor.group_status("follow")["jobs"]
             assert (rows[0]["state"] if rows else None) == expected
         assert rows[0]["delivery"] == "failed"
+
+
+def test_concurrent_short_writes_keep_complete_json_lines(state, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    app = App("writers")
+
+    @app.function(image=Image.from_registry("python"))
+    def work():
+        pass
+
+    app.bind("local", group_id="writers", repo_root=tmp_path)
+    write = os.write
+
+    def short_write(fd, data):
+        # Force an incomplete tail to be visible during each append.
+        written = write(fd, data[:73])
+        time.sleep(0.0001)
+        return written
+
+    monkeypatch.setattr(os, "write", short_write)
+    with ThreadPoolExecutor(6) as pool:
+        invocations = list(pool.map(lambda _: monitor.Invocation(work), range(24)))
+    records = [json.loads(s) for s in (state / "writers.jsonl").read_text().splitlines()]
+    assert len(records) == len(invocations)
+    assert {row["invocation_id"] for row in records} == {
+        call.identity["invocation_id"] for call in invocations
+    }

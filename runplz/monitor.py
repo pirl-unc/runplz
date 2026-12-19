@@ -127,6 +127,17 @@ def _append(row):
             path, os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600
         )
         try:
+            # An in-progress append can look like a damaged tail. Serialize
+            # inspection and all writes on this journal until close(fd).
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
             # A truncated previous append cannot consume the next complete record.
             size = os.lseek(fd, 0, os.SEEK_END)
             prefix = ""
@@ -134,7 +145,12 @@ def _append(row):
                 os.lseek(fd, size - 1, os.SEEK_SET)
                 if os.read(fd, 1) != b"\n":
                     prefix = "\n"
-            os.write(fd, (prefix + json.dumps(row, separators=(",", ":")) + "\n").encode())
+            record = (prefix + json.dumps(row, separators=(",", ":")) + "\n").encode()
+            while record:
+                written = os.write(fd, record)
+                if not written:
+                    raise OSError("Journal write made no progress")
+                record = record[written:]
         finally:
             os.close(fd)
     except OSError as exc:
