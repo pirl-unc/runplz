@@ -117,6 +117,7 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
         if cfg is None:
             plan["placement"] = "unknown (missing configuration)"
         elif backend == "gcp":
+            plan["capacity_wait_seconds"] = cfg.capacity_wait_seconds
             if detached:
                 gcp.validate_detached_outputs(cfg, function)
             plan["placement"] = [

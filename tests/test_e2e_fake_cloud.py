@@ -112,12 +112,8 @@ def test_gcp_on_finish_modes(tmp_path, sandbox_bin, on_finish, expected, forbidd
     assert not fake_cloud.calls_matching(log, forbidden)
 
 
-def test_gcp_retries_a_transient_create_failure(tmp_path, sandbox_bin):
-    """The retry table is strings matched against real stderr, not a mock.
-
-    An earlier version of these tables was written from memory and matched
-    nothing gcloud actually prints.
-    """
+def test_gcp_reconciles_a_transient_create_failure(tmp_path, sandbox_bin):
+    """A lost create response is ambiguous even with one placement."""
     log = fake_cloud.install(
         sandbox_bin,
         name="gcloud",
@@ -129,8 +125,9 @@ def test_gcp_retries_a_transient_create_failure(tmp_path, sandbox_bin):
     _run_until_dispatch_fails(gcp, app, fn)
 
     creates = fake_cloud.calls_matching(log, "create")
-    assert len(creates) >= 2, f"transient failure was not retried: {creates}"
-    assert fake_cloud.calls_matching(log, "delete"), "a retried create still needs teardown"
+    assert len(creates) == 1
+    assert fake_cloud.calls_matching(log, "describe")
+    assert not fake_cloud.calls_matching(log, "delete")
 
 
 @pytest.mark.parametrize("detach", [False, True])

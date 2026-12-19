@@ -224,6 +224,17 @@ class Reservations:
                 result["reservation"] = token
             return result
 
+    def release_if_unallocated(self, token, future) -> bool:
+        """Release a claim only for a finished call known to have started no worker."""
+        from runplz.backends.provisioning import CapacityExhausted
+
+        if not future.done() or future.attempts > 1:
+            return False
+        if not future.cancelled() and not isinstance(future.exception(), CapacityExhausted):
+            return False
+        self.release(token)
+        return True
+
     def release(self, token):
         """Release once cancelled or observed in a fresh quota snapshot."""
         with self._transaction() as db:

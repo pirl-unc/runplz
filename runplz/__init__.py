@@ -43,6 +43,7 @@ from runplz.app import (
     ShardResult,
     gather,
 )
+from runplz.backends.provisioning import CapacityExhausted
 from runplz.config import (
     AwsConfig,
     BrevConfig,
@@ -70,6 +71,7 @@ __all__ = [
     "MapError",
     "RemoteFuture",
     "GatherError",
+    "CapacityExhausted",
     "gather",
     "JobFailureError",
     "OutOfMemoryError",

@@ -237,3 +237,27 @@ Review complete. One of four independent processes acquired the final GPU alloca
 After integrating v5.6.0, format and lint passed. The full suite reached
 95.47% coverage with 2,173 passes and 21 skips. A downstream four-container
 Docker workload verified all six transferred files and their contents.
+
+## GCE capacity waits (#309, v5.8.0)
+
+- [x] Add a zero-default GcpConfig.capacity_wait_seconds budget to offline
+  planning and provisioning. Revisit only the original ordered placements
+  after a complete confirmed stockout. Bound jittered backoff with a monotonic
+  deadline. Preserve GPU, region, spot and lifetime restrictions.
+- [x] Return a typed no-worker failure across remote, spawn and map. Keep
+  ambiguous mutations single-shot, verify launch ownership before dispatch,
+  and prevent the outer retry loop from repeating a failed allocation.
+- [x] Allow cancellation only during a safe wait. Record placement count and
+  time waited in the invocation journal. Keep quota claims across retries and
+  allow explicit reconciliation only after proof no worker was started.
+- [x] Use fake clocks and fake GCE calls for recovery, deadline, cancellation,
+  pool safety, uncertain responses, terminal errors and worker failure.
+  Document the contract. Run format, lint and full tests. Review and ship
+  separately from GCS transfers.
+
+Review for #309. Format and lint passed. The full suite passed 2,205 tests,
+skipped seven and reached 95.46% coverage. A simulated recovery dispatched
+one worker across three attempts. A separate SQLite connection saw the claim
+until cancellation. Ambiguous errors retained it. The fake gcloud subprocess
+issued one create and a read-only ownership check after a lost response.
+Real GCE inventory was not queried.

@@ -327,8 +327,15 @@ class GcpConfig:
     # Print every gcloud command instead of running it. Nothing is created,
     # nothing is billed — for checking what a config would actually do.
     dry_run: bool = False
+    # Deadline for starting extra placement attempts after a full stockout.
+    capacity_wait_seconds: int = 0
 
     def __post_init__(self):
+        if (
+            type(self.capacity_wait_seconds) is not int
+            or not 0 <= self.capacity_wait_seconds <= 86400
+        ):
+            raise ValueError("GcpConfig.capacity_wait_seconds must be an integer from 0 to 86400.")
         _validate_remote_common("GcpConfig", self, valid_on_finish=_VALID_CLOUD_ON_FINISH)
         if not (self.project or "").strip():
             raise ValueError(
