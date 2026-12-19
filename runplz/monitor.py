@@ -7,13 +7,24 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import CancelledError
 from contextvars import ContextVar
 from pathlib import Path
 
-__all__ = ["Invocation", "event", "group_status", "groups", "label", "observe", "replay"]
+__all__ = [
+    "Invocation",
+    "event",
+    "group_status",
+    "groups",
+    "label",
+    "observe",
+    "replay",
+    "wait_for_capacity",
+]
 
 _ACTIVE: ContextVar[Invocation | None] = ContextVar("runplz_invocation", default=None)
 _STATES = {
@@ -44,6 +55,9 @@ _COUNTS = (
     "shard",
     "attempt",
     "gpu_count",
+    "capacity_attempts",
+    "capacity_wait_seconds",
+    "capacity_exhausted",
     "vcpus",
     "published_bytes",
     "worker_reused",
@@ -159,6 +173,9 @@ class Invocation:
     """One logical call, kept across worker replacement and output cleanup."""
 
     def __init__(self, fn, shard=None):
+        self.cancelled = threading.Event()
+        self._wait_lock = threading.Lock()
+        self._waiting = False
         self.pool = fn.app.worker_pool
         backend = fn.app._backend
         cfg = fn.app.resolve_config(backend, fn) if backend and fn.app.group_id else None
@@ -190,6 +207,26 @@ class Invocation:
             self.placements.append(self.row)
         _append(self.row)
 
+    def cancel_wait(self):
+        # Synchronize with leaving the sleep. A successful cancel means
+        # the dispatch thread cannot advance to another create.
+        with self._wait_lock:
+            if self._waiting:
+                self.cancelled.set()
+            return self.cancelled.is_set()
+
+    def wait(self, seconds):
+        with self._wait_lock:
+            self._waiting = True
+        try:
+            self.emit("retrying")
+            self.cancelled.wait(seconds)
+        finally:
+            with self._wait_lock:
+                self._waiting = False
+        if self.cancelled.is_set():
+            raise CancelledError("Cancelled waiting for GCE capacity")
+
     def retry(self, attempt):
         self.row = {}
         self.emit("retrying", attempt=attempt)
@@ -211,7 +248,9 @@ class Invocation:
         }
         if self.inspect_publication and self.signature != _signature(self.pub):
             fields.update(_published(self.pub))
-        if detached and error is None:
+        if self.cancelled.is_set():
+            result = "cancelled"
+        elif detached and error is None:
             result = "running" if self.row.get("state") == "running" else "queued"
         else:
             result = (
@@ -228,6 +267,15 @@ class Invocation:
         self.emit(result, **fields)
         self.attempts.append({**self.row, "placements": self.placements})
         return {**self.row, "history": self.attempts}
+
+
+def wait_for_capacity(seconds):
+    """Offer cancellation only while no create can be in flight."""
+    current = _ACTIVE.get()
+    if current is None:
+        time.sleep(seconds)
+    else:
+        current.wait(seconds)
 
 
 def event(state=None, *, allocated=False, **fields):

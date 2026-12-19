@@ -22,6 +22,7 @@ import ipaddress
 import json
 import math
 import os
+import random
 import re
 import shlex
 import subprocess
@@ -30,6 +31,7 @@ import tempfile
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import Optional
 
@@ -41,7 +43,9 @@ from runplz.backends.provisioning import (
     GCP_GPUS,
     GCP_RETRY_POLICY,
     GCP_TEARDOWN_POLICY,
+    CapacityExhausted,
     CloudCliError,
+    ProvisioningError,
     RetryPolicy,
     apply_teardown,
     gpu_count,
@@ -278,6 +282,38 @@ def run(
         monitor.event(teardown="retained")
 
 
+class _CapacityWait:
+    def __init__(self, budget):
+        self.deadline = monotonic() + budget
+        self.backoff = min(4.0, budget / 2)
+        self.count = 0
+        self.waited = 0.0
+
+    def placements(self, candidates):
+        """Resume this iterator only after an explicit stockout."""
+        while True:
+            for placement in candidates:
+                if self.count >= len(candidates) and monotonic() >= self.deadline:
+                    return
+                self.count += 1
+                yield placement
+            remaining = self.deadline - monotonic()
+            if remaining <= 0:
+                return
+            delay = min(remaining, random.uniform(self.backoff / 2, self.backoff))
+            print(
+                f"+ gcp: stockout after {self.count} attempts, waiting {delay:.1f}s",
+                flush=True,
+            )
+            start = monotonic()
+            try:
+                monitor.wait_for_capacity(delay)
+            finally:
+                self.waited += monotonic() - start
+                monitor.event(capacity_wait_seconds=self.waited)
+            self.backoff = min(30.0, self.backoff * 2)
+
+
 def _run(
     app,
     function,
@@ -360,14 +396,28 @@ def _run(
         submission["launch_state"] = "submitted"
 
     def provision():
+        try:
+            return allocate()
+        except CapacityExhausted:
+            raise
+        except (CloudCliError, OSError) as exc:
+            # A job-level retry cannot safely replay a create or an
+            # inconclusive ownership check, even for a single placement.
+            raise ProvisioningError(str(exc)) from exc
+
+    def allocate():
         nonlocal cfg
-        for idx, (cand_machine, cand_accel, zone) in enumerate(attempts):
+        last_stockout = None
+        wait = _CapacityWait(cfg.capacity_wait_seconds)
+        for cand_machine, cand_accel, zone in wait.placements(attempts):
             cfg = replace(cfg, zone=zone, fallback_zones=())
             from runplz.planning import hardware
 
             meta.update(zone=zone, machine_type=cand_machine, accelerator=cand_accel)
             monitor.event(
                 "provisioning",
+                capacity_attempts=0 if reused else wait.count,
+                capacity_wait_seconds=wait.waited,
                 zone=zone,
                 region=zone.rsplit("-", 1)[0],
                 machine=cand_machine,
@@ -393,7 +443,7 @@ def _run(
                     timeout=900,
                     dry_run=cfg.dry_run,
                     # A lost response must not be followed by a second allocation.
-                    policy=RetryPolicy() if len(attempts) > 1 else GCP_RETRY_POLICY,
+                    policy=RetryPolicy(),
                 )
                 break
             except CloudCliError as exc:
@@ -405,21 +455,26 @@ def _run(
                 if (
                     ALREADY_EXISTS in reason
                     or "timed out" in reason
-                    or (
-                        GCP_RETRY_POLICY.transient(reason)
-                        and not GCP_RETRY_POLICY.non_retriable(reason)
-                    )
-                    and not is_capacity_error(reason, "gcp")
+                    # A stockout can include "try again later". Other
+                    # transport errors take precedence over capacity text.
+                    or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
+                    or "timeout" in reason
                 ):
                     print(f"+ gcp: verifying uncertain create for {name} in {zone}", flush=True)
                     break
-                if idx + 1 < len(attempts) and is_capacity_error(reason, "gcp"):
-                    print(
-                        f"+ gcp: {cand_machine} unavailable in {zone}, trying next placement",
-                        flush=True,
-                    )
-                    continue
-                raise
+                if len(reason) >= 2000 or not is_capacity_error(reason, "gcp"):
+                    created["unverified"] = True
+                    raise
+                last_stockout = exc
+                print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
+        else:
+            assert last_stockout is not None
+            monitor.event(capacity_exhausted=1)
+            raise CapacityExhausted(
+                f"No worker created after {wait.count} placement attempts: {last_stockout}",
+                attempts=wait.count,
+                waited_seconds=wait.waited,
+            ) from last_stockout
         if not cfg.dry_run:
             # Even an ALREADY_EXISTS retry must prove that this launch owns
             # the VM before we dispatch or attempt cleanup by name.

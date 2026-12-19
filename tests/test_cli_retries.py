@@ -182,8 +182,8 @@ def test_aws_teardown_retries_briefly():
     assert prov.AWS_TEARDOWN_POLICY in seen
 
 
-def test_the_create_paths_ask_for_retries(tmp_path):
-    """The riskiest wiring in the PR, and what the issue actually asked for."""
+def test_create_retries_only_with_a_provider_idempotency_token(tmp_path):
+    """GCP verifies ownership after an uncertain create. AWS uses a client token."""
     from runplz.config import AwsConfig, GcpConfig
 
     class App:
@@ -201,7 +201,7 @@ def test_the_create_paths_ask_for_retries(tmp_path):
         min_gpu_memory = None
         min_disk = None
 
-    for module, expected in ((gcp, prov.GCP_RETRY_POLICY), (aws, prov.AWS_RETRY_POLICY)):
+    for module, expected in ((gcp, prov.RetryPolicy()), (aws, prov.AWS_RETRY_POLICY)):
         seen, fake = _capture_policies()
         with mock.patch.object(module, "run_cli", fake):
             with mock.patch.object(module, "run_on_provisioned_vm", lambda **kw: kw["provision"]()):
@@ -209,7 +209,7 @@ def test_the_create_paths_ask_for_retries(tmp_path):
                     module.run(App(), Fn(), [], {})
                 except Exception:  # noqa: BLE001 - the fakes stop short of a real run
                     pass
-        assert expected in seen, f"{module.__name__} create is not retried"
+        assert seen[0] == expected, module.__name__
 
 
 def test_run_cli_single_attempt_output_is_unchanged(capsys):

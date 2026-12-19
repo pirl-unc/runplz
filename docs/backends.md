@@ -124,6 +124,7 @@ do not contact Google Cloud.
 |---|---|---|
 | `project`, `zone` | **required** | Explicit to prevent billing the wrong project |
 | `machine_type`, `accelerator` | derived | Override shape table |
+| `capacity_wait_seconds` | `0` | Optional deadline in seconds for retrying confirmed stockouts |
 | `fallback_zones` | `()` | Additional distinct zones in the same region, in preference order |
 | `image_family`, `image_project` | Deep Learning VM | Ships NVIDIA drivers + Docker |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
@@ -148,6 +149,44 @@ detached cleanup. With a [single T4](https://docs.cloud.google.com/compute/docs/
 four vCPUs and 15 GB fit `n1-standard-4`. More than 15 GB needs a larger size.
 The [standard N1 catalog](https://docs.cloud.google.com/compute/docs/general-purpose-machines)
 also includes one- and two-vCPU options for smaller requests.
+
+### Waiting for GCE capacity
+
+Set `GcpConfig(..., capacity_wait_seconds=120)` for a two-minute window.
+The initial pass always runs. Additional attempts start only within the
+window, measured from the first create. A create already in flight can
+finish later. The default of zero tries each allowed placement once.
+The worker lifetime still starts at VM startup.
+
+After a full round of confirmed stockouts the driver waits with jittered
+exponential backoff capped at 30 seconds, then repeats the same ordered
+placements. A timeout, uncertain response, quota or permission error never
+advances to another create. An uncertain launch can proceed only after
+ownership verification. Job retries cannot extend the placement budget.
+Once a worker starts, the ordinary job retry policy applies.
+
+```python
+from runplz import CapacityExhausted
+
+future = job.spawn()
+try:
+    result = future.get()
+except CapacityExhausted as error:
+    print(error.attempts, error.waited_seconds, error.worker_created)
+```
+
+This exception means every create failed for lack of capacity and no worker
+started. A failure after an earlier job attempt cannot make that guarantee.
+`future.cancel()` can interrupt a capacity wait. It returns false during
+a create. Group events record `capacity_attempts`, cumulative
+`capacity_wait_seconds` and terminal `capacity_exhausted`. The job attempt
+counter stays separate.
+
+Keep any [pending quota claim](planning.md#share-claims-across-local-drivers)
+throughout the wait. After the future finishes, call
+`ledger.release_if_unallocated(token, future)` with its own reservation.
+It releases only on confirmed exhaustion or safe cancellation before work.
+For other outcomes reconcile with a fresh provider observation.
 
 ### Detached GCP runs
 

@@ -25,6 +25,8 @@ from typing import Callable, Optional
 
 __all__ = [
     "CloudCliError",
+    "ProvisioningError",
+    "CapacityExhausted",
     # Naming: two halves of one contract, they must agree.
     "INSTANCE_PREFIX",
     "make_instance_name",
@@ -99,6 +101,21 @@ class CloudCliError(RuntimeError):
         if is_capacity_error(message, "gcp") or is_capacity_error(message, "aws"):
             return "capacity"
         return "unknown"
+
+
+class ProvisioningError(CloudCliError):
+    """A failed allocation or ownership check. Never replay via job retries."""
+
+
+class CapacityExhausted(ProvisioningError):
+    """Every permitted placement explicitly rejected creation for lack of stock."""
+
+    worker_created = False
+
+    def __init__(self, message, *, attempts, waited_seconds):
+        super().__init__(message)
+        self.attempts = attempts
+        self.waited_seconds = waited_seconds
 
 
 INSTANCE_PREFIX = "runplz-"
@@ -828,13 +845,10 @@ def is_capacity_error(err: str, cloud: str) -> bool:
             )
         ):
             return False
-        return any(
-            pat in low
-            for pat in (
-                "zone_resource_pool_exhausted",
-                "stockout",
-                "does not have enough resources available to fulfill the request",
-            )
+        return bool(
+            re.search(r"\bzone_resource_pool_exhausted(?:_with_details)?\b", low)
+            or re.match(r"^stockout(?:$|:)", low.strip())
+            or "does not have enough resources available to fulfill the request" in low
         )
     if cloud == "aws":
         return any(

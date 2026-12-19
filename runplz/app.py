@@ -45,7 +45,7 @@ from typing import Any, Callable, Optional, Union
 
 from runplz import monitor
 from runplz.backends import registry
-from runplz.backends.provisioning import CloudCliError
+from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
     BACKEND_CONFIG_TYPES,
     AwsConfig,
@@ -188,7 +188,7 @@ class Retries:
 def _retryable(exc, retry_types):
     from runplz.workers import WorkerLost
 
-    if isinstance(exc, WorkerLost):
+    if isinstance(exc, (WorkerLost, ProvisioningError, concurrent.futures.CancelledError)):
         return False
     if isinstance(exc, CloudCliError) and exc.kind in ("quota", "validation"):
         return False
@@ -256,6 +256,7 @@ class MapError(RuntimeError):
 
 @dataclass
 class _SpawnState:
+    invocation: Optional[monitor.Invocation] = None
     attempts: int = 0
     metrics: Optional[dict[str, Any]] = None
 
@@ -301,10 +302,13 @@ class RemoteFuture:
         return self._future.running()
 
     def cancel(self) -> bool:
-        return self._future.cancel()
+        """Cancel a queued call or interrupt an unallocated capacity wait."""
+        invocation = self._state.invocation
+        return self._future.cancel() or bool(invocation and invocation.cancel_wait())
 
     def cancelled(self) -> bool:
-        return self._future.cancelled()
+        invocation = self._state.invocation
+        return self._future.cancelled() or bool(invocation and invocation.cancelled.is_set())
 
     def get(self, timeout: Optional[float] = None) -> Any:
         """Wait for completion and return the remote value (or re-raise its error)."""
@@ -331,7 +335,7 @@ class RemoteFuture:
             raise TimeoutError(f"{self.function.name} did not finish within {timeout}s.") from exc
 
     def __repr__(self) -> str:
-        if self._future.cancelled():
+        if self.cancelled():
             state = "cancelled"
         elif self._future.done():
             state = "failed" if self._future.exception() is not None else "done"
@@ -839,6 +843,7 @@ class Function:
         kw_copy = dict(user_kwargs)
         state = _SpawnState()
         invocation = monitor.Invocation(self)
+        state.invocation = invocation
 
         def _run_spawn() -> Any:
             from runplz.metrics import read_receipt_metrics
@@ -1600,6 +1605,14 @@ class App:
         run_exc: Optional[BaseException] = None
         try:
             ret = module.run(self, function, args, kwargs, **call_kwargs)
+        except CapacityExhausted as exc:
+            run_exc = exc
+            if _attempt > 1:
+                # An earlier job attempt might already have executed user code.
+                raise ProvisioningError(
+                    f"Capacity exhausted on job attempt {_attempt}: {exc}"
+                ) from exc
+            raise
         except BaseException as exc:
             run_exc = exc
             raise
