@@ -223,3 +223,13 @@ def consume():
         counts = json.loads((output / ".runplz/cache.json").read_text())
         assert counts["hits"] == int(i == 1)
         assert transfer.call_count == (2 if i == 2 else 1)
+
+
+def test_selective_collection_requires_recorded_version(batch, tmp_path):
+    _, receipt, ref, _ = batch
+    # A replacement with identical bytes still has a different generation.
+    new = storage.ref(ref.uri).put(b"abc", overwrite=True)
+    assert new.version != ref.version and new.digest == ref.digest
+    with pytest.raises(storage.StorageConflictError, match="Version mismatch"):
+        storage.collect_from_receipt(receipt, "handoff", tmp_path / "collected", include=("file",))
+    assert not (tmp_path / "collected/file").exists()

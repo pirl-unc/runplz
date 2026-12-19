@@ -1039,7 +1039,9 @@ def collect_from_receipt(
     for pf in dest_status.files:
         if not filt.matches(pf.path):
             continue
-        ref = parse_ref(pf.uri, profile=pf.profile, kind="file", digest=pf.sha256)
+        ref = parse_ref(
+            pf.uri, profile=pf.profile, kind="file", digest=pf.sha256, version=pf.version
+        )
         provider, prof = resolve_provider(ref)
         target = (out_root / pf.path).resolve()
         target.relative_to(out_root)

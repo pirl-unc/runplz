@@ -261,3 +261,31 @@ one worker across three attempts. A separate SQLite connection saw the claim
 until cancellation. Ambiguous errors retained it. The fake gcloud subprocess
 issued one create and a read-only ownership check after a lost response.
 Real GCE inventory was not queried.
+
+## Verified parallel GCS downloads (#308, v5.9.0)
+
+- [x] For large files with a positive generation and SHA-256, get pinned
+  metadata, then request only that generation. Keep small files, unpinned
+  reads, encoded objects and explicitly serial transfers on the stream path.
+- [x] Bound simultaneous requests and buffered bytes across GCS materializations
+  in one worker process. Consume a sliding window in order, holding permits
+  until consumption. Never block trying to expand a nonempty window.
+- [x] Validate HTTP 206, offsets, total, generation when present, and lengths.
+  Retry transient failures with a hard limit. Stop on cancellation, errors or
+  corruption. Verify in one pass and atomically replace only on success.
+- [x] Expose verified digest and timing, byte, retry and peak concurrency
+  measurements without object names or credentials. Use this proof for cache
+  fills while retaining independent checks of files already on disk.
+- [x] Exercise fake transports, bounded memory with a stalled head, simultaneous
+  objects, overwrites, malformed replies, cancellation, cleanup and integrity.
+  Supply a one/two-object benchmark with isolated baseline and parallel trials.
+  Run format, lint and full tests, review and release after #309.
+
+Review for #308 and #311. Format and lint passed. The suite passed 2,237
+tests with seven skips and 95.49% coverage. Reproduced selective collection
+dropping a version before the fix and checked the same case afterwards.
+Confirmed that concurrent GCS uploads share admission with downloads.
+Three loopback trials with 96 MiB synthetic objects and a 2 ms delay per
+256 KiB per stream gave median times of 1.2213 s to 0.4457 s for one object
+and 1.2180 s to 0.4744 s for two simultaneous objects. The billed 60 GiB
+same-region comparison remains unmeasured.

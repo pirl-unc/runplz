@@ -541,8 +541,9 @@ def stage_into_container_paths(
                 if not hit:
                     with tempfile.TemporaryDirectory(dir=cached.parent) as tmp:
                         staged = Path(tmp) / "data"
-                        rv.source.materialize(staged)
-                        verify_digest_value(digest, compute_sha256_file(staged), label=rv.target)
+                        result = rv.source.materialize(staged)
+                        observed = result.verified_digest or compute_sha256_file(staged)
+                        verify_digest_value(digest, observed, label=rv.target)
                         staged.replace(cached)
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(cached, target_path)

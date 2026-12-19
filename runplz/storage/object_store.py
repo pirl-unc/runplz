@@ -50,6 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +64,13 @@ from runplz.storage.errors import (
     StoragePermissionError,
     StorageTransientError,
     StorageUnsupportedError,
+)
+from runplz.storage.ranges import (
+    DownloadStats,
+    TransferBudget,
+    check_cancelled,
+    ordered_ranges,
+    worker_budget,
 )
 from runplz.storage.types import (
     ListPage,
@@ -294,7 +302,8 @@ def urllib_stream_transport(
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        body = exc.read()
+        with exc:
+            body = exc.read(DEFAULT_STREAM_CHUNK_BYTES)
         return int(exc.code), resp_headers, iter((body,) if body else ())
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise StorageTransientError(
@@ -306,15 +315,21 @@ def urllib_stream_transport(
 
     def _chunks() -> Iterator[bytes]:
         try:
+            # Prime the finally block so rejecting headers before the first
+            # body read can still close the response immediately.
+            yield b""
             while True:
                 chunk = resp.read(DEFAULT_STREAM_CHUNK_BYTES)
                 if not chunk:
                     break
                 yield chunk
+                del chunk
         finally:
             resp.close()
 
-    return status, resp_headers, _chunks()
+    chunks = _chunks()
+    next(chunks)
+    return status, resp_headers, chunks
 
 
 def urllib_transport(
@@ -678,6 +693,10 @@ def _write_stream_atomic(
     *,
     expected_digest: Optional[str] = None,
     label: str = "object",
+    expected_size: Optional[int] = None,
+    stats: Optional[DownloadStats] = None,
+    count_bytes: bool = True,
+    cancel: Optional[threading.Event] = None,
 ) -> tuple[int, str]:
     """Stream ``chunks`` to a temp file, verify SHA-256, and atomically replace ``dest``."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -690,17 +709,27 @@ def _write_stream_atomic(
             for chunk in chunks:
                 if not chunk:
                     continue
+                check_cancelled(cancel)
+                started = time.perf_counter() if stats else 0
                 hasher.update(chunk)
+                if stats:
+                    stats.verification_seconds += time.perf_counter() - started
+                    if count_bytes:
+                        stats.received(len(chunk))
                 f.write(chunk)
                 total += len(chunk)
+                del chunk
+            if expected_size is not None and total != expected_size:
+                raise StorageIntegrityError("GCS download size mismatch")
             f.flush()
             os.fsync(f.fileno())
         actual_digest = f"sha256:{hasher.hexdigest()}"
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=label)
+        check_cancelled(cancel)
         os.replace(tmp_path, dest)
         return total, actual_digest
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -1806,6 +1835,7 @@ class GCSProvider(StorageProvider):
         multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
         multipart_part_size: int = DEFAULT_MULTIPART_PART_SIZE_BYTES,
         obstore_module: Any = None,
+        transfer_budget: Optional[TransferBudget] = None,
     ):
         self._has_custom_transport = transport is not None or stream_transport is not None
         self._transport = transport or urllib_transport
@@ -1816,6 +1846,7 @@ class GCSProvider(StorageProvider):
         self._multipart_threshold = max(1, int(multipart_threshold))
         self._multipart_part_size = max(1, int(multipart_part_size))
         self._obstore_module = obstore_module
+        self._transfer_budget = transfer_budget
 
     def _maybe_obstore(self, ref: StorageRef, profile: Optional[StorageProfile]):
         from runplz.storage.obstore_bridge import (
@@ -1941,6 +1972,9 @@ class GCSProvider(StorageProvider):
             etag=data.get("etag"),
             modified_at=data.get("updated"),
             content_type=data.get("contentType"),
+            metadata=(("contentEncoding", str(data["contentEncoding"])),)
+            if data.get("contentEncoding")
+            else (),
         )
 
     def list(
@@ -2040,6 +2074,158 @@ class GCSProvider(StorageProvider):
             data = resp.body
         return io.BytesIO(data)
 
+    @contextmanager
+    def _media(self, ref, profile, url, byte_range=None):
+        headers = {}
+        if byte_range:
+            headers["Range"] = byte_range
+            headers["Accept-Encoding"] = "identity"
+        token = _resolve_gcs_token(profile, metadata_transport=self._metadata_transport)
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        assert self._stream_transport is not None
+        status, received, chunks = self._stream_transport("GET", url, headers, _HTTP_TIMEOUT_S)
+        try:
+            response = HttpResponse(status, received, b"")
+            _raise_for_http_status(response, method="GET", url=url)
+            if status != (206 if byte_range else 200):
+                raise StorageIntegrityError(f"Unexpected GCS download status {status}")
+            generation = response.header("x-goog-generation")
+            if ref.version and generation and generation != ref.version:
+                raise StorageConflictError("GCS media generation mismatch")
+            yield response, chunks
+        finally:
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
+
+    def _range(self, ref, profile, url, start, length, size, stats, cancel, stop):
+        end = start + length - 1
+        requested = f"bytes={start}-{end}"
+        # Reuse the same allocation across retries, including a mid-body disconnect.
+        data = bytearray(length)
+        view = memoryview(data)
+        for attempt in range(3):
+            check_cancelled(cancel)
+            check_cancelled(stop)
+            try:
+                with (
+                    stats.request(retry=attempt > 0),
+                    self._media(ref, profile, url, requested) as (response, chunks),
+                ):
+                    count = response.header("Content-Length")
+                    if (
+                        response.header("Content-Range") != f"bytes {start}-{end}/{size}"
+                        or (count is not None and count != str(length))
+                        or response.header("Content-Encoding") not in (None, "identity")
+                    ):
+                        raise StorageIntegrityError("Invalid GCS range headers")
+                    pos = 0
+                    for chunk in chunks:
+                        check_cancelled(cancel)
+                        check_cancelled(stop)
+                        stats.received(len(chunk))
+                        if pos + len(chunk) > length:
+                            raise StorageIntegrityError("Oversized GCS range")
+                        view[pos : pos + len(chunk)] = chunk
+                        pos += len(chunk)
+                        del chunk
+                    if pos != length:
+                        raise StorageIntegrityError("Short GCS range")
+                    return data
+            except (
+                StorageTransientError,
+                TimeoutError,
+                ConnectionError,
+                http.client.HTTPException,
+                urllib.error.URLError,
+            ):
+                if attempt == 2:
+                    raise StorageTransientError("GCS range failed after three attempts") from None
+                stop.wait(0.1 * 2**attempt)
+
+    def _download(self, ref, profile, dest, expected, stats, cancel):
+        bucket, key = _split_bucket_key(ref)
+        encoded = urllib.parse.quote(key, safe="")
+        params = {"alt": "media"}
+        if ref.version:
+            params["generation"] = ref.version
+        url = (
+            f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded}"
+            f"?{urllib.parse.urlencode(sorted(params.items()))}"
+        )
+        budget = self._transfer_budget or worker_budget()
+        options = dict(profile.options) if profile else {}
+        try:
+            limit = int(options.get("max_concurrency", DEFAULT_MULTIPART_MAX_CONCURRENCY))
+            if limit < 1:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise StorageConfigError("max_concurrency must be a positive integer") from exc
+        limit = min(limit, budget.max_concurrency)
+        # Each request holds one reusable part and one HTTP read buffer.
+        overhead = DEFAULT_STREAM_CHUNK_BYTES
+        part = self._multipart_part_size
+        size = None
+        if (
+            limit > 1
+            and budget.max_bytes >= 2 * (part + overhead)
+            and ref.version
+            and ref.version.isascii()
+            and ref.version.isdecimal()
+            and int(ref.version) > 0
+            and expected
+            and expected.startswith("sha256:")
+            and len(expected) == 71
+        ):
+            with budget.stream(overhead, cancel):
+                info = self.stat(ref, profile=profile)
+            if info.version != ref.version:
+                raise StorageConflictError("GCS metadata did not confirm the requested generation")
+            if not dict(info.metadata).get("contentEncoding"):
+                size = info.size
+        if size is not None and size >= self._multipart_threshold and size > part:
+
+            def fetch(start, length, stop):
+                return self._range(ref, profile, url, start, length, size, stats, cancel, stop)
+
+            chunks = ordered_ranges(
+                fetch,
+                size=size,
+                part_size=part,
+                concurrency=limit,
+                budget=budget,
+                cancel=cancel,
+                overhead=overhead,
+            )
+            try:
+                return _write_stream_atomic(
+                    chunks,
+                    dest,
+                    expected_digest=expected,
+                    expected_size=size,
+                    count_bytes=False,
+                    label=ref.uri,
+                    stats=stats,
+                    cancel=cancel,
+                )
+            finally:
+                chunks.close()
+        with (
+            budget.stream(overhead, cancel),
+            stats.request(),
+            self._media(ref, profile, url) as (_, stream),
+        ):
+            return _write_stream_atomic(
+                stream,
+                dest,
+                expected_digest=expected,
+                expected_size=size,
+                label=ref.uri,
+                stats=stats,
+                cancel=cancel,
+            )
+
     def materialize(
         self,
         ref: StorageRef,
@@ -2048,11 +2234,15 @@ class GCSProvider(StorageProvider):
         overwrite: bool = False,
         verify_digest: bool = True,
         profile: Optional[StorageProfile] = None,
+        cancel: Optional[threading.Event] = None,
     ) -> MaterializeResult:
+        check_cancelled(cancel)
         dest_resolved = dest.expanduser().resolve()
         if dest_resolved.exists() and not overwrite:
             if verify_digest and ref.digest is not None:
+                start = time.perf_counter()
                 existing = compute_sha256_file(dest_resolved)
+                check_cancelled(cancel)
                 if existing == ref.digest:
                     return MaterializeResult(
                         ref=ref,
@@ -2061,50 +2251,35 @@ class GCSProvider(StorageProvider):
                         digest=existing,
                         version=ref.version,
                         skipped=True,
+                        verified_digest=existing,
+                        transfer_seconds=0.0,
+                        bytes_transferred=0,
+                        verification_seconds=time.perf_counter() - start,
                     )
             raise StorageConflictError(
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
         expected = ref.digest if verify_digest else None
-        if not ref.version:
+        if not ref.version and cancel is None:
             adapter = self._maybe_obstore(ref, profile)
             if adapter is not None:
                 _, key = _split_bucket_key(ref)
                 return adapter.materialize(ref, key, dest_resolved, expected_digest=expected)
+        stats = DownloadStats()
+        start = time.perf_counter()
         if self._stream_transport is not None:
-            bucket, key = _split_bucket_key(ref)
-            encoded_key = urllib.parse.quote(key, safe="")
-            params: dict[str, str] = {"alt": "media"}
-            if ref.version:
-                params["generation"] = ref.version
-            url = (
-                f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}"
-                f"?{urllib.parse.urlencode(sorted(params.items()))}"
-            )
-            req_headers: dict[str, str] = {}
-            token = _resolve_gcs_token(profile, metadata_transport=self._metadata_transport)
-            if token is not None:
-                req_headers["Authorization"] = f"Bearer {token}"
-            status, resp_headers, chunk_iter = self._stream_transport(
-                "GET", url, req_headers, _HTTP_TIMEOUT_S
-            )
-            if not (200 <= status < 300):
-                err_body = b"".join(chunk_iter)
-                _raise_for_http_status(
-                    HttpResponse(status=status, headers=resp_headers, body=err_body),
-                    method="GET",
-                    url=url,
-                )
-            bytes_written, actual = _write_stream_atomic(
-                chunk_iter, dest_resolved, expected_digest=expected, label=ref.uri
+            bytes_written, actual = self._download(
+                ref, profile, dest_resolved, expected, stats, cancel
             )
         else:
-            with self.open_read(ref, profile=profile) as reader:
+            with stats.request(), self.open_read(ref, profile=profile) as reader:
                 bytes_written, actual = _write_stream_atomic(
                     _iter_reader_chunks(reader),
                     dest_resolved,
                     expected_digest=expected,
                     label=ref.uri,
+                    stats=stats,
+                    cancel=cancel,
                 )
         return MaterializeResult(
             ref=ref,
@@ -2112,13 +2287,19 @@ class GCSProvider(StorageProvider):
             bytes_written=bytes_written,
             digest=actual,
             version=ref.version,
-            skipped=False,
+            verified_digest=actual if expected else None,
+            transfer_seconds=time.perf_counter() - start,
+            verification_seconds=stats.verification_seconds,
+            retries=stats.retries,
+            peak_concurrency=stats.peak,
+            bytes_transferred=stats.bytes_transferred,
         )
 
     def _put_resumable(
         self,
         ref: StorageRef,
         *,
+        chunk_size: int,
         total_size: int,
         actual_digest: str,
         open_reader: Callable[[], BinaryIO],
@@ -2155,7 +2336,6 @@ class GCSProvider(StorageProvider):
                 f"GCS resumable upload initiation missing Location header for {ref.uri}."
             )
 
-        chunk_size = self._multipart_part_size
         reader = open_reader()
         final_resp: Optional[HttpResponse] = None
         try:
@@ -2200,6 +2380,7 @@ class GCSProvider(StorageProvider):
                     raise last_exc
                 final_resp = resp
                 offset += len(chunk)
+                del chunk
         except Exception:
             try:
                 self._request("DELETE", session_uri, profile=profile, body=b"")
@@ -2257,39 +2438,49 @@ class GCSProvider(StorageProvider):
         total_size, actual_digest, open_reader, owns_reader = _inspect_upload_source(data)
         if expected_digest is not None:
             verify_digest_value(expected_digest, actual_digest, label=ref.uri)
-        if total_size > self._multipart_threshold:
-            return self._put_resumable(
-                ref,
-                total_size=total_size,
-                actual_digest=actual_digest,
-                open_reader=open_reader,
-                owns_reader=owns_reader,
-                overwrite=overwrite,
-                if_match=if_match,
-                if_none_match=if_none_match,
-                profile=profile,
-            )
-        reader = open_reader()
-        try:
-            payload = reader.read()
-        finally:
-            if owns_reader:
-                reader.close()
-        bucket, key = _split_bucket_key(ref)
-        params: dict[str, str] = {"uploadType": "media", "name": key}
-        if if_none_match or not overwrite:
-            params["ifGenerationMatch"] = "0"
-        elif if_match is not None:
-            params["ifGenerationMatch"] = if_match
-        qstr = urllib.parse.urlencode(sorted(params.items()))
-        url = f"{self._endpoint(profile)}/upload/storage/v1/b/{bucket}/o?{qstr}"
-        headers = {
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(payload)),
-            "x-goog-meta-runplz-sha256": actual_digest,
-        }
-        resp = self._request("POST", url, profile=profile, headers=headers, body=payload)
-        _raise_for_http_status(resp, method="POST", url=url)
+        budget = self._transfer_budget or worker_budget()
+        if total_size > min(self._multipart_threshold, budget.max_bytes):
+            # GCS resumable chunks use multiples of 256 KiB. Keep a permit
+            # until the body and any retries have been consumed.
+            aligned = budget.max_bytes // DEFAULT_STREAM_CHUNK_BYTES * DEFAULT_STREAM_CHUNK_BYTES
+            chunk_size = min(self._multipart_part_size, aligned)
+            with budget.stream(chunk_size, None):
+                return self._put_resumable(
+                    ref,
+                    chunk_size=chunk_size,
+                    total_size=total_size,
+                    actual_digest=actual_digest,
+                    open_reader=open_reader,
+                    owns_reader=owns_reader,
+                    overwrite=overwrite,
+                    if_match=if_match,
+                    if_none_match=if_none_match,
+                    profile=profile,
+                )
+        with budget.stream(max(1, total_size), None):
+            reader = open_reader()
+            try:
+                payload = reader.read()
+            finally:
+                if owns_reader:
+                    reader.close()
+            bucket, key = _split_bucket_key(ref)
+            params: dict[str, str] = {"uploadType": "media", "name": key}
+            if if_none_match or not overwrite:
+                params["ifGenerationMatch"] = "0"
+            elif if_match is not None:
+                params["ifGenerationMatch"] = if_match
+            qstr = urllib.parse.urlencode(sorted(params.items()))
+            url = f"{self._endpoint(profile)}/upload/storage/v1/b/{bucket}/o?{qstr}"
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(payload)),
+                "x-goog-meta-runplz-sha256": actual_digest,
+            }
+            resp = self._request("POST", url, profile=profile, headers=headers, body=payload)
+            _raise_for_http_status(resp, method="POST", url=url)
+            payload_size = len(payload)
+            del payload
         obj = json.loads(resp.body.decode("utf-8")) if resp.body else {}
         gen = str(obj.get("generation") or "") or None
         return ObjectInfo(
@@ -2302,7 +2493,7 @@ class GCSProvider(StorageProvider):
                 version=gen,
                 digest=actual_digest,
             ),
-            size=len(payload),
+            size=payload_size,
             is_dir=False,
             version=gen,
             digest=actual_digest,
