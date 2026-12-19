@@ -33,6 +33,7 @@ __all__ = [
 import hashlib
 import io
 import re
+import threading
 import urllib.parse
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -214,6 +215,13 @@ class MaterializeResult:
     digest: Optional[str] = None
     version: Optional[str] = None
     skipped: bool = False
+    # Present only if the actual bytes matched a caller-supplied digest.
+    verified_digest: Optional[str] = None
+    bytes_transferred: Optional[int] = None
+    transfer_seconds: Optional[float] = None
+    verification_seconds: Optional[float] = None
+    retries: int = 0
+    peak_concurrency: int = 0
 
 
 @dataclass(frozen=True)
@@ -509,10 +517,24 @@ class StorageRef:
         *,
         overwrite: bool = False,
         verify_digest: bool = True,
+        cancel: Optional[threading.Event] = None,
     ) -> MaterializeResult:
         provider, profile = self._resolve()
         provider.capabilities(profile).require("read", provider_name=provider.name)
         dest_path = Path(dest)
+        if cancel is not None:
+            from runplz.storage.object_store import GCSProvider
+
+            if not isinstance(provider, GCSProvider):
+                raise StorageUnsupportedError("Cancellable downloads require the GCS provider")
+            return provider.materialize(
+                self,
+                dest_path,
+                overwrite=overwrite,
+                verify_digest=verify_digest,
+                profile=profile,
+                cancel=cancel,
+            )
         return provider.materialize(
             self,
             dest_path,

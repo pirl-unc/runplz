@@ -27,6 +27,102 @@ Supported schemes: local paths / `file://`, `s3://`, `r2://`, `b2://`, `gs://`, 
 
 Core transfers use pure Python stdlib (zero mandatory dependencies). Install `pip install 'runplz[obstore]'` for Rust-speed parallel multipart transfers on S3, R2, B2, and GCS.
 
+## Verified GCS downloads
+
+Install runplz 5.9.0 or newer **on the worker** that reads the object.
+The built-in GCS provider accelerates large downloads when the reference
+includes a specific generation and expected SHA-256.
+
+```python
+from runplz import storage
+
+source = storage.ref("gs://example/handoff.bin", version=generation, digest=expected_sha256)
+result = source.materialize("handoff.bin")
+if result.verified_digest == expected_sha256:
+    consume(result.local_path)
+```
+
+Use a positive decimal string for `generation` and `sha256:` followed by
+64 hex digits for `expected_sha256`. A file resolved from a publication
+receipt can already carry both. Selective collection also uses the version
+recorded in the receipt. If the generation has disappeared, the read fails.
+
+The provider requests [metadata and media for the same generation](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get).
+For unencoded objects of at least 64 MiB it requests 16 MiB ranges. Each
+response must be HTTP 206 with the exact byte interval and total. It also
+checks the returned generation and content length when present. A transient
+failure gets up to two retries of the affected range. Missing objects,
+access failures, ignored ranges or invalid data fail the download. Small
+files and [encoded objects subject to transcoding](https://docs.cloud.google.com/storage/docs/transcoding)
+use one stream. Unpinned reads and reads without digest verification keep
+their existing path.
+
+### Limits and cancellation
+
+The following settings apply to the built-in streaming GCS provider.
+Set environment limits before the first transfer in each worker process.
+
+| Setting | Default | Scope |
+|---|---:|---|
+| `max_concurrency` on a GCS storage profile | 4 | Per object. Use 1 to force one stream |
+| `RUNPLZ_GCS_TRANSFER_CONCURRENCY` | 8 | Shared across simultaneous downloads and uploads, from 1 to 64 |
+| `RUNPLZ_GCS_TRANSFER_BYTES` | 134217728 | Shared payload buffers in bytes, at least 262144 |
+
+A range reserves its part and a 256 KiB read buffer until its bytes have
+been hashed and written in order. When the first range stalls the window
+stops growing. A budget too small for two ranges selects one stream.
+These limits cover provider payload buffers. Caller-owned inputs, network
+stack overhead, other processes, `open()` and optional third-party transfer
+engines have separate memory requirements.
+
+Pass `cancel=threading.Event()` to a GCS `materialize` call and set the
+event from another thread to cancel. Cancellation is cooperative. A socket
+read already in progress can take until its timeout. Cancellation raises
+`concurrent.futures.CancelledError` before publication. The provider removes
+the temporary file and preserves the previous destination on failure.
+
+### Interpreting results
+
+The built-in reader hashes in order while writing, then verifies before
+atomic publication. `digest` is the computed SHA-256. A nonempty
+`verified_digest` means the bytes matched the supplied digest, including
+when an existing file was checked and reused. Callers can skip a second
+scan of that file until it changes. The worker cache still hashes later hits.
+
+* `bytes_written` gives the final file size. `bytes_transferred` counts
+  media bytes consumed, including partial retries and zero on a cache hit.
+* `transfer_seconds` measures wall time including admission, metadata,
+  retries, hashing and disk writes. `verification_seconds` measures time
+  hashing, which can overlap other requests. A skipped download reports
+  zero transfer time and the time spent verifying the existing file.
+* `peak_concurrency` counts simultaneous media requests for that object.
+  `retries` counts extra range requests. These counters contain no URLs
+  or credentials. Other providers may omit optional measurements.
+
+### Comparing one and two objects
+
+From a source checkout, run `python -m examples.benchmark_gcs --repeats 3`
+for a loopback comparison with synthetic 96 MiB objects and an artificial
+2 ms delay per 256 KiB per stream. This measures the reader under controlled
+latency. It cannot predict GCS throughput.
+
+For a same-region comparison, use a worker near the bucket with at least
+120 GiB of free scratch space plus filesystem overhead. Provide two distinct
+60 GiB inputs in a private JSON array. Each entry needs `uri`, `generation`
+and `digest` strings as above. Use ordinary GCS credentials on the worker.
+Run the following command from the checkout.
+
+```bash
+python -m examples.benchmark_gcs --manifest inputs.json --directory /scratch
+```
+
+Each trial downloads the first object alone and both objects concurrently
+with per-object limits of one and four, for 360 GiB of reads per trial.
+Normal cloud charges can apply. Trials alternate the ordering of the two
+limits. The script removes its temporary copies and prints JSON measurements
+without the input names. Compare the median wall times and inspect each
+object's verification time, retries and peak concurrency.
+
 ## Cloudflare R2 & custom S3 endpoints
 
 Any of three ways works identically across all 9 backends:

@@ -30,6 +30,7 @@ PUBLIC_MODULES = (
         "runplz.planning",
         "runplz.workers",
         "runplz.storage.retention",
+        "runplz.storage.ranges",
         "runplz.quota",
         "runplz.monitor",
         "runplz.dashboard",
