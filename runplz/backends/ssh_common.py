@@ -3286,10 +3286,12 @@ def tail_and_wait_for_detached(
     while True:
         cmd = build_detached_log_command(pid_file, log_file)
         try:
-            r = subprocess.run(
-                ["ssh", *ssh_cmd_opts(ssh_opts), target, cmd],
-                timeout=_remaining_s(),
-            )
+            with monitor.follow_with_samples(cmd, remote_run) as (command, options):
+                r = subprocess.run(
+                    ["ssh", *ssh_cmd_opts(ssh_opts), target, command],
+                    timeout=_remaining_s(),
+                    **options,
+                )
         except subprocess.TimeoutExpired:
             # Two things end the tail early, and they are not the same event.
             # Only an exhausted runtime budget is the cap; otherwise this is
@@ -3479,10 +3481,12 @@ def stream_and_wait(
     while True:
         cmd = f"sudo docker logs -f --tail {tail} {container_name}"
         try:
-            r = subprocess.run(
-                ["ssh", *ssh_cmd_opts(ssh_opts), target, cmd],
-                timeout=_remaining_s(),
-            )
+            with monitor.follow_with_samples(cmd, remote_run) as (command, options):
+                r = subprocess.run(
+                    ["ssh", *ssh_cmd_opts(ssh_opts), target, command],
+                    timeout=_remaining_s(),
+                    **options,
+                )
         except subprocess.TimeoutExpired:
             # Two things end the stream early, and they are not the same
             # event. Only an exhausted runtime budget is the cap; otherwise

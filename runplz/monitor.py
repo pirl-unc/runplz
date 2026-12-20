@@ -27,6 +27,7 @@ __all__ = [
     "replay",
     "wait_for_capacity",
     "pending_request",
+    "follow_with_samples",
 ]
 
 _ACTIVE: ContextVar[Invocation | None] = ContextVar("runplz_invocation", default=None)
@@ -213,6 +214,9 @@ class Invocation:
 
     def __init__(self, fn, shard=None):
         self.cancelled = threading.Event()
+        from runplz.telemetry import Channel
+
+        self.channel = Channel(fn.app._backend, fn.env.get("RUNPLZ_TELEMETRY") == "1")
         self._events = []
         self._event_lock = threading.Lock()
         self._wait_lock = threading.Lock()
@@ -243,7 +247,22 @@ class Invocation:
             return []
         omit = {"function", "stage", "group_id", "worker_id"} if redact else set()
         with self._event_lock:
-            return [{k: v for k, v in row.items() if k not in omit} for row in self._events]
+            history = [{k: v for k, v in row.items() if k not in omit} for row in self._events]
+        if self.channel.stream:
+            updates = self.channel.read()["events"]
+            records = [
+                dict(
+                    r,
+                    allocation="unknown",
+                    timestamp=r["observed_at"],
+                    state="publishing",
+                    backend=self.identity["backend"],
+                )
+                for r in updates
+                if r["kind"] == "publication"
+            ]
+            history[-1:-1] = records
+        return history
 
     def emit(self, state=None, **changes):
         placement = changes.get("machine") and state == "provisioning"
@@ -304,6 +323,7 @@ class Invocation:
         self.emit("retrying", attempt=attempt)
 
     def start(self, out, attempt):
+        self.channel.begin(out, self.identity["invocation_id"], attempt)
         self.pub = out / ".runplz/publication.json"
         self.inspect_publication = self.identity["delivery"] != "none"
         self.signature = _signature(self.pub) if self.inspect_publication else None
@@ -338,8 +358,25 @@ class Invocation:
         if self.pool and result in _TERMINAL:
             fields["completed_at"] = time.time()
         self.emit(result, **fields)
-        self.attempts.append({**self.row, "placements": self.placements})
+        attempt = {**self.row, "placements": self.placements}
+        if self.channel.stream:
+            self.channel.finish()
+            attempt["samples"] = [
+                r for r in self.channel.read()["events"] if r["attempt_id"] == self.channel.stream
+            ]
+        self.attempts.append(attempt)
         return {**self.row, "history": self.attempts}
+
+
+@contextmanager
+def follow_with_samples(command, remote_run):
+    """Multiplex a bounded observation file with the existing SSH follower."""
+    current = _ACTIVE.get()
+    if not current or not remote_run or not current.channel.stream:
+        yield command, {}
+        return
+    with current.channel.follow(command, remote_run.out_shell) as pair:
+        yield pair
 
 
 @contextmanager

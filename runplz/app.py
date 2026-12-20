@@ -295,6 +295,13 @@ class RemoteFuture:
 
         return format_metrics_summary(self.metrics)
 
+    def observations(self, cursor: int = 0) -> dict:
+        """Read worker samples incrementally without a provider request."""
+        invocation = self._state.invocation
+        if invocation is None:
+            return dict(status="unsupported", events=[], cursor=0)
+        return invocation.channel.read(cursor)
+
     def events(self, *, redact: bool = True) -> list[dict]:
         """Read per-attempt lifecycle observations without blocking on completion."""
         invocation = self._state.invocation
@@ -1600,6 +1607,11 @@ class App:
             clear_rpc_result(resolved_out)
             clear_run_metrics(resolved_out)
 
+        if detached or dry_run:
+            invocation.channel.status = "unsupported"
+        if invocation.channel.status in ("active", "finished"):
+            stream = f"{invocation.identity['invocation_id']}-{_attempt}"
+            function = function.with_options(env={**function.env, "RUNPLZ_STREAM_ID": stream})
         if invocation.identity["group_id"]:
             ids = invocation.identity
             fields = dict(

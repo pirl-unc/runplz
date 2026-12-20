@@ -363,7 +363,7 @@ format, lint, offline tests, PR checks, clean-main deploy and wheel checks.
 
 - [x] Private readiness and native execution (#318). Bind receipts to execution
   profiles, make checks explicit and use immutable offline images.
-- [ ] Fast verified publication and active telemetry (#319, #323). Share a
+- [x] Fast verified publication and active telemetry (#319, #323). Share a
   bounded redacted transport and terminal reconciliation across backends.
 - [ ] Scoped EC2 placement and quota (#321). Verify subnet and identity,
   preserve uncertainty, track reservations and confirm teardown.
@@ -392,3 +392,25 @@ selection remains unchanged. Format and lint passed. The full suite passed
 Format and lint passed. All 2,343 tests passed with six skips and 95.48%
 coverage. Simulated private workers confirmed readiness gating, import
 failure, owned deletion, source-image mismatch and no job replay.
+
+### 5.13.0 – Live samples and verified publication (#319, #323)
+
+- [x] Add an opt-in structured channel from the worker output directory.
+  Redact on both sides, scope to invocation and attempt, limit writes and
+  history, deduplicate on sequence and expose a cursor, age and gaps.
+  Use local mounts and the existing SSH log connection. Reconcile the
+  terminal receipt on failure and retry. Never fail a job on sample loss.
+- [x] Add a bounded GCS parallel composite mode for large files. Bind each
+  source to a generation and verify server checksums before composition,
+  preserve destination preconditions, remove owned components and commit
+  the manifest last. Report timed phases and confirmed bytes.
+- [x] Simulate two active workers, retries, gaps, transport failure, stalled
+  writes, conflicts, cancellation, corruption and cleanup. Include a
+  reproducible, isolated synthetic transfer comparison and pricing caveats.
+
+### Review
+
+Format, lint and a clean full run passed with 2,367 tests, six skips and
+95.49% coverage. A 512 MiB synthetic transport comparison measured 110.9
+MiB/s sequentially and 232.6 MiB/s with four parts. See docs/planning.md
+for CPU, memory, operation counts and limitations. No live uploads.

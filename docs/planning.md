@@ -436,3 +436,92 @@ with the specified interpreter. No environment download or installation is
 performed. Source staging still uses rsync. Only the existing auto-deleted
 boot disk is needed. Set its size and type to price it. Account separately
 for image storage, image creation and any applicable cross-region costs.
+
+## Observe running work
+
+Enable `env={"RUNPLZ_TELEMETRY": "1"}` on a function. The worker can emit
+`telemetry.emit("wait", "task_1", reason="ram", requested={"ram_bytes": 2**30})`
+or `telemetry.emit("sample", "task_1", observed={"gpu": 0, "gpu_percent": 80})`
+using `from runplz import telemetry`. Other lifecycle kinds are `admit`
+and `release`. Metrics accept nonnegative CPU, CPU percent, RAM bytes,
+disk bytes, GPU index, GPU percent and VRAM bytes. Use opaque task identifiers
+of at most 48 letters, digits, underscores or hyphens. Never use secrets.
+
+Poll `batch = future.observations(cursor)` with an initial cursor of zero.
+Consume `batch["events"]`, then advance to `batch["cursor"]`. The cursor
+orders arrivals. Use `attempt_id`, `sequence` and `observed_at` to replay
+worker order. Missing sequence numbers appear as gaps until late delivery.
+Check `dropped`, `saturated`, `age_seconds` and `status` before making
+scheduling decisions. A quiet channel provides no proof of free resources.
+The driver keeps 256 observations, with up to 8,192 records of 1 KiB each
+per attempt on the worker. Samples are limited to five per second per
+worker process. Emit from a single coordinator. The terminal execution
+receipt includes retained samples for each attempt.
+
+Local Docker uses the output mount. Attached SSH, GCE, AWS and Brev runs use
+a dedicated file on the existing SSH log connection. Application logs
+continue on stderr. Missing transport can mean incomplete observations.
+Other backends and detached calls report unsupported. No observation
+triggers a retry, new login, allocation, provider switch or cancellation.
+
+## Publish large GCS files in parallel
+
+Set `RUNPLZ_GCS_COMPOSITE_PARTS=4` in worker env to opt in. Without this
+setting GCS uses its ordinary upload path. Choose 2–32 components for
+files above the multipart threshold (64 MiB by default), up to 128 GiB
+per file. Allow up to one extra copy per in-flight file in the destination
+bucket. The JSON driver uses generation conditions on each temporary
+object, checks server-supplied component checksums against the bytes used
+to compute the file SHA-256, then [composes pinned generations](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/compose).
+Uploads share the worker transfer budget. Each file uses at most eight
+upload threads. The final manifest is committed after verified publication.
+Resuming with `skip_verified` rechecks a pinned generation by reading its
+bytes. This incurs reads. The driver tries to remove only its own temporary
+generations, including on failure. Check bucket lifecycle rules for crashes
+or permission loss. [Retention and soft deletion](https://docs.cloud.google.com/storage/docs/parallel-composite-uploads)
+can retain chargeable data. Use a bucket where temporary writes, reads,
+composition and deletion are permitted.
+
+With telemetry enabled, `future.events()` includes throttled publication
+updates. The publication receipt's `progress` includes acknowledged payload
+bytes, timestamp of last progress, retries and times in seconds. Durations
+measure work and may overlap. Upload time includes provider-side verification
+and retries. Counters are provisional until the manifest succeeds.
+
+### Reproduce the offline comparison
+
+From the repository with the test dependencies installed, save this script
+as `/tmp/compare_upload.py`, then run
+`PYTHONPATH=. python /tmp/compare_upload.py 0` and
+`PYTHONPATH=. python /tmp/compare_upload.py 4` in separate processes.
+
+```python
+import resource, runpy, sys, tempfile, time
+from pathlib import Path
+from runplz.storage.object_store import GCSProvider
+
+fake = runpy.run_path("tests/test_composite.py")
+store = fake["Store"](delay=0.04)
+parts = int(sys.argv[1])
+provider = GCSProvider(transport=store, multipart_part_size=8*1024**2)
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d)/"synthetic"
+    with path.open("wb") as f:
+        f.truncate(512*1024**2)
+    start, cpu = time.monotonic(), time.process_time()
+    info = provider.put(fake["REF"],path,profile=fake["PROFILE"],overwrite=False,composite_parts=parts)
+    seconds = time.monotonic()-start
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    print(parts, round(seconds,2), round(time.process_time()-cpu,2),
+          round(512/seconds,1), round(rss/(2**20 if sys.platform=="darwin" else 1024),1),
+          {k:store.actions.count(k) for k in ("POST","PUT","DELETE")})
+```
+
+One macOS run with 512 MiB, 8 MiB chunks and a simulated 40 ms delay per
+PUT produced these results. The transport computes checksums in process.
+This measures sensitivity to latency and excludes real network costs.
+
+| Parts | Seconds | CPU seconds | MiB/s | Peak RSS MiB | POST / PUT / DELETE |
+|---|---|---|---|---|---|
+| Sequential | 4.62 | 1.33 | 110.9 | 44.1 | 1 / 64 / 0 |
+| 4 | 2.20 | 2.15 | 232.6 | 73.7 | 5 / 64 / 4 |
