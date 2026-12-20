@@ -63,12 +63,14 @@ from runplz.errors import (
     PreemptedError,
 )
 from runplz.image import Image, ImageOp
+from runplz.performance import Workload
 from runplz.version import __version__
 
 __all__ = [
     "App",
     "Accelerator",
     "Device",
+    "Workload",
     "Function",
     "Retries",
     "ShardResult",

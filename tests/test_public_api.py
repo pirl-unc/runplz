@@ -25,6 +25,8 @@ PUBLIC_MODULES = (
     + (
         "runplz.app",
         "runplz.accelerators",
+        "runplz.hardware",
+        "runplz.performance",
         "runplz.config",
         "runplz.errors",
         "runplz.metrics",

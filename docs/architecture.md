@@ -29,6 +29,8 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.readiness` | Execution profiles, explicit probes, preinstalled native environments and scoped readiness receipts. |
 | `runplz.telemetry` | Opt-in bounded application observations and publication counters. |
 | `runplz.network` | Scoped network dependency reports and redacted observations. |
+| `runplz.hardware` | Read-only hardware discovery and device descriptions. |
+| `runplz.performance` | Local workload measurements and empirical runtime estimates. |
 | `runplz.accelerators` | Portable `Accelerator` requirements, `Device` capabilities and backend matching. |
 | `runplz.inventory` | Scoped catalog snapshots, capacity forecasts, bucket metadata and freshness checks. |
 | `runplz.locality` | Storage and compute locations, directional transfer charges and unknown costs. |

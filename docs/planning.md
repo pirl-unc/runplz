@@ -188,6 +188,108 @@ cannot reserve capacity with a provider. The provider exception `CloudCliError.k
 `quota`, `capacity`, `validation` and `unknown`. Quota and validation errors
 stop automatic cloud allocation retries. No region changes are automatic.
 
+## Discover hardware and estimate performance
+
+Run `runplz hardware --json` on a machine to inspect locally visible devices.
+Use `--runtime cuda`, `rocm`, `level-zero` or `metal` to limit the probes.
+The Python equivalent returns JSON-compatible evidence. Identical devices
+share a row with a count.
+
+```python
+from runplz import Accelerator, hardware
+
+report = hardware.discover()
+print(report["logical_cpus"], report["architecture"], report["probes"])
+need = Accelerator(runtimes=("cuda", "rocm"), min_memory_gb=24)
+for device in hardware.devices(report):
+    print(device.name, device.count, need.mismatches(device))
+```
+
+Each probe has a three-second timeout. The probes read
+[NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/),
+[AMD SMI](https://rocm.docs.amd.com/projects/amdsmi/en/latest/how-to/amdsmi-cli-tool.html)
+with a legacy ROCm SMI fallback,
+[Intel XPU Manager's xpu-smi](https://github.com/intel/xpumanager)
+and macOS System Profiler. Reports omit vendor command output, UUIDs,
+serial numbers and hostnames. Memory uses decimal GB. Missing information
+stays unknown, including dedicated memory for Apple unified memory devices.
+Discovery reports the devices visible to vendor tools. Scheduler assignment,
+free memory, installed libraries and job compatibility require separate checks.
+A probe can see additional cards outside a container or Slurm allocation.
+Custom runtimes, including XLA, currently return `unsupported`.
+
+### Learn from a workload
+
+Give comparable work a stable, non-sensitive versioned label. Change it when
+the implementation, image, input distribution, precision or batch policy
+changes. Each measurement covers one call. Keep the size and unit explicit.
+
+```python
+from runplz import Accelerator, App, GcpConfig, Image, Workload, performance
+
+work = Workload("encode-v1", units=100, unit="frames")
+app = App("video", gcp_config=GcpConfig(project="example", zone="us-east1-b"))
+
+@app.function(image=Image.from_registry("python:3.12"),
+              accelerator=Accelerator(min_memory_gb=24), workload=work)
+def encode(batch):
+    return len(batch)  # Replace with the workload being measured.
+
+if __name__ == "__main__":
+    for candidate in encode.plan("gcp")["candidates"]:
+        print(candidate["machine"], candidate["performance"], candidate["estimate"]["total_usd"])
+    for row in performance.compare(work):
+        print(row["model"], row["samples"], row["median_seconds"], row["units_per_second"])
+```
+
+The example only plans. The driver records samples when you actually submit
+jobs. Set `fn.with_options(workload=work)` per batch or pass `workload=None`
+to disable learning. The key and units define the comparison group even
+across functions. Avoid reusing the same key for unrelated jobs.
+
+Workers with `accelerator=` or `workload=` include discovery evidence in
+their metrics. An attached, successful first attempt contributes its own
+call time when the receipt matches the invocation and a single homogeneous
+device group matches the requested count. GCE and EC2 also need matching
+allocation evidence. Check `execution.performance_sample` on the receipt.
+Detached, dry-run, failed and retried jobs do not automatically train the
+estimator. Discovery alone does not add a timing.
+
+The local history at `$XDG_STATE_HOME/runplz/performance.sqlite` defaults to
+`~/.local/state/runplz/performance.sqlite`. It retains the latest 51 samples
+per workload and target. Only samples from the last 30 days count. A target
+includes backend, machine type for GCE and EC2, device model, runtime, kind
+and device count. For a Slurm alias set
+`Device("gpu:site_amd", "rocm", model="AMD Instinct MI300X", count=4)`
+using the exact model name from discovery. Modal alternatives appear in
+`plan["worker"]["performance"]`.
+
+You can also import a trusted measurement from a separate benchmark. For
+example, for one L4 on GCE pass the measured callable time in seconds.
+
+```python
+from runplz import Device
+
+def add_result(seconds, run_id):
+    return performance.record(work, Device("L4", "cuda"), seconds,
+                              backend="gcp", machine="g2-standard-4", sample_id=run_id)
+```
+
+Use a distinct opaque ID per benchmark run. Duplicate IDs in the retained
+history are ignored. No arguments, logs, image names or paths are stored.
+For unsupported discovery tools, explicit records can still be compared
+by device family.
+
+At least three fresh samples give a median and an observed minimum-to-maximum
+range for an exact batch size. Throughput is units divided by the median.
+One or two samples give `limited` evidence. An unseen target remains
+`unknown`. There is no extrapolation across GPU generations or device
+counts. These are empirical measurements of the callable, excluding queue,
+setup, staging and publication. The range is not a confidence interval.
+Planning applies the measured range to the existing billing model unless
+you supply `duration_seconds`. Include overhead explicitly for budget limits.
+Estimates never reorder candidates or authorize a launch.
+
 ## Request accelerators by capability
 
 Use `accelerator=` to describe the hardware a stage can use. This example

@@ -185,6 +185,7 @@ Backends shell out to standard vendor CLIs you already authenticate with (`docke
 ## Documentation
 
 - [**Worker reuse and intermediate cleanup**](docs/reuse-and-retention.md) covers bounded GCE scopes, verified input caching, retention classes and exact-version expiry.
+- [**Discover hardware and estimate performance**](docs/planning.md#discover-hardware-and-estimate-performance) covers `runplz hardware`, measurements from real jobs, throughput and candidate-specific cost estimates.
 - [**Request accelerators by capability**](docs/planning.md#request-accelerators-by-capability) covers device memory, runtimes, precision, CUDA compute capability and site-defined Slurm devices.
 - [**Compare independent targets**](docs/planning.md#compare-independent-targets-for-one-function) shows how to schedule one function on different machines and backends with `with_options(...).for_backend(...)`.
 - [**Placement, quotas and group monitoring**](docs/planning.md) covers rate files, reservations, transfer budgets and offline timelines.

@@ -467,3 +467,33 @@ six skips and 95.56% coverage. The documentation example returned eligible
 GCE, EC2, Modal and site-defined Slurm devices. Generated Slurm scripts
 passed shell syntax checks. No hardware or provider allocations were made.
 Release checks and publication follow the branch review.
+
+## Automatic discovery and workload performance (5.16.0)
+
+- [x] Add bounded read-only, dependency-free local probes for NVIDIA CUDA,
+  AMD ROCm, Intel Level Zero and Apple Metal. Expose sanitized JSON and
+  Device objects. Distinguish unsupported, missing, failed and partial reads.
+  Do not infer free capacity, assigned devices or dedicated RAM from host RAM.
+- [x] Collect hardware automatically on accelerator or opted-in workload
+  runs in worker metrics. Preserve runtime isolation and prevent probe
+  failures or missing tools from failing the job. Measure just the callable.
+- [x] Add an opt-in, versioned workload key and unit count. Store successful,
+  matched first attempts locally in SQLite. Deduplicate by sample ID. Exclude
+  retries, stale receipts, failed delivery, unknown or mixed devices and dry
+  runs. Allow explicit measurements for workloads benchmarked elsewhere.
+- [x] Compare exact batch sizes and targets across families by median duration,
+  observed range and throughput. Keep cold targets unknown. Use fresh samples
+  only, with at least three per target before influencing price. Respect
+  explicit duration ranges. Never allocate or reorder resources while planning.
+- [x] Verify probes, malformed responses, worker metrics, concurrent updates,
+  isolation, planning and prices offline. Smoke-test the local hardware and
+  isolated wheel. Run format, lint, tests and ship via the versioned PR.
+
+### Review
+
+Format, lint and all 2,461 tests passed with six skips and 95.62% coverage.
+A local host-mode smoke test detected Apple M1 Pro via Metal, executed
+three generated job scripts without a scheduler and verified per-run
+measurement capture and planning in an isolated history. This checked the
+data path only. CUDA, ROCm and Level Zero probes used offline fixtures.
+The release PR tracks CI and publication.

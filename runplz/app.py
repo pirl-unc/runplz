@@ -43,7 +43,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
 
-from runplz import accelerators, monitor
+from runplz import accelerators, monitor, performance
 from runplz.backends import registry
 from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
@@ -476,6 +476,7 @@ class Function:
         image: Image,
         gpu: Optional[Union[str, Sequence[str]]],
         accelerator: Optional[accelerators.Accelerator] = None,
+        workload: Optional[performance.Workload] = None,
         timeout: int,
         env: dict,
         min_cpu: Optional[float] = None,
@@ -499,6 +500,9 @@ class Function:
                 raise TypeError("Expected accelerator=Accelerator(...)")
             if gpu is not None or min_gpu_memory is not None or resolved_min_gpus != 1:
                 raise ValueError("Use accelerator instead of gpu, min_gpus or min_gpu_memory")
+        if workload is not None and not isinstance(workload, performance.Workload):
+            raise TypeError("Expected workload=Workload(...)")
+        self.workload = workload
         self.accelerator = accelerator
         normalized_gpu = _normalize_gpu_spec(fn_name, gpu)
         _validate_resources(
@@ -549,6 +553,7 @@ class Function:
             "image",
             "gpu",
             "accelerator",
+            "workload",
             "min_cpu",
             "min_memory",
             "min_gpu_memory",
@@ -593,6 +598,7 @@ class Function:
             image=overrides.get("image", self.image),
             gpu=overrides.get("gpu", self.gpu),
             accelerator=overrides.get("accelerator", self.accelerator),
+            workload=overrides.get("workload", self.workload),
             min_cpu=overrides.get("min_cpu", self.min_cpu),
             min_memory=overrides.get("min_memory", self.min_memory),
             min_gpu_memory=overrides.get("min_gpu_memory", self.min_gpu_memory),
@@ -1276,6 +1282,7 @@ class App:
         image: Image,
         gpu: Optional[Union[str, Sequence[str]]] = None,
         accelerator: Optional[accelerators.Accelerator] = None,
+        workload: Optional[performance.Workload] = None,
         min_cpu: Optional[float] = None,
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
@@ -1299,6 +1306,7 @@ class App:
                 image=image,
                 gpu=gpu,
                 accelerator=accelerator,
+                workload=workload,
                 min_cpu=min_cpu,
                 min_memory=min_memory,
                 min_gpu_memory=min_gpu_memory,
@@ -1638,6 +1646,10 @@ class App:
                     "RUNPLZ_MIN_GPUS": str(function.min_gpus or 1),
                 }
             )
+        if function.workload is not None and not dry_run:
+            function = function.with_options(
+                env={**function.env, "RUNPLZ_PERFORMANCE_ID": invocation.identity["invocation_id"]}
+            )
         if not detached and not dry_run:
             clear_rpc_result(resolved_out)
             clear_run_metrics(resolved_out)
@@ -1678,6 +1690,11 @@ class App:
         finally:
             metrics = read_run_metrics(resolved_out) or {} if not detached and not dry_run else {}
             execution = invocation.finish(detached, run_exc, metrics)
+            if function.workload is not None and not dry_run and not detached:
+                count = function.accelerator.count if function.accelerator else function.min_gpus
+                execution["performance_sample"] = performance.observe(
+                    function.workload, execution, metrics, expected_count=count
+                )
             if not dry_run and detached and run_exc is None:
                 from runplz.metrics import record_execution
 
@@ -1698,6 +1715,13 @@ class App:
                         backend_metrics,
                         {"attempts": _attempt},
                     )
+                    # A reused output directory can still contain a previous
+                    # receipt. These measurements belong to this worker alone.
+                    for field in ("hardware", "performance_id", "callable_seconds"):
+                        if field in worker_metrics:
+                            merged[field] = worker_metrics[field]
+                        else:
+                            merged.pop(field, None)
                     update_receipt_metrics(
                         target_out,
                         merged,

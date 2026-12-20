@@ -1,6 +1,7 @@
 """`runplz` CLI.
 
 Usage:
+    runplz hardware [--runtime RUNTIME]
     runplz local <script.py>
     runplz brev --instance my-gpu-box <script.py>
     runplz ssh  --host gpu.example.com <script.py>
@@ -55,6 +56,17 @@ def main(argv=None):
         pass
 
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "hardware":
+        from runplz.hardware import discover
+
+        parser = argparse.ArgumentParser(
+            prog="runplz hardware", description="Inspect locally visible accelerators."
+        )
+        parser.add_argument("--runtime", choices=("cuda", "rocm", "level-zero", "metal"))
+        parser.add_argument("--json", action="store_true", help="Emit compact JSON.")
+        options = parser.parse_args(argv_list[1:])
+        print(json.dumps(discover(runtime=options.runtime), indent=None if options.json else 2))
+        return 0
     if argv_list and argv_list[0] == "group":
         return _group_main(argv_list[1:])
     if argv_list and argv_list[0] == "ps":
@@ -996,6 +1008,8 @@ def _plan_main(argv):
             )
             for reason in candidate["estimate"]["unknowns"]:
                 print(" ", reason)
+            if "performance" in candidate:
+                print("  Performance", candidate["performance"])
             if "quota" in candidate:
                 print("  Quota", candidate["quota"])
     return 0 if report["ok"] else 2
