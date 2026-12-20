@@ -34,6 +34,7 @@ PUBLIC_MODULES = (
         "runplz.quota",
         "runplz.inventory",
         "runplz.network",
+        "runplz.telemetry",
         "runplz.readiness",
         "runplz.locality",
         "runplz.monitor",

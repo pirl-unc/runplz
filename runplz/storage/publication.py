@@ -38,6 +38,8 @@ __all__ = [
 ]
 
 import concurrent.futures
+import contextvars
+import hashlib
 import json
 import os
 import tempfile
@@ -47,6 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Sequence, Union
 
+from runplz import telemetry
 from runplz.storage.collection import (
     CollectionEntry,
     CollectionFilter,
@@ -288,6 +291,7 @@ class PublicationReceipt:
     created_at: str = ""
     schema_version: int = 2
     legacy_receipt: Optional[dict[str, Any]] = None
+    progress: Optional[dict] = None
 
     @property
     def delivery_ok(self) -> bool:
@@ -322,6 +326,8 @@ class PublicationReceipt:
             "overlaps": {path: list(names) for path, names in self.overlaps},
             "destinations": [d.to_dict() for d in self.destinations],
         }
+        if self.progress is not None:
+            doc["progress"] = self.progress
         if self.legacy_receipt is not None:
             doc["legacy_receipt"] = self.legacy_receipt
         return doc
@@ -368,6 +374,7 @@ class PublicationReceipt:
             created_at=str(data.get("created_at", "")),
             schema_version=2,
             legacy_receipt=data.get("legacy_receipt"),
+            progress=data.get("progress"),
         )
 
 
@@ -423,6 +430,33 @@ def _check_existing_verified(
         info = provider.stat(ref, profile=profile)
     except StorageNotFoundError:
         return None
+    if ref.scheme == "gs" and os.environ.get("RUNPLZ_GCS_COMPOSITE_PARTS", "0") != "0":
+        # Caller metadata alone cannot prove a previously published generation.
+        from runplz.storage.ranges import worker_budget
+
+        if not info.version or info.size is None:
+            return None
+        pinned = replace(ref, version=info.version)
+        budget = worker_budget()
+        size = min(8 * 1024**2, budget.max_bytes)
+        digest = hashlib.sha256()
+        with telemetry.timed("verification"):
+            for pos in range(0, info.size, size):
+                length = min(size, info.size - pos)
+                with (
+                    budget.stream(length, None),
+                    provider.open_read(
+                        pinned, profile=profile, offset=pos, length=length
+                    ) as stream,
+                ):
+                    chunk = stream.read(length)
+                    if len(chunk) != length:
+                        return None
+                    digest.update(chunk)
+                    del chunk
+        return (
+            (info.version, info.etag) if "sha256:" + digest.hexdigest() == expected_sha256 else None
+        )
     if info.digest is not None:
         if info.digest == expected_sha256:
             return info.version, info.etag
@@ -447,7 +481,8 @@ def _publish_single_file(
     profile: Any,
 ) -> tuple[PublishedFile, int, int]:
     """Upload or skip-verify one file, returning ``(PublishedFile, uploaded, skipped)``."""
-    expected_digest = compute_sha256_file(local_path)
+    with telemetry.timed("digest"):
+        expected_digest = compute_sha256_file(local_path)
     size = local_path.stat().st_size
     obj_ref = dest_root.join(rel)
 
@@ -470,21 +505,23 @@ def _publish_single_file(
             )
 
     overwrite = dest.conflict_policy == "overwrite"
-    info = provider.put(
-        obj_ref,
-        local_path,
-        overwrite=overwrite,
-        if_none_match=not overwrite,
-        expected_digest=expected_digest,
-        profile=profile,
-    )
-    _verify_remote_object(
-        obj_ref,
-        expected_digest,
-        info_digest=info.digest,
-        provider=provider,
-        profile=profile,
-    )
+    with telemetry.timed("upload"):
+        info = provider.put(
+            obj_ref,
+            local_path,
+            overwrite=overwrite,
+            if_none_match=not overwrite,
+            expected_digest=expected_digest,
+            profile=profile,
+        )
+    with telemetry.timed("verification"):
+        _verify_remote_object(
+            obj_ref,
+            expected_digest,
+            info_digest=info.digest,
+            provider=provider,
+            profile=profile,
+        )
     return (
         PublishedFile(
             path=rel,
@@ -593,6 +630,7 @@ def _publish_one_destination(
             ) as pool:
                 future_to_idx = {
                     pool.submit(
+                        contextvars.copy_context().run,
                         _publish_single_file,
                         rel,
                         local_path,
@@ -633,7 +671,8 @@ def _publish_one_destination(
             "total_bytes": sum(f.size for f in published_files),
             "files": [f.to_dict() for f in published_files],
         }
-        commit = _commit_manifest(dest, manifest_payload, manifest_ref, provider, profile)
+        with telemetry.timed("manifest"):
+            commit = _commit_manifest(dest, manifest_payload, manifest_ref, provider, profile)
         return DestinationStatus(
             **commit,
             name=dest.name,
@@ -696,20 +735,21 @@ def publish_outputs(
     files = _scan_output_tree(Path(out_dir))
     overlaps = detect_destination_overlaps([rel for rel, _ in files], destinations)
 
-    statuses: list[DestinationStatus] = []
-    for dest in destinations:
-        statuses.append(
-            _publish_one_destination(
-                dest,
-                files,
-                run_id=rid,
-                attempt_id=aid,
-                compute_status=compute_status,
-                ephemeral_worker=ephemeral_worker,
-                volume_id_resolver=volume_id_resolver,
-                max_workers=max_workers,
+    with telemetry.measure() as stats:
+        statuses: list[DestinationStatus] = []
+        for dest in destinations:
+            statuses.append(
+                _publish_one_destination(
+                    dest,
+                    files,
+                    run_id=rid,
+                    attempt_id=aid,
+                    compute_status=compute_status,
+                    ephemeral_worker=ephemeral_worker,
+                    volume_id_resolver=volume_id_resolver,
+                    max_workers=max_workers,
+                )
             )
-        )
 
     # If at least one durable retained destination succeeded with all files, retry
     # of other destinations does NOT require the original ephemeral worker!
@@ -732,6 +772,7 @@ def publish_outputs(
         compute_status=compute_status,
         compute_exit_code=compute_exit_code,
         destinations=tuple(statuses),
+        progress=stats.data,
         local_collection_status="not_requested",
         overlaps=overlaps,
         backend=backend,

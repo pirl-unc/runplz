@@ -37,6 +37,7 @@ __all__ = [
 
 import base64
 import concurrent.futures
+import contextvars
 import hashlib
 import hmac
 import http.client
@@ -56,6 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Optional, Union
 
+from runplz import telemetry
 from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
@@ -2295,6 +2297,170 @@ class GCSProvider(StorageProvider):
             bytes_transferred=stats.bytes_transferred,
         )
 
+    def _composite(
+        self, ref, path, *, parts, budget, profile, expected_digest, precondition, cancel
+    ):
+        """Compose at most 32 generation-pinned objects after server checksum verification."""
+        from uuid import uuid4
+
+        size = path.stat().st_size
+        bucket, key = _split_bucket_key(ref)
+        base = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/"
+        upload = uuid4().hex
+        block = min(
+            self._multipart_part_size, budget.max_bytes // min(parts, budget.max_concurrency)
+        )
+        chunk_size = max(1, block // DEFAULT_STREAM_CHUNK_BYTES) * DEFAULT_STREAM_CHUNK_BYTES
+        span = (size + parts - 1) // parts
+        sources = []
+        digest = hashlib.sha256()
+        # Tie the checksummed component boundaries to the caller's exact SHA-256.
+        with telemetry.timed("digest"), path.open("rb") as src, budget.stream(chunk_size, cancel):
+            for start in range(0, size, span):
+                length = min(span, size - start)
+                remaining = length
+                md5 = hashlib.md5(usedforsecurity=False)
+                while remaining:
+                    check_cancelled(cancel)
+                    buf = src.read(min(chunk_size, remaining))
+                    if not buf:
+                        raise StorageIntegrityError("Source changed during upload")
+                    md5.update(buf)
+                    digest.update(buf)
+                    remaining -= len(buf)
+                    del buf
+                sources.append((start, length, base64.b64encode(md5.digest()).decode()))
+        actual = "sha256:" + digest.hexdigest()
+        if expected_digest:
+            verify_digest_value(expected_digest, actual)
+        owned = {}
+        stop = threading.Event()
+        lock = threading.Lock()
+
+        def send(item):
+            start, length, checksum = item
+            name = f"{key}.runplz-{upload}-{start}"
+            part = StorageRef(scheme="gs", location=bucket + "/" + name, profile=ref.profile)
+
+            def opened():
+                f = path.open("rb")
+                f.seek(start)
+                return f
+
+            def verify(obj):
+                gen = str(obj.get("generation", ""))
+                if not gen.isdigit():
+                    raise StorageIntegrityError("No component generation")
+                with lock:
+                    owned[name] = gen
+                with telemetry.timed("verification"):
+                    if obj.get("md5Hash") != checksum or str(obj.get("size")) != str(length):
+                        raise StorageIntegrityError("GCS component checksum mismatch")
+
+            check_cancelled(cancel)
+            with budget.stream(chunk_size, stop):
+                check_cancelled(stop)
+                self._put_resumable(
+                    part,
+                    chunk_size=chunk_size,
+                    total_size=length,
+                    actual_digest=actual,
+                    open_reader=opened,
+                    owns_reader=True,
+                    overwrite=False,
+                    if_match=None,
+                    if_none_match=True,
+                    profile=profile,
+                    cancel=cancel,
+                    component=(upload, verify, stop),
+                )
+            return {"name": name, "generation": owned[name]}
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(parts, 8, budget.max_concurrency)
+            ) as pool:
+                futures = [pool.submit(contextvars.copy_context().run, send, s) for s in sources]
+                try:
+                    for fut in concurrent.futures.as_completed(futures):
+                        fut.result()
+                except BaseException:
+                    stop.set()
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+            check_cancelled(cancel)
+            payload = {
+                "sourceObjects": [f.result() for f in futures],
+                "destination": {"metadata": {"runplz-sha256": actual}},
+            }
+            url = base + urllib.parse.quote(key, safe="") + "/compose"
+            if precondition is not None:
+                url += "?" + urllib.parse.urlencode({"ifGenerationMatch": precondition})
+            resp = self._request(
+                "POST",
+                url,
+                profile=profile,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(payload).encode(),
+            )
+            _raise_for_http_status(resp, method="POST", url="GCS compose")
+            result = json.loads(resp.body)
+            gen = str(result.get("generation", ""))
+            if not gen.isdigit() or str(result.get("size")) != str(size):
+                raise StorageIntegrityError("Invalid GCS compose receipt")
+            return ObjectInfo(
+                ref=StorageRef(
+                    scheme="gs",
+                    location=ref.location,
+                    provider=self.name,
+                    profile=ref.profile,
+                    version=gen,
+                    digest=actual,
+                ),
+                size=size,
+                is_dir=False,
+                version=gen,
+                digest=actual,
+                etag=result.get("etag"),
+            )
+        finally:
+            # An interrupted final response can hide a committed component.
+            # Reconcile only objects with this upload's unique metadata.
+            failed = False
+            for start, _, _ in sources:
+                name = f"{key}.runplz-{upload}-{start}"
+                url = base + urllib.parse.quote(name, safe="")
+                try:
+                    generation = owned.get(name)
+                    if not generation:
+                        info = self._request("GET", url, profile=profile)
+                        if info.status == 404:
+                            continue
+                        _raise_for_http_status(info, method="GET", url="GCS component")
+                        data = json.loads(info.body)
+                        if data.get("metadata", {}).get("runplz-upload") != upload:
+                            continue
+                        generation = str(data["generation"])
+                        if not generation.isdigit():
+                            raise ValueError()
+                    delete = (
+                        url
+                        + "?"
+                        + urllib.parse.urlencode(
+                            dict(generation=generation, ifGenerationMatch=generation)
+                        )
+                    )
+                    result = self._request("DELETE", delete, profile=profile)
+                    if result.status not in (200, 204, 404):
+                        failed = True
+                except Exception:
+                    failed = True
+            if failed:
+                raise StorageTransientError(
+                    "Unconfirmed GCS component cleanup. Check bucket lifecycle."
+                )
+
     def _put_resumable(
         self,
         ref: StorageRef,
@@ -2308,6 +2474,8 @@ class GCSProvider(StorageProvider):
         if_match: Optional[str],
         if_none_match: bool,
         profile: Optional[StorageProfile],
+        cancel=None,
+        component=None,
     ) -> ObjectInfo:
         bucket, key = _split_bucket_key(ref)
         params: dict[str, str] = {"uploadType": "resumable", "name": key}
@@ -2319,7 +2487,10 @@ class GCSProvider(StorageProvider):
             f"{self._endpoint(profile)}/upload/storage/v1/b/{bucket}/o"
             f"?{urllib.parse.urlencode(sorted(params.items()))}"
         )
-        meta_body = json.dumps({"metadata": {"runplz-sha256": actual_digest}}).encode("utf-8")
+        metadata = (
+            {"runplz-upload": component[0]} if component else {"runplz-sha256": actual_digest}
+        )
+        meta_body = json.dumps({"metadata": metadata}).encode()
         init_headers = {
             "Content-Type": "application/json; charset=UTF-8",
             "Content-Length": str(len(meta_body)),
@@ -2341,7 +2512,10 @@ class GCSProvider(StorageProvider):
         try:
             offset = 0
             while offset < total_size:
-                chunk = reader.read(chunk_size)
+                check_cancelled(cancel)
+                if component:
+                    check_cancelled(component[2])
+                chunk = reader.read(min(chunk_size, total_size - offset))
                 if not chunk:
                     break
                 end = offset + len(chunk) - 1
@@ -2352,7 +2526,11 @@ class GCSProvider(StorageProvider):
                 }
                 last_exc: Optional[Exception] = None
                 resp: Optional[HttpResponse] = None
-                for _ in range(_PART_UPLOAD_RETRIES):
+                for attempt in range(_PART_UPLOAD_RETRIES):
+                    check_cancelled(cancel)
+                    if attempt:
+                        telemetry.progress(retries=1)
+                    started = time.monotonic()
                     try:
                         cand = self._request(
                             "PUT",
@@ -2375,9 +2553,18 @@ class GCSProvider(StorageProvider):
                         break
                     except StorageTransientError as exc:
                         last_exc = exc
+                    finally:
+                        if attempt:
+                            telemetry.progress(retry_seconds=time.monotonic() - started)
                 if resp is None:
                     assert last_exc is not None
                     raise last_exc
+                if component and (
+                    resp.status not in ((200, 201) if is_final else (308,))
+                    or (not is_final and resp.header("range") != f"bytes=0-{end}")
+                ):
+                    raise StorageIntegrityError("Invalid GCS acknowledged range")
+                telemetry.progress(uploaded_bytes=len(chunk))
                 final_resp = resp
                 offset += len(chunk)
                 del chunk
@@ -2394,6 +2581,8 @@ class GCSProvider(StorageProvider):
         obj = (
             json.loads(final_resp.body.decode("utf-8")) if (final_resp and final_resp.body) else {}
         )
+        if component:
+            component[1](obj)
         gen = str(obj.get("generation") or "") or None
         return ObjectInfo(
             ref=StorageRef(
@@ -2422,7 +2611,37 @@ class GCSProvider(StorageProvider):
         if_none_match: bool = False,
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
+        cancel=None,
+        composite_parts=None,
     ) -> ObjectInfo:
+        check_cancelled(cancel)
+        if composite_parts is None:
+            try:
+                composite_parts = int(os.environ.get("RUNPLZ_GCS_COMPOSITE_PARTS", "0"))
+            except ValueError as exc:
+                raise StorageConfigError("Invalid GCS component count") from exc
+        if type(composite_parts) is not int or composite_parts not in (0, *range(2, 33)):
+            raise StorageConfigError("Specify 0 or 2–32 GCS components")
+        if (
+            composite_parts
+            and isinstance(data, Path)
+            and data.stat().st_size > self._multipart_threshold
+        ):
+            if data.stat().st_size > 128 * 1024**3:
+                raise StorageConfigError("Composite staging exceeds 128 GiB limit")
+            try:
+                return self._composite(
+                    ref,
+                    data,
+                    parts=composite_parts,
+                    budget=self._transfer_budget or worker_budget(),
+                    profile=profile,
+                    expected_digest=expected_digest,
+                    precondition="0" if if_none_match or not overwrite else if_match,
+                    cancel=cancel,
+                )
+            except (ValueError, KeyError, AttributeError, TypeError) as exc:
+                raise StorageIntegrityError("Malformed GCS upload response") from exc
         adapter = self._maybe_obstore(ref, profile)
         if adapter is not None:
             _, key = _split_bucket_key(ref)
@@ -2448,6 +2667,7 @@ class GCSProvider(StorageProvider):
                 return self._put_resumable(
                     ref,
                     chunk_size=chunk_size,
+                    cancel=cancel,
                     total_size=total_size,
                     actual_digest=actual_digest,
                     open_reader=open_reader,
@@ -2480,6 +2700,8 @@ class GCSProvider(StorageProvider):
             resp = self._request("POST", url, profile=profile, headers=headers, body=payload)
             _raise_for_http_status(resp, method="POST", url=url)
             payload_size = len(payload)
+            if isinstance(data, Path):
+                telemetry.progress(uploaded_bytes=payload_size)
             del payload
         obj = json.loads(resp.body.decode("utf-8")) if resp.body else {}
         gen = str(obj.get("generation") or "") or None
