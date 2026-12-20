@@ -51,6 +51,7 @@ _NAMES = (
     "backend",
     "stage",
     "zone",
+    "zone_id",
     "region",
     "machine",
     "gpu",

@@ -8,13 +8,23 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from runplz.backends import gcp
 from runplz.backends.provisioning import GCP_GPUS, n1_attachment_counts
 from runplz.config import FlexStart, GcpConfig
 from runplz.planning import hardware
 
-__all__ = ["Scope", "snapshot", "forecast", "status", "bucket_location"]
+__all__ = [
+    "Scope",
+    "snapshot",
+    "forecast",
+    "status",
+    "bucket_location",
+    "Ec2Placement",
+    "resolve_subnet",
+    "ec2_quota",
+]
 
 
 def _identifier(value):
@@ -107,6 +117,127 @@ def _aws(scope, service, action, *args):
 def _account(scope):
     if _aws(scope, "sts", "get-caller-identity").get("Account") != scope.account:
         raise ValueError("AWS identity outside approved account")
+
+
+@dataclass(frozen=True)
+class Ec2Placement:
+    """An account-relative AZ name pinned to an observed subnet and stable zone ID."""
+
+    scope: Scope
+    subnet_id: str
+    zone: str
+    zone_id: str
+    observed_at: float
+    ttl_seconds: int
+
+    def validate(self, *, live=False):
+        if self.scope.provider != "aws" or self.zone not in self.scope.zones:
+            raise ValueError("EC2 placement outside approved scope")
+        if status(vars(self)) == "stale":
+            raise ValueError("Expired subnet resolution. Resolve the subnet again.")
+        if live:
+            current = resolve_subnet(self.scope, self.subnet_id)
+            if (current.zone, current.zone_id) != (self.zone, self.zone_id):
+                raise ValueError("EC2 placement changed since planning")
+
+
+def resolve_subnet(scope: Scope, subnet_id: str, *, ttl_seconds=300) -> Ec2Placement:
+    """Read STS and EC2 only. Fail closed on incomplete or ambiguous placement."""
+    if (
+        scope.provider != "aws"
+        or not isinstance(subnet_id, str)
+        or not re.fullmatch("subnet-[0-9a-f]+", subnet_id)
+    ):
+        raise ValueError("Expected an AWS scope and an explicit subnet ID")
+    stamp = scope.observation("ec2.describe-subnets", ttl_seconds)
+    try:
+        _account(scope)
+        rows = _aws(scope, "ec2", "describe-subnets", "--subnet-ids", subnet_id)["Subnets"]
+        if len(rows) != 1 or rows[0]["SubnetId"] != subnet_id or rows[0]["State"] != "available":
+            raise ValueError("Expected one available EC2 subnet")
+        zone = rows[0]["AvailabilityZone"]
+        zone_id = _identifier(rows[0]["AvailabilityZoneId"])
+        if zone not in scope.zones or rows[0]["OwnerId"] != scope.account:
+            raise ValueError("EC2 subnet outside approved scope")
+        zones = _aws(scope, "ec2", "describe-availability-zones", "--zone-names", zone)[
+            "AvailabilityZones"
+        ]
+        if (
+            len(zones) != 1
+            or zones[0]["RegionName"] != scope.region
+            or zones[0]["ZoneName"] != zone
+            or zones[0]["ZoneId"] != zone_id
+        ):
+            raise ValueError("EC2 subnet zone identity mismatch")
+    except _READ_ERRORS as exc:
+        raise ValueError("Could not verify EC2 subnet and identity") from exc
+    return Ec2Placement(scope, subnet_id, zone, zone_id, stamp["observed_at"], ttl_seconds)
+
+
+def _usage(scope, metric):
+    # Use the pool's own dimensions. Inferring from visible instances misses
+    # other consumers and in-flight Spot requests.
+    dimensions = metric["MetricDimensions"]
+    if (
+        not dimensions
+        or metric["MetricNamespace"] != "AWS/Usage"
+        or metric["MetricName"] != "ResourceCount"
+    ):
+        return {}
+    now = time.time()
+    points = _aws(
+        scope,
+        "cloudwatch",
+        "get-metric-statistics",
+        "--namespace",
+        "AWS/Usage",
+        "--metric-name",
+        "ResourceCount",
+        "--dimensions",
+        json.dumps([{"Name": k, "Value": v} for k, v in dimensions.items()]),
+        "--period",
+        "60",
+        "--statistics",
+        "Maximum",
+        "--start-time",
+        datetime.fromtimestamp(now - 900, timezone.utc).isoformat(),
+        "--end-time",
+        datetime.fromtimestamp(now, timezone.utc).isoformat(),
+    )["Datapoints"]
+    samples = []
+    for point in points:
+        stamp = datetime.fromisoformat(point["Timestamp"].replace("Z", "+00:00"))
+        if stamp.tzinfo is not None:
+            samples.append((stamp.timestamp(), point["Maximum"]))
+    if not samples:
+        return {}
+    observed, usage = max(samples)
+    return {"usage": usage, "usage_observed_at": observed}
+
+
+def ec2_quota(scope: Scope, names):
+    """Read exact regional Service Quotas pools and their latest usage samples."""
+    if scope.provider != "aws":
+        raise ValueError("Expected AWS scope")
+    result = {}
+    try:
+        _account(scope)
+        entries = _aws(scope, "service-quotas", "list-service-quotas", "--service-code", "ec2")[
+            "Quotas"
+        ]
+        for entry in entries:
+            name = entry["QuotaName"]
+            if name not in names or entry.get("GlobalQuota"):
+                continue
+            row = {"limit": entry["Value"], "code": entry["QuotaCode"]}
+            result[name] = row
+            try:
+                row.update(_usage(scope, entry["UsageMetric"]))
+            except (*_READ_ERRORS, ValueError):
+                pass  # Preserve the limit even when CloudWatch access is denied.
+    except _READ_ERRORS:
+        return {}
+    return result
 
 
 def _gce(scope, kind, zone, machines=None):
@@ -378,6 +509,8 @@ def _aws_forecast(scope, candidate, count):
     zone = candidate["zone"]
     zones = _aws(scope, "ec2", "describe-availability-zones", "--zone-names", zone)
     ids = {z["ZoneId"] for z in zones["AvailabilityZones"] if z["ZoneName"] == zone}
+    if candidate.get("zone_id") and ids != {candidate["zone_id"]}:
+        raise ValueError("EC2 forecast zone ID outside approved scope")
     data = _aws(
         scope,
         "ec2",
@@ -405,6 +538,7 @@ def forecast(scope: Scope, candidate, *, vm_count=1, ttl_seconds=60):
         or candidate.get("region") != scope.region
         or candidate.get("zone") not in scope.zones
         or (scope.provider == "gcp" and candidate.get("project") != scope.account)
+        or (scope.provider == "aws" and candidate.get("project") not in (None, scope.account))
     ):
         raise ValueError("Candidate outside approved scope")
     _identifier(candidate["machine"])
@@ -420,6 +554,7 @@ def forecast(scope: Scope, candidate, *, vm_count=1, ttl_seconds=60):
             for k in (
                 "machine",
                 "zone",
+                "zone_id",
                 "accelerator",
                 "provisioning",
                 "worker_lifetime_seconds",

@@ -365,7 +365,7 @@ format, lint, offline tests, PR checks, clean-main deploy and wheel checks.
   profiles, make checks explicit and use immutable offline images.
 - [x] Fast verified publication and active telemetry (#319, #323). Share a
   bounded redacted transport and terminal reconciliation across backends.
-- [ ] Scoped EC2 placement and quota (#321). Verify subnet and identity,
+- [x] Scoped EC2 placement and quota (#321). Verify subnet and identity,
   preserve uncertainty, track reservations and confirm teardown.
 
 ### Review
@@ -414,3 +414,29 @@ Format, lint and a clean full run passed with 2,367 tests, six skips and
 95.49% coverage. A 512 MiB synthetic transport comparison measured 110.9
 MiB/s sequentially and 232.6 MiB/s with four parts. See docs/planning.md
 for CPU, memory, operation counts and limitations. No live uploads.
+
+### 5.14.0 – Scoped EC2 dispatch and independent targets (#321)
+
+- [x] Resolve an explicit subnet against the inventory account, profile,
+  region, allowed zone and stable AZ ID. Bind the verified facts to plans
+  and refresh them before each launch, rejecting stale or changed evidence.
+- [x] Read regional EC2 vCPU quotas and timestamped usage for the exact
+  purchasing model and family pool. Include pending claims across zones.
+  Surface missing permissions, usage, shapes and stale data as unknown.
+- [x] Exhaust only approved types on definitive stockouts. Keep ambiguous
+  create failures terminal. Verify ownership before scoped teardown and
+  wait for confirmation. Surface limits of launcher-dependent cleanup.
+- [x] Bind independent function handles to different backends and resource
+  options. Preserve source binding, explicit routing and per-job policy.
+  Document offline comparison, quota checks and explicit dispatch.
+- [x] Exercise simulated identities, AZ aliases, quota pools, loss of
+  contact, fallback, cleanup and cross-backend execution. Run formatting,
+  lint, the full suite, CI and publish from clean main after merge.
+
+### Review
+
+Format and lint passed. The full suite passed with 2,402 tests, six
+skips and 95.51% coverage. A second run of the documented scheduling
+example planned local, GCE and EC2 targets with simulated provider reads.
+Concurrent dispatch used independent output directories. No paid calls.
+CI and publication are tracked on the release PR.

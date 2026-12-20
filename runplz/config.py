@@ -32,7 +32,10 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from runplz.inventory import Ec2Placement
 
 from runplz.readiness import NativeEnvironment, Profile, Receipt
 
@@ -487,8 +490,21 @@ class AwsConfig:
     inactivity_action: str = "diagnose"
     ssh_ready_wait_seconds: int = 1800
     dry_run: bool = False
+    # A read-only subnet resolution pins the launch profile, account and AZ.
+    placement: Optional["Ec2Placement"] = None
 
     def __post_init__(self):
+        if self.placement is not None:
+            from runplz.inventory import Ec2Placement
+
+            if not isinstance(self.placement, Ec2Placement):
+                raise ValueError("Expected a resolved EC2 placement")
+            if self.region != self.placement.scope.region or self.subnet_id not in (
+                None,
+                self.placement.subnet_id,
+            ):
+                raise ValueError("AwsConfig conflicts with resolved EC2 placement")
+            object.__setattr__(self, "subnet_id", self.placement.subnet_id)
         _validate_remote_common("AwsConfig", self, valid_on_finish=_VALID_CLOUD_ON_FINISH)
         _validate_ssh_key_path("AwsConfig", self.ssh_key_path)
         if not (self.region or "").strip():

@@ -15,6 +15,7 @@ launch a paid instance.
 
 import dataclasses
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -277,7 +278,12 @@ def run_with_retries(
         if total > 1:
             print(f"+ {label} attempt {attempt}/{total} started {started_at}", flush=True)
         try:
-            last = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            # An SDK retry could hide a lost launch response behind a later
+            # stockout, incorrectly authorizing a second paid placement.
+            env = None
+            if cmd[:3] == ["aws", "ec2", "run-instances"]:
+                env = {**os.environ, "AWS_MAX_ATTEMPTS": "1"}
+            last = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             elapsed_s = time.monotonic() - started
             print(
@@ -873,9 +879,13 @@ def is_capacity_error(err: str, cloud: str) -> bool:
             or "does not have enough resources available to fulfill the request" in low
         )
     if cloud == "aws":
-        return any(
-            pat in low
-            for pat in ("insufficientinstancecapacity", "instancecapacity", "spotmaxprice")
+        return bool(
+            re.fullmatch(
+                r"(?:an error occurred \(insufficientinstancecapacity\)"
+                r" when calling the runinstances operation: [^\n]*"
+                r"|insufficientinstancecapacity(?: for [\w.-]+)?)",
+                low.strip(),
+            )
         )
     return False
 

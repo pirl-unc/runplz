@@ -16,6 +16,7 @@ ssh wait until it times out.
 
 import json
 import math
+import re
 import subprocess
 
 from runplz import monitor
@@ -25,7 +26,10 @@ from runplz.backends.provisioning import (
     AWS_GPUS,
     AWS_RETRY_POLICY,
     AWS_TEARDOWN_POLICY,
+    NO_RETRIES,
+    CapacityExhausted,
     CloudCliError,
+    ProvisioningError,
     apply_teardown,
     gpu_candidates,
     gpu_count,
@@ -124,6 +128,26 @@ def list_jobs(*, region: str) -> list[JobRecord]:
     return rows
 
 
+def _profile(cfg):
+    return (
+        ["--profile", cfg.placement.scope.profile]
+        if cfg.placement and cfg.placement.scope.profile
+        else []
+    )
+
+
+def _verify_instance(cfg, instance, name, instance_id, machine):
+    placement = cfg.placement
+    if not isinstance(instance, dict) or (
+        instance.get("InstanceId") != instance_id
+        or instance.get("ClientToken") != name
+        or instance.get("SubnetId") != placement.subnet_id
+        or (instance.get("Placement") or {}).get("AvailabilityZone") != placement.zone
+        or instance.get("InstanceType") != machine
+    ):
+        raise ProvisioningError("EC2 instance identity or placement could not be confirmed")
+
+
 def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     cfg = resolve_backend_config(app, "aws", function)
     if not (cfg.key_name or "").strip():
@@ -147,7 +171,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     else:
         type_candidates = [resolve_instance_type(cfg, function)]
     instance_type = type_candidates[0]
-    state = {"instance_id": None}
+    state = {"instance_id": None, "machine": None}
 
     print(
         f"+ aws: name={name} region={cfg.region} instance-type={instance_type} "
@@ -158,7 +182,6 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     def provision():
         ami = cfg.ami or resolve_ami(cfg, function)
         created = None
-        last_exc = None
         from runplz.planning import hardware
 
         for idx, cand_type in enumerate(type_candidates):
@@ -168,8 +191,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 provisioning="spot" if cfg.spot else "on_demand",
                 capacity_attempts=idx + 1,
                 region=cfg.region,
+                zone=cfg.placement.zone if cfg.placement else None,
+                zone_id=cfg.placement.zone_id if cfg.placement else None,
                 **hardware("aws", cand_type, None),
             )
+            if cfg.placement:
+                cfg.placement.validate(live=not cfg.dry_run)
             try:
                 created = run_cli(
                     build_run_instances_command(
@@ -183,19 +210,19 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                     ),
                     label=f"aws ec2 run-instances ({name})",
                     timeout=900,
-                    policy=AWS_RETRY_POLICY,
+                    policy=NO_RETRIES,
                     dry_run=cfg.dry_run,
                     parse_json=True,
                 )
-                break
-            except CloudCliError as exc:
-                last_exc = exc
-                stockout = exc.kind == "capacity" and is_capacity_error(
-                    str(exc).split("  stderr: ", 1)[-1], "aws"
+            except (CloudCliError, OSError) as exc:
+                stockout = (
+                    isinstance(exc, CloudCliError)
+                    and exc.kind == "capacity"
+                    and is_capacity_error(str(exc).split("  stderr: ", 1)[-1], "aws")
                 )
                 monitor.event(
                     allocation="rejected" if stockout else "uncertain",
-                    reason=exc.kind,
+                    reason=exc.kind if isinstance(exc, CloudCliError) else "unknown",
                     no_worker_created=1 if stockout else None,
                 )
                 if idx + 1 < len(type_candidates) and stockout:
@@ -206,23 +233,38 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                         flush=True,
                     )
                     continue
-                raise last_exc
-        instance_id = _instance_id_from(created)
-        state["instance_id"] = instance_id
+                if stockout:
+                    raise CapacityExhausted(str(exc), attempts=idx + 1, waited_seconds=0) from exc
+                raise ProvisioningError(str(exc)) from exc
+            try:
+                instance_id = _instance_id_from(created, dry_run=cfg.dry_run)
+                if cfg.placement and not cfg.dry_run:
+                    _verify_instance(cfg, created["Instances"][0], name, instance_id, cand_type)
+            except ProvisioningError:
+                monitor.event(allocation="uncertain", no_worker_created=None)
+                raise
+            state.update(instance_id=instance_id, machine=cand_type)
+            break
+        instance_id = state["instance_id"]
+        if not instance_id:
+            raise ProvisioningError("No EC2 instance was confirmed")
         zone = (
             created["Instances"][0].get("Placement", {}).get("AvailabilityZone")
-            if isinstance(created, dict)
+            if created
             else None
         )
         monitor.event(allocated=True, zone=zone)
-        _wait_running(cfg, instance_id)
-        ip = _public_ip(cfg, instance_id)
+        try:
+            _wait_running(cfg, instance_id)
+            ip = _public_ip(cfg, instance_id)
+        except (CloudCliError, OSError) as exc:
+            raise ProvisioningError(str(exc)) from exc
         # The target is only knowable after the box exists, so the options
         # travel back with it.
         return (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
 
     def teardown():
-        apply_on_finish(cfg, state["instance_id"], name=name)
+        apply_on_finish(cfg, state["instance_id"], name=name, machine=state["machine"])
 
     if cfg.dry_run:
         # Show the whole command sequence without creating or dispatching
@@ -244,6 +286,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 "describe-instances",
                 "--region",
                 cfg.region,
+                *_profile(cfg),
                 "--instance-ids",
                 instance_id,
                 "--output",
@@ -365,6 +408,7 @@ def resolve_ami(cfg, function) -> str:
             "get-parameter",
             "--region",
             cfg.region,
+            *_profile(cfg),
             "--name",
             param,
             "--query",
@@ -415,6 +459,7 @@ def build_run_instances_command(
         "run-instances",
         "--region",
         cfg.region,
+        *_profile(cfg),
         "--image-id",
         ami,
         "--instance-type",
@@ -481,15 +526,19 @@ def build_run_instances_command(
     return cmd
 
 
-def _instance_id_from(created) -> str:
-    if created is None:  # dry-run
+def _instance_id_from(created, *, dry_run=False) -> str:
+    if dry_run:
         return "<instance-id-assigned-at-run-time>"
-    try:
-        instance_id = created["Instances"][0]["InstanceId"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise CloudCliError(
-            f"`aws ec2 run-instances` returned no instance id: {str(created)[:500]}"
-        ) from exc
+    rows = created.get("Instances") if isinstance(created, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ProvisioningError("Inconclusive EC2 launch response")
+    instance_id = rows[0].get("InstanceId")
+    if (
+        not isinstance(instance_id, str)
+        or not re.fullmatch(r"i-[a-zA-Z0-9]+", instance_id)
+        or not isinstance(rows[0].get("Placement", {}), dict)
+    ):
+        raise ProvisioningError("Invalid EC2 instance identity")
     print(f"+ aws: launched {instance_id}", flush=True)
     return instance_id
 
@@ -503,6 +552,7 @@ def _wait_running(cfg, instance_id: str) -> None:
             "instance-running",
             "--region",
             cfg.region,
+            *_profile(cfg),
             "--instance-ids",
             instance_id,
         ],
@@ -520,6 +570,7 @@ def _public_ip(cfg, instance_id: str) -> str:
             "describe-instances",
             "--region",
             cfg.region,
+            *_profile(cfg),
             "--instance-ids",
             instance_id,
             "--query",
@@ -545,7 +596,7 @@ def _public_ip(cfg, instance_id: str) -> str:
     return ip
 
 
-def apply_on_finish(cfg, instance_id, *, name: str) -> None:
+def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
     """Terminate / stop / leave the instance per `cfg.on_finish`."""
     if instance_id is None and not cfg.dry_run:
         # run-instances never got far enough to return an id. Nothing to
@@ -554,12 +605,36 @@ def apply_on_finish(cfg, instance_id, *, name: str) -> None:
             f"+ on_finish={cfg.on_finish}: no instance id recorded for {name}; "
             f"nothing to tear down. If run-instances did launch something, "
             f"check: aws ec2 describe-instances --region {cfg.region} "
+            f"{' '.join(_profile(cfg))} "
             f"--filters Name=tag:Name,Values={name}",
             flush=True,
         )
         return
 
     def _act(on_finish: str) -> None:
+        if cfg.placement and not cfg.dry_run:
+            response = run_cli(
+                [
+                    "aws",
+                    "ec2",
+                    "describe-instances",
+                    "--region",
+                    cfg.region,
+                    *_profile(cfg),
+                    "--instance-ids",
+                    instance_id,
+                    "--output",
+                    "json",
+                ],
+                label="verify EC2 ownership",
+                timeout=60,
+                parse_json=True,
+            )
+            (reservation,) = response["Reservations"]
+            (instance,) = reservation["Instances"]
+            if reservation["OwnerId"] != cfg.placement.scope.account:
+                raise ProvisioningError("Refusing cleanup outside approved EC2 account")
+            _verify_instance(cfg, instance, name, instance_id, machine)
         action = "terminate-instances" if on_finish == "delete" else "stop-instances"
         run_cli(
             [
@@ -568,6 +643,7 @@ def apply_on_finish(cfg, instance_id, *, name: str) -> None:
                 action,
                 "--region",
                 cfg.region,
+                *_profile(cfg),
                 "--instance-ids",
                 instance_id,
                 "--output",
@@ -581,6 +657,24 @@ def apply_on_finish(cfg, instance_id, *, name: str) -> None:
             dry_run=cfg.dry_run,
         )
         monitor.event(teardown="requested")
+        if cfg.placement and not cfg.dry_run:
+            terminal = "instance-terminated" if on_finish == "delete" else "instance-stopped"
+            run_cli(
+                [
+                    "aws",
+                    "ec2",
+                    "wait",
+                    terminal,
+                    "--region",
+                    cfg.region,
+                    *_profile(cfg),
+                    "--instance-ids",
+                    instance_id,
+                ],
+                label=f"confirm EC2 {terminal}",
+                timeout=660,
+            )
+            monitor.event(teardown="released")
 
     apply_teardown(
         on_finish=cfg.on_finish,
@@ -588,6 +682,7 @@ def apply_on_finish(cfg, instance_id, *, name: str) -> None:
         run_action=_act,
         where=f" in {cfg.region}",
         check_hint=(
-            f"aws ec2 describe-instances --region {cfg.region} --instance-ids {instance_id}"
+            f"aws ec2 describe-instances --region {cfg.region} "
+            f"{' '.join(_profile(cfg))} --instance-ids {instance_id}"
         ),
     )

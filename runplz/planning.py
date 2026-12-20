@@ -77,6 +77,11 @@ def placements_for(fn, worker):
     if backend == "aws":
         base.update(
             region=cfg.region,
+            project=cfg.placement.scope.account if cfg.placement else None,
+            zone=cfg.placement.zone if cfg.placement else None,
+            zone_id=cfg.placement.zone_id if cfg.placement else None,
+            subnet_id=cfg.subnet_id,
+            survives_launcher_loss=worker["lifetime"]["survives_launcher_loss"],
             boot_type="gp3" if not cfg.ami else None,
             boot_gb=None if cfg.ami else aws.root_volume_gb(cfg, fn),
             local_ssd_gb=0,
@@ -289,7 +294,11 @@ def plan_call(
 
         if live_quota and quota_snapshot is not None:
             raise ValueError("Choose a snapshot or an explicit live read")
-        data = snapshot(first) if live_quota else quota_snapshot
+        if live_quota and backend == "aws" and first.get("project"):
+            scope = fn.app.resolve_config(backend, fn).placement.scope
+            data = snapshot(first, scope=scope, alternatives=candidates[1:])
+        else:
+            data = snapshot(first) if live_quota else quota_snapshot
         for item in candidates:
             item["quota"] = assess(item, data, max_age=quota_max_age)
     return {

@@ -143,6 +143,8 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
             if cfg.machine_type or cfg.accelerator:
                 plan["fallback"] = "pinned machine or accelerator, no model fallback"
         else:
+            if cfg.placement:
+                cfg.placement.validate()
             plan["placement"] = aws.resolve_instance_types(cfg, function)
             if cfg.instance_type:
                 plan["fallback"] = "pinned instance type, no model fallback"
