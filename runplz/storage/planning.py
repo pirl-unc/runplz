@@ -26,6 +26,8 @@ __all__ = [
     "PreflightCheck",
     "TransferPlan",
     "plan_transfers",
+    "profile_location",
+    "route_class",
     "preflight_plan",
 ]
 
@@ -342,7 +344,7 @@ def _restriction(ref, region, policy):
     return None
 
 
-def _location(ref, profile):
+def profile_location(ref, profile):
     provider = {"s3": "aws", "gs": "gcp", "gcs": "gcp", "r2": "cloudflare", "b2": "b2"}.get(
         ref.scheme
     )
@@ -359,7 +361,7 @@ def _location(ref, profile):
     return provider, None if region in ("", "auto", "unknown") else region, profile.zone
 
 
-def _locality(source, destination):
+def route_class(source, destination):
     cloud, region, zone = source
     other, dest_region, dest_zone = destination
     if not (cloud and other and region and dest_region):
@@ -437,7 +439,7 @@ def _plan_single_volume(
             remedy=f"Register storage profile {src.profile!r} before planning/running.",
         )
 
-    location = _location(src, prof)
+    location = profile_location(src, prof)
     region = location[1]
     scope = classify_location_scope(src)
     restriction = _restriction(src, region, policy)
@@ -458,7 +460,7 @@ def _plan_single_volume(
         "local_io"
         if scope in ("worker_local", "shared_filesystem")
         or (scope == "submitter_local" and backend == "local")
-        else _locality(location, worker_location)
+        else route_class(location, worker_location)
     )
 
     try:
@@ -614,7 +616,7 @@ def _plan_copy_pair(
     est = size_estimates.get(safe_src)
     src_prof, src_err = _lookup_profile_offline(src.profile)
     dst_prof, dst_err = _lookup_profile_offline(dst.profile)
-    origin, destination = _location(src, src_prof), _location(dst, dst_prof)
+    origin, destination = profile_location(src, src_prof), profile_location(dst, dst_prof)
     for side, ref, loc, error in (
         ("Source", src, origin, src_err),
         ("Destination", dst, destination, dst_err),
@@ -634,7 +636,7 @@ def _plan_copy_pair(
                 reason=f"{side}: {reason}",
                 remedy="Use registered, permitted storage endpoints.",
             )
-    locality = _locality(origin, destination)
+    locality = route_class(origin, destination)
     src_prov, _ = resolve_provider(src)
     dst_prov, _ = resolve_provider(dst)
     same_provider = src_prov.name == dst_prov.name and src.scheme == dst.scheme

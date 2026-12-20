@@ -118,10 +118,24 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
             plan["placement"] = "unknown (missing configuration)"
         elif backend == "gcp":
             plan["capacity_wait_seconds"] = cfg.capacity_wait_seconds
+            plan["provisioning"] = cfg.provisioning
+            for n in eligible:
+                if gcp.gpu_excluded(
+                    cfg, provisioning.resolve_gpu_in_table(n, table, function.min_gpu_memory)
+                ):
+                    excluded[n] = "excluded by GcpConfig"
+            from runplz.storage.runtime import function_local_nvme_gb
+
             if detached:
                 gcp.validate_detached_outputs(cfg, function)
             plan["placement"] = [
-                {"machine": m, "gpu": gcp.placement_gpu(m, a), "accelerator": a, "zone": z}
+                {
+                    "machine": m,
+                    "gpu": gcp.placement_gpu(m, a),
+                    "accelerator": a,
+                    "zone": z,
+                    **gcp.placement_policy(cfg, m, a, function_local_nvme_gb(function)),
+                }
                 for m, a, z in gcp.placements(cfg, function)
             ]
             if cfg.machine_type or cfg.accelerator:

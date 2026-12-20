@@ -165,6 +165,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
             monitor.event(
                 "provisioning",
                 machine=cand_type,
+                provisioning="spot" if cfg.spot else "on_demand",
+                capacity_attempts=idx + 1,
                 region=cfg.region,
                 **hardware("aws", cand_type, None),
             )
@@ -188,11 +190,15 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 break
             except CloudCliError as exc:
                 last_exc = exc
-                if (
-                    idx + 1 < len(type_candidates)
-                    and exc.kind == "capacity"
-                    and is_capacity_error(str(exc), "aws")
-                ):
+                stockout = exc.kind == "capacity" and is_capacity_error(
+                    str(exc).split("  stderr: ", 1)[-1], "aws"
+                )
+                monitor.event(
+                    allocation="rejected" if stockout else "uncertain",
+                    reason=exc.kind,
+                    no_worker_created=1 if stockout else None,
+                )
+                if idx + 1 < len(type_candidates) and stockout:
                     next_type = type_candidates[idx + 1]
                     print(
                         f"+ aws: {cand_type} unavailable (capacity); "

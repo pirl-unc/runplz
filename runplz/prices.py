@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-AS_OF = "2026-12-18"
+AS_OF = "2026-12-20"
 SOURCES = (
     "https://cloud.google.com/products/compute/pricing/accelerator-optimized",
     "https://cloud.google.com/products/compute/pricing/general-purpose",
@@ -21,6 +21,11 @@ _US_EAST1 = {
         "a2-highgpu-2g": 7.34677,
         "a2-highgpu-4g": 14.69354,
         "a2-highgpu-8g": 29.38708,
+        # Regional whole-GPU machine totals, rounded as published by Usage AI.
+        "g4-standard-48": 4.50,
+        "g4-standard-96": 9.00,
+        "g4-standard-192": 18.00,
+        "g4-standard-384": 35.999,
         "g2-standard-4": 0.706832276,
         "g2-standard-8": 0.853624312,
         "g2-standard-12": 1.000416348,

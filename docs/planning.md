@@ -59,7 +59,7 @@ example sizes file is `{"/data": 1073741824}`. Output estimates use
 }
 ```
 
-Key rates by provider, region and `on_demand` or `spot`. Machine prices
+Key rates by provider, region and `on_demand`, `spot` or `flex_start`. Machine prices
 include bundled accelerators. Only separately attached devices add a per-GPU
 hourly rate. Boot and local SSD rates are per provisioned GB per hour. GCE
 rounds requested scratch to supported 375 GB partitions. AWS uses the effective
@@ -76,11 +76,11 @@ are outside this estimate.
 ### Offline defaults
 
 Omit `--prices` or Python `prices=` for a small USD list-price snapshot
-dated 2026-12-18. The [snapshot](../runplz/prices.py) covers selected A2,
-G2, N2 and C3 Linux on-demand machines in `us-east1` and specified zonal
+dated 2026-12-20. The [snapshot](../runplz/prices.py) covers selected A2,
+G2, G4, N2 and C3 Linux on-demand machines in `us-east1` and specified zonal
 disk types. It includes the [machine tables](https://cloud.google.com/products/compute/pricing/general-purpose),
 [accelerator prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
-[regional A2 cross-check](https://instances.usage.ai/gcp/compute/region/us-east1),
+[regional A2 and G4 prices](https://instances.usage.ai/gcp/compute/region/us-east1),
 [disk prices](https://cloud.google.com/compute/disks-image-pricing) and
 [one-minute billing minimum](https://cloud.google.com/compute/all-pricing).
 The snapshot assumes the input duration includes all billable setup, idle
@@ -229,3 +229,126 @@ reflect driver evidence. Asynchronous release requests have no confirmed
 release time. Published bytes count known successful destination writes
 across attempts. Worker occupancy reflects observed allocations, separate
 from GPU utilization. A failed delivery can follow successful compute.
+
+## Queue a bounded GCE worker
+
+```python
+from runplz import App, FlexStart, GcpConfig, Image
+
+app = App("batch", gcp_config=GcpConfig(
+    project="example", zone="us-east1-b", no_address=True, subnet="private",
+    flex_start=FlexStart(request_valid_for_seconds=1200, max_run_seconds=7200),
+    boot_disk_gb=100, boot_disk_type="pd-balanced", on_finish="delete",
+    exclude_gpus=("G4",),
+))
+
+@app.function(image=Image.from_registry("python:3.12"), gpu="A100", min_gpus=4)
+def work():
+    return 1
+
+candidate = work.plan("gcp")["candidates"][0]
+```
+
+[Standalone Flex-start](https://docs.cloud.google.com/compute/docs/instances/create-flex-start-vm)
+accepts zero wait or 90–7200 seconds per request and 600–604800 seconds
+of runtime. It uses [preemptible quota](https://docs.cloud.google.com/compute/docs/instances/about-flex-start-vms).
+Use attached jobs with delete or stop. A shorter worker lifetime wins and
+must still meet the minimum. The execution timeout is independent. Queue
+time is excluded from the allocation estimate. Supply a dated
+`gcp/us-east1/flex_start` rate card to price this example. Rates never
+carry across purchasing models.
+
+runplz submits one asynchronous insert, follows its operation and checks
+ownership and RUNNING state before dispatch. A lost response triggers
+reconciliation in the same zone. An inconclusive result stops placement.
+Only confirmed stockouts advance through approved choices. Budget for
+each queue separately when enabling fallback zones or capacity retries.
+Allow up to five additional minutes for status collection plus in-flight
+control-plane reads. A queued future accepts `cancel()` during polling.
+Cleanup checks ownership before deletion and verifies the resulting state.
+Inspect the final teardown event. An unknown or failed result warrants
+checking the VM in the console even if the call was cancelled.
+
+For [accelerator-optimized machines](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines),
+1, 2 and 4 H100 A3 High workers require Spot or Flex-start. They use
+gVNIC and 750 GB of bundled local SSD per GPU. Whole-device G4
+(`gpu="G4"` or `"RTX PRO 6000"`) is distinct from RTX A6000. G4 uses
+Hyperdisk Balanced, gVNIC and optional scratch in groups of four
+375 GB disks per GPU. The default image switches to an
+[R580 driver](https://docs.cloud.google.com/compute/docs/gpus/install-drivers-gpu)
+family. Check custom image compatibility yourself. Hyperdisk charges
+require a supplied rate. Exclusions apply before launch and never introduce
+a different region or purchasing model.
+
+## Sample an approved site
+
+```python
+from runplz import inventory, quota
+
+scope = inventory.Scope("gcp", "example", "us-east1", ("us-east1-b",))
+# Explicit provider reads, independent of work.plan().
+catalog = inventory.snapshot(scope, ["a2-highgpu-4g", "n1-standard-8"])
+signal = inventory.forecast(scope, candidate, vm_count=1)
+admission = quota.assess(candidate, quota.snapshot(candidate))
+print(inventory.status(signal), signal.get("wait_category"), admission["status"])
+```
+
+These calls use the local gcloud or AWS CLI identity. A scope names one
+account, region and allowed zones. Use a separate scope for each site.
+For AWS supply a 12-digit account ID and optionally `profile=`. runplz
+checks STS identity first. [EC2 offerings](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-instance-type-offerings.html)
+describe the catalog. For [Spot placement scores](https://docs.aws.amazon.com/cli/latest/reference/ec2/get-spot-placement-scores.html),
+pass a Spot candidate with an explicit approved AZ in `zone`. AWS scores
+are regional queries filtered by the account's zone ID. Other backends
+can return `unsupported`. No read reserves capacity or starts a worker.
+
+[Compute Engine advice](https://docs.cloud.google.com/compute/docs/instances/view-vm-availability)
+uses the Spot beta or Flex-start preview endpoint, one exact zone and shape
+per call. Spot includes N1 device model and count and optional scratch.
+Spot uptime is a preemption forecast. Flex-start includes the effective
+runtime and reports a wait category. The high-or-unknown sentinel has
+no numeric bound. Unsupported requests include on-demand forecasts and
+Flex-start advice for additional attached devices or optional scratch.
+Missing, unavailable and partial results remain explicit. Check
+`inventory.status(sample)` again when reading a cache. It uses the UNIX
+sample time and TTL and rejects future timestamps. Check quota separately.
+
+## Price both transfer directions
+
+```python
+from runplz import locality, storage
+import time
+
+src = storage.ref("gs://example-input/data", version="123")
+source = locality.resolve(src, live_scope=scope)
+worker = locality.site(scope, zone="us-east1-b", kind="scratch")
+# Illustrative caller rates only. Use the applicable storage class and path.
+rates = {locality.route_key(source, worker): dict(
+    status="observed", origin="example tariff", observed_at=time.time(),
+    ttl_seconds=3600, usd_per_gib=dict(egress=0.01, ingress=0, retrieval=0, nat=0),
+)}
+inbound = locality.quote(source, worker, 2**30, rates=rates)
+outbound = locality.quote(worker, source, 2**30, rates=rates)  # no reverse rate
+```
+
+Without `live_scope`, `resolve` uses only the supplied storage profile.
+For live discovery, pass the matching profile for a named reference.
+Only bucket metadata and account identity are read. `pinned` records
+whether a version or digest was supplied. Multi-region locations retain
+their scope. Never infer an individual zone from them. Use `site` for
+known workers, shared mounts and scratch space. Quote each leg including
+destinations, using rates applicable to its volume. Keep explicit zeros.
+Missing or stale evidence leaves the total unknown. This separate quote
+does not alter the ordinary offline estimate or grant permission to move data.
+
+## Inspect a running placement
+
+After binding the app, read `future.events()` on the object returned by
+`work.spawn()` during or after execution. Each call returns a snapshot
+of transitions, including placement start, attempt number, machine, zone,
+allocation, reason, observed allocation time and teardown when known.
+`no_worker_created=1` applies only to that rejected placement. The default
+omits user labels. `events(redact=False)` includes group, worker, function
+and stage identifiers. Neither form includes provider commands, arguments,
+credentials or output paths. Dry runs return no allocation history.
+Group journals remain available for monitoring across processes.
