@@ -117,6 +117,8 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
         if cfg is None:
             plan["placement"] = "unknown (missing configuration)"
         elif backend == "gcp":
+            if detached and cfg.native_environment:
+                raise ValueError("Offline native workers require attached execution")
             plan["capacity_wait_seconds"] = cfg.capacity_wait_seconds
             plan["provisioning"] = cfg.provisioning
             for n in eligible:

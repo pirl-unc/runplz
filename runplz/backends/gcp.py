@@ -272,8 +272,12 @@ def placement_policy(cfg, machine, accelerator, scratch):
         and cfg.image_project == "deeplearning-platform-release"
     ):
         image_family = "common-cu129-ubuntu-2204-nvidia-580"
+    from runplz.readiness import assess
+
     return dict(
-        image_family=image_family,
+        readiness=assess(cfg, image_family=image_family),
+        image_family=None if cfg.native_environment else image_family,
+        native_image_id=cfg.native_environment.image_id if cfg.native_environment else None,
         boot_type=boot or "default",
         local_ssd_gb=count * 375,
         bundled_ssd=bundled,
@@ -516,6 +520,8 @@ def _run(
 ):
     cfg = resolve_backend_config(app, "gcp", function)
     detached = cfg.detach if detach is None else bool(detach)
+    if detached and cfg.native_environment:
+        raise ProvisioningError("Offline native workers require attached execution")
     limit, action = worker_deadline(cfg, detached, worker_lifetime_seconds)
     iap = uses_iap(cfg)
     private_ssh = iap or cfg.no_address or bool(cfg.ssh_key_path or cfg.ssh_user)
@@ -590,7 +596,7 @@ def _run(
     def provision():
         try:
             return allocate()
-        except CapacityExhausted:
+        except (CapacityExhausted, ProvisioningError):
             raise
         except (CloudCliError, OSError) as exc:
             if created["unverified"]:
@@ -625,6 +631,19 @@ def _run(
                 machine=cand_machine,
                 **hardware("gcp", cand_machine, cand_accel),
             )
+            if cfg.readiness:
+                status = choice["readiness"]["status"]
+                monitor.event(readiness=status)
+                if status != "ready":
+                    monitor.event(
+                        setup="failed",
+                        reason="environment",
+                        allocation="rejected",
+                        no_worker_created=1,
+                    )
+                    raise ProvisioningError(
+                        f"Environment setup blocked by {status} readiness evidence"
+                    )
             if worker is not None and reused:
                 created["ok"] = True
                 monitor.event(
@@ -712,6 +731,31 @@ def _run(
                 worker.started = monotonic()
             monitor.event(allocated=True, reason="unknown")
         created["ok"] = True
+        if cfg.native_environment and not cfg.dry_run:
+            try:
+                disk = run_cli(
+                    [
+                        "gcloud",
+                        "compute",
+                        "disks",
+                        "describe",
+                        name,
+                        f"--zone={cfg.zone}",
+                        f"--project={cfg.project}",
+                        "--format=json(sourceImageId)",
+                    ],
+                    label="verify boot image",
+                    parse_json=True,
+                    timeout=30,
+                )
+                if (
+                    not isinstance(disk, dict)
+                    or str(disk.get("sourceImageId")) != cfg.native_environment.image_id
+                ):
+                    raise ProvisioningError("Unverified native boot image")
+            except (CloudCliError, OSError):
+                monitor.event(setup="failed", reason="environment")
+                raise
         if private_ssh:
             connection = _resolve_private_ssh(cfg, name)
         else:
@@ -783,7 +827,7 @@ def _run(
             released = apply_on_finish(finish, name, local_ssd=True)
         else:
             released = apply_on_finish(finish, name)
-        if cfg.flex_start and not cfg.dry_run and released:
+        if (cfg.flex_start or cfg.native_environment) and not cfg.dry_run and released:
             try:
                 observed = instance_state(meta)
             except RuntimeError:
@@ -793,7 +837,7 @@ def _run(
             )
             if not released:
                 monitor.event(teardown="failed", released_at=None)
-                print(f"+ WARNING: unconfirmed Flex-start cleanup for {name}", file=sys.stderr)
+                print(f"+ WARNING: unconfirmed GCE cleanup for {name}", file=sys.stderr)
             else:
                 monitor.event(teardown="released")
         if worker is not None:
@@ -1212,7 +1256,11 @@ def build_create_command(
         f"--project={cfg.project}",
         f"--zone={cfg.zone}",
         f"--machine-type={machine_type}",
-        "--image-family=" + policy["image_family"],
+        *(
+            ["--image=" + cfg.native_environment.image, "--boot-disk-auto-delete"]
+            if cfg.native_environment
+            else ["--image-family=" + policy["image_family"]]
+        ),
         f"--image-project={cfg.image_project}",
         # runplz labels every box it makes so a leak is greppable in the
         # console and in billing exports.
