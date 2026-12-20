@@ -230,18 +230,19 @@ def placement_policy(cfg, machine, accelerator, scratch):
     label = placement_gpu(machine, accelerator)
     if gpu_excluded(cfg, label):
         raise ValueError(f"Excluded GCE GPU {label}")
-    if cfg.flex_start and not (
-        label in GCP_GPUS
-        and any(
-            s.name == machine
-            and (
-                not GCP_GPUS[label].attached
-                or accelerator == _accelerator_value(GCP_GPUS[label].accelerator, s.gpus)
+    if cfg.flex_start:
+        from runplz.backends.provisioning import n1_attachment_counts
+
+        entry = GCP_GPUS.get(label)
+        if not entry or not (
+            any(s.name == machine for s in entry.offerings)
+            if not entry.attached
+            else any(
+                accelerator == _accelerator_value(entry.accelerator, n)
+                for n in n1_attachment_counts(machine, label)
             )
-            for s in GCP_GPUS[label].offerings
-        )
-    ):
-        raise ValueError("Flex-start requires a supported GPU machine")
+        ):
+            raise ValueError("Flex-start requires a supported GPU machine")
     if machine in ("a3-highgpu-1g", "a3-highgpu-2g", "a3-highgpu-4g") and not (
         cfg.spot or cfg.flex_start
     ):

@@ -31,9 +31,14 @@ def hardware(backend, machine, accelerator):
             if not entry.attached:
                 gpu, count = label, shape.gpus
             break
+    cores = shape.vcpus if shape else None
+    memory = shape.memory_gb if shape else None
+    if backend == "gcp" and re.fullmatch("n1-highmem-(2|4|8|16|32|64|96)", machine):
+        cores = int(machine.rsplit("-", 1)[1])
+        memory = 6.5 * cores
     return dict(
-        vcpus=shape.vcpus if shape else None,
-        memory_gb=shape.memory_gb if shape else None,
+        vcpus=cores,
+        memory_gb=memory,
         gpu=gpu,
         gpu_count=count if count is not None else (0 if shape else None),
         gpu_bundled=bool(gpu and not accelerator),

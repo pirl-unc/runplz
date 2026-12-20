@@ -338,3 +338,39 @@ tests keep zero and unknown costs distinct. No live workers launched.
 Format and lint passed. The full suite passed 2,305 tests, skipped six and
 reached 95.44% coverage. CI, merge and clean-main publication are tracked
 by the linked PR and release tag.
+
+## Scheduling across sites, release series
+
+Compare sites using separately scoped facts. A catalog, quota claim, readiness
+receipt, network check or forecast must never trigger paid fallback, data
+movement, network changes or cleanup. Keep credentials and resource paths out
+of public events. Keep normal planning offline. Verify each release with
+format, lint, offline tests, PR checks, clean-main deploy and wheel checks.
+
+### 5.11.0 – GCE inventory and network dependencies (#320, #322)
+
+- [x] Separate static attachment compatibility from zonal device observations.
+  Add N1 highmem combinations with explicit unknowns, including a regression
+  for both 96-vCPU variants. Preserve existing standard machine selection.
+- [x] Check canonical subnet identity before and after paginated multi-project
+  instance and optional NAT reads. Include stopped machines, all interfaces,
+  missing scopes, stale results and other unsupported dependencies. Expose
+  redacted journal observations. Never assert exclusive ownership.
+- [x] Exercise missing projections, denial, partial pages, changed identity,
+  new consumers, stale samples and allowlists. Document scheduler use.
+
+### Subsequent releases
+
+- [ ] Private readiness and native execution (#318). Bind receipts to execution
+  profiles, make checks explicit and use immutable offline images.
+- [ ] Fast verified publication and active telemetry (#319, #323). Share a
+  bounded redacted transport and terminal reconciliation across backends.
+- [ ] Scoped EC2 placement and quota (#321). Verify subnet and identity,
+  preserve uncertainty, track reservations and confirm teardown.
+
+### Review
+
+The read-only inventory and network fixtures passed, including the two
+96-vCPU shapes and the private subnet projection regression. Standard GPU
+selection remains unchanged. Format and lint passed. The full suite passed
+2,326 tests with six skips and 95.46% coverage.

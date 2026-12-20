@@ -111,6 +111,13 @@ def render(report, *, refresh=None):
     graph, peak = _occupancy(rows, start, span)
     extent = datetime.fromtimestamp(start, timezone.utc).strftime("%d %b %Y") if jobs else ""
     clock = f"{_clock(start)} – {_clock(end)} UTC" if jobs else ""
+    networks = "".join(
+        f"<p>Shared network · {n.get('observed_vms', 0)} VMs observed · "
+        f"{'stale' if n['stale'] else n['coverage']} VM coverage"
+        f"{' · identity changed' if n['identity_changed'] else ''}"
+        " · retain until independently verified</p>"
+        for n in report.get("networks", [])[-3:]
+    )
     summary = "".join(
         f'<span class="state {state}">{count} {state}</span>'
         for state, count in sorted(report["counts"].items())
@@ -126,7 +133,7 @@ def render(report, *, refresh=None):
     content="default-src 'none'; style-src 'unsafe-inline'">
     <title>{group} · runplz</title><style>{_STYLE}</style></head>
     <body><main><header><b>runplz</b> Work timeline <time>{extent} &nbsp; {clock}</time></header>
-    <h1>{group}</h1><div class="counts">{summary}</div>
+    <h1>{group}</h1><div class="counts">{summary}</div>{networks}
     <p>{len(jobs)} jobs &nbsp; / &nbsp; {len(rows)} attempts
     &nbsp; / &nbsp; {report["in_progress"]} active
     &nbsp; / &nbsp; {report["known_allocated_gpus"]} GPUs allocated
