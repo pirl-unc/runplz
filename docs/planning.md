@@ -188,6 +188,80 @@ cannot reserve capacity with a provider. The provider exception `CloudCliError.k
 `quota`, `capacity`, `validation` and `unknown`. Quota and validation errors
 stop automatic cloud allocation retries. No region changes are automatic.
 
+## Request accelerators by capability
+
+Use `accelerator=` to describe the hardware a stage can use. This example
+asks for one GPU with at least 24 GB and BF16 support. The application
+accepts either CUDA or ROCm. Site-specific names stay in the driver.
+
+```python
+from runplz import Accelerator, App, AwsConfig, Device, GcpConfig, Image, SlurmConfig
+
+need = Accelerator(
+    kind="gpu", count=1, min_memory_gb=24,
+    runtimes=("cuda", "rocm"), features=("bf16",),
+)
+batch = App(
+    "portable",
+    gcp_config=GcpConfig(project="example", zone="us-east1-b"),
+    aws_config=AwsConfig(region="us-east-1", key_name="runner"),
+    slurm_config=SlurmConfig(devices=(
+        Device("gpu:site_amd", "rocm", memory_gb=64, count=4, features=("bf16",)),
+        Device("gpu:site_cuda", "cuda", memory_gb=80, count=2,
+               features=("bf16",), cuda_cc=(9, 0)),
+    )),
+)
+
+@batch.function(image=Image.from_registry("python:3.12"), accelerator=need)
+def inspect_target():
+    import os
+    return os.environ["RUNPLZ_ACCELERATOR_RUNTIME"]
+
+if __name__ == "__main__":
+    for backend in ("gcp", "aws", "modal", "slurm"):
+        report = inspect_target.plan(backend)
+        print(backend, report["ok"], report["worker"].get("devices", []))
+```
+
+Use the actual [typed GRES](https://slurm.schedmd.com/gres.html) names from
+your cluster. `Device.count` describes available hardware per node in the site
+catalog. The job requests exactly `Accelerator.count` devices of one type.
+Memory is per device in decimal GB. Two 16 GB chips cannot meet a 32 GB
+per-device request. Runtime alternatives are inclusive. Every feature must
+be present. Empty runtimes accept any runtime for that kind. Avoid this
+for jobs tied to a specific software stack. Missing required facts prevent
+a match. `need.matches(device)` and `need.mismatches(device)` also work
+directly with other offline device inventories.
+
+| Backend | How placement works |
+|---|---|
+| GCE and EC2 | Use the known NVIDIA catalog, check host shape and device count, enforce machine pins and exclusions, then try eligible models in ascending memory order. |
+| [Modal](https://modal.com/docs/guide/gpu) | Pass the compatible model list and count to the scheduler. |
+| Slurm | Choose the first matching site declaration with a supported runtime. CUDA uses NVIDIA flags. AMD ROCm uses [Apptainer GPU support](https://apptainer.org/docs/user/latest/gpu.html) or host execution. |
+| Other backends | Capability requests fail before dispatch. Existing model-based requests keep their previous behavior. |
+
+For a CUDA-specific job use `Accelerator(min_cuda_cc=(8, 0), features=("tf32",))`.
+The bundled feature labels are `fp16`, `bf16`, `tf32` and `fp8`. See the
+[NVIDIA device table](https://developer.nvidia.com/cuda/gpus),
+[legacy devices](https://developer.nvidia.com/cuda-legacy-gpus) and
+[CUDA compute capabilities](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html).
+Use `gpu=` for explicit model ordering. To switch an existing capability
+request to a pinned model, call `fn.with_options(accelerator=None, gpu="L4")`.
+
+For Intel GPUs, TPUs or another runtime, a site can provide a typed GRES
+and a working host environment. For example, pair
+`Accelerator(kind="tpu", runtimes=("xla",), count=4)` with
+`SlurmConfig(runtime="host", devices=(Device("tpu:site", "xla", kind="tpu", count=8),))`.
+This requires the cluster to handle device isolation and software setup.
+It does not provision a managed TPU service.
+
+The worker receives `RUNPLZ_ACCELERATOR_KIND`, `RUNPLZ_ACCELERATOR_RUNTIME`
+and `RUNPLZ_ACCELERATOR_COUNT`. Select a compatible image or host environment
+for each target. A capability match describes hardware or a site declaration.
+It cannot establish installed drivers, framework compatibility, throughput
+or current availability. Review `worker.devices`, `worker.accelerator_source`
+and any `worker.excluded_accelerators` before admitting a route.
+
 ## Compare independent targets for one function
 
 Configure each provider once. Create the handles on the driver and keep one

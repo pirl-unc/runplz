@@ -48,6 +48,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
 from runplz import monitor
+from runplz.accelerators import Accelerator, slurm_device
 from runplz.backends.listing import JobRecord
 from runplz.backends.ssh_common import (
     REMOTE_META_DIRNAME,
@@ -131,6 +132,9 @@ def format_slurm_time(timeout_seconds: int) -> str:
 
 def resolve_gres(function: Any, config: SlurmConfig) -> Optional[str]:
     """Derive a Slurm ``--gres`` specification from ``SlurmConfig`` or ``function.gpu``."""
+    request = getattr(function, "accelerator", None)
+    if isinstance(request, Accelerator):
+        return f"{slurm_device(request, config).name}:{request.count}"
     if config.gres:
         return config.gres
     from runplz.backends.provisioning import eligible_gpus
@@ -380,6 +384,11 @@ def render_sbatch_script(
     """
     effective_config = apply_backend_config_overrides(config, "slurm", function)
     gres = resolve_gres(function, effective_config)
+    device_runtime = None
+    if isinstance(getattr(function, "accelerator", None), Accelerator):
+        device_runtime = slurm_device(function.accelerator, effective_config).runtime
+    elif gres and any(part.strip().split(":")[0] == "gpu" for part in gres.split(",")):
+        device_runtime = "cuda"
     if isinstance(getattr(function, "gpu", None), (tuple, list)):
         origin = "explicit override" if effective_config.gres else "first eligible preference"
         print(
@@ -458,8 +467,10 @@ def render_sbatch_script(
     if runtime in ("apptainer", "singularity"):
         image_uri = image_uri_override or _container_image_uri(function, effective_config)
         parts = [runtime, "exec"]
-        if gres:
+        if device_runtime == "cuda":
             parts.append("--nv")
+        elif device_runtime == "rocm":
+            parts.append("--rocm")
         parts.extend(["--pwd", "/workspace"])
         binds = [f"{repo_dir}:/workspace", f"{out_dir}:/out"]
         for host_path, target_path, readonly in volume_binds:
@@ -478,7 +489,7 @@ def render_sbatch_script(
     elif runtime == "docker":
         image_uri = _container_image_uri(function, effective_config)
         parts = ["docker", "run", "--rm"]
-        if gres:
+        if device_runtime == "cuda":
             parts.extend(["--gpus", "all"])
         parts.extend(["-w", "/workspace", "-v", f"{repo_dir}:/workspace", "-v", f"{out_dir}:/out"])
         for host_path, target_path, readonly in volume_binds:

@@ -440,3 +440,30 @@ skips and 95.51% coverage. A second run of the documented scheduling
 example planned local, GCE and EC2 targets with simulated provider reads.
 Concurrent dispatch used independent output directories. No paid calls.
 CI and publication are tracked on the release PR.
+
+## Accelerator requirements and non-NVIDIA placement (5.15.0)
+
+- [x] Add an immutable Accelerator requirement and Device description.
+  Match kind, compatible runtime alternatives, exact feature requirements,
+  count, per-device memory and optional CUDA compute capability. Make
+  missing evidence explicit. Preserve the existing gpu= API unchanged.
+- [x] Use GCE, EC2 and Modal device and placement rules for compatible
+  CUDA models only. Resolve the same choices before planning and dispatch.
+  Check pinned types, count, exclusions and retries. Never fall back to CPU.
+- [x] Support ordered site declarations for Slurm typed GRES including
+  non-NVIDIA GPUs and distinct non-GPU kinds. Render ROCm with Apptainer,
+  CUDA with NVIDIA flags, and allow host execution for other runtimes.
+  Reject unsupported combinations before staging or launching.
+- [x] Show the request and selected capabilities in plans. Cover concurrent
+  target handles, map, spawn, override conflicts, count, memory, missing
+  runtime support, malformed site declarations and rendered job scripts.
+- [x] Document capability sources and the hardware/software boundary,
+  run format, lint, full tests and release through a versioned PR.
+
+### Review
+
+Format and lint passed. The full offline suite passed with 2,434 tests,
+six skips and 95.56% coverage. The documentation example returned eligible
+GCE, EC2, Modal and site-defined Slurm devices. Generated Slurm scripts
+passed shell syntax checks. No hardware or provider allocations were made.
+Release checks and publication follow the branch review.

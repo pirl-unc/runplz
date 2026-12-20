@@ -243,6 +243,7 @@ def plan_call(
         worker_lifetime_seconds = min(
             v for v in (worker_lifetime_seconds, bound, reuse.lifetime_seconds) if v is not None
         )
+    worker: dict
     try:
         if reuse and not registry.get(backend).supports_reuse:
             raise ValueError(f"{backend} does not support scoped worker reuse")
@@ -260,6 +261,12 @@ def plan_call(
     worker["reuse_supported"] = registry.get(backend).supports_reuse
     worker["reuse"] = reuse.describe() if reuse else None
     candidates = placements_for(fn, worker)
+    devices = {d["name"]: d for d in worker.get("devices", ())}
+    for candidate in candidates:
+        if candidate["gpu"] in devices:
+            candidate["device"] = devices[candidate["gpu"]]
+        elif backend == "slurm" and devices:
+            candidate["device"] = next(iter(devices.values()))
     if reuse and "error" not in worker:
         try:
             reuse.validate_candidates(fn, candidates)
