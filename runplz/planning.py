@@ -294,7 +294,12 @@ def plan_call(
             item["quota"] = assess(item, data, max_age=quota_max_age)
     return {
         **plan.to_dict(),
-        "ok": plan.ok and "error" not in worker,
+        "ok": plan.ok
+        and "error" not in worker
+        and all(
+            c.get("readiness", {}).get("status") in (None, "not_required", "ready")
+            for c in candidates
+        ),
         "worker": worker,
         "candidates": candidates,
     }

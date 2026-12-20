@@ -386,3 +386,53 @@ rule out stopped guests, other consumers or attachments after observation.
 Counts are lower bounds. Check the scope, freshness, unknowns and unsupported
 classes on each use. No result establishes ownership or authorizes deletion.
 With a group ID the journal and dashboard show redacted counts and coverage.
+
+## Check execution readiness before launch
+
+For private GCE workers, use a versioned software profile per execution
+environment. Supply the same profile to a probe running **on that network**
+and to the driver. The probe uses DNS, TCP, verified TLS and HTTPS HEAD.
+It does not follow redirects or fetch object payloads. Run it explicitly
+on an already approved representative machine. No VM is launched by the probe.
+
+```python
+from dataclasses import asdict, replace
+from runplz import GcpConfig, readiness
+
+cfg = GcpConfig(
+    project="example", zone="us-east1-b", subnet="private", no_address=True,
+    service_account="worker@example.iam.gserviceaccount.com",
+    readiness=readiness.Profile(
+        software="stack-v3",
+        endpoints=(readiness.Endpoint("https://registry.example.com/v2/", (401,)),),
+        metadata=True, return_path=True, ttl_seconds=300,
+    ),
+)
+# Callbacks on the representative worker return True for a successful
+# authenticated metadata check and an independently confirmed return path.
+receipt = readiness.probe(cfg, metadata=check_metadata, return_path=check_return_path)
+# Transport asdict(receipt) through a trusted channel to the driver.
+checked = replace(cfg, readiness_receipt=readiness.Receipt(**asdict(receipt)))
+print(readiness.assess(checked))
+```
+
+Use the checked configuration on the app. A plan reports missing, failed,
+mismatched or stale evidence without a network call. Dispatch checks again
+before each placement. Only a ready receipt passes. For a different effective
+image family, pass the candidate's `image_family` to `probe`. Configuration
+fingerprints bind the network, region, identity, image, checks and software
+version. They cannot authenticate who produced a receipt. Use trustworthy
+callbacks with their own timeouts and update the software version for changes
+to the workload environment. Monitor readiness, setup duration and cleanup
+through `future.events()`. These opt-in launches disable job-level retries.
+
+For an offline native deployment specify `use_docker=False`, `on_finish="delete"`,
+`image_project="example"` and
+`native_environment=readiness.NativeEnvironment("stack-v3", "123456789",
+"/opt/venv/bin/python", imports=("numpy",))` on the config **before probing**.
+The prebuilt boot image must include rsync, Python, runplz and dependencies.
+The driver checks the boot disk's numeric source image ID, then checks imports
+with the specified interpreter. No environment download or installation is
+performed. Source staging still uses rsync. Only the existing auto-deleted
+boot disk is needed. Set its size and type to price it. Account separately
+for image storage, image creation and any applicable cross-region costs.

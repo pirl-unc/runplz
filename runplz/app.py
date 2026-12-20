@@ -718,7 +718,11 @@ class Function:
                 )
                 return val, attempt
             except Exception as exc:
-                if _retryable(exc, retry_types) and attempt <= policy.max_retries:
+                if (
+                    _retryable(exc, retry_types)
+                    and attempt <= policy.max_retries
+                    and not invocation.protected_launch
+                ):
                     invocation.retry(attempt + 1)
                     prev_failure = _failure_kind(exc)
                     next_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
@@ -1085,7 +1089,11 @@ class Function:
                     )
                 except Exception as exc:
                     last_exc = exc
-                    if _retryable(exc, retry_types) and attempt <= policy.max_retries:
+                    if (
+                        _retryable(exc, retry_types)
+                        and attempt <= policy.max_retries
+                        and not invocations[idx].protected_launch
+                    ):
                         invocations[idx].retry(attempt + 1)
                         attempt_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
                         continue

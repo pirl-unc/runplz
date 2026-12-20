@@ -1607,10 +1607,13 @@ def render_image_ops_script(image, *, remote_run: Optional[RemoteRunContext] = N
 @contextlib.contextmanager
 def _environment_setup_events(target, remote_run, ssh_opts):
     """Report setup without mistaking transport loss for a failed installation."""
+    start = time.monotonic()
+    monitor.event(setup="checking")
     _record_remote_event(target, remote_run, "environment_setup_start", ssh_opts=ssh_opts)
     try:
         yield
     except Exception as exc:
+        monitor.event(setup="failed", setup_seconds=time.monotonic() - start, reason="environment")
         unconfirmed = isinstance(exc, subprocess.TimeoutExpired) or (
             isinstance(exc, subprocess.CalledProcessError)
             and is_ssh_transport_failure(exc.returncode)
@@ -1624,6 +1627,7 @@ def _environment_setup_events(target, remote_run, ssh_opts):
             exit_code=getattr(exc, "returncode", None),
         )
         raise
+    monitor.event(setup="ready", setup_seconds=time.monotonic() - start)
     _record_remote_event(target, remote_run, "environment_setup_done", ssh_opts=ssh_opts)
 
 
@@ -1878,26 +1882,35 @@ def run_native(
     scratch_path: Optional[str] = None,
     detach: bool = False,
     post_exit_hook: Optional[str] = None,
+    native_environment=None,
 ):
     """Native dispatch: install python+torch+user code in a venv on the
     remote and run the bootstrap directly (no docker)."""
-    torch_index = (
-        "https://download.pytorch.org/whl/cu121"
-        if has_nvidia
-        else "https://download.pytorch.org/whl/cpu"
-    )
-    setup = (
-        "set -euo pipefail; "
-        + apt_lock_wait_shell(iterations=120, sleep_s=10)
-        + "sudo apt-get update -qq; "
-        "sudo apt-get install -y -qq --no-install-recommends "
-        "  python3 python3-venv python3-pip bzip2 wget rsync build-essential; "
-        f"python3 -m venv {_NATIVE_VENV}; "
-        f"source {_NATIVE_VENV}/bin/activate; "
-        "pip install --quiet --upgrade pip; "
-        f"pip install --quiet torch --index-url {torch_index}; "
-        f"pip install --quiet -e {_remote_repo_shell(remote_run)}"
-    )
+    if native_environment:
+        interpreter = native_environment.python
+        imports = "import " + ", ".join(("runplz", *native_environment.imports))
+        setup = f"{interpreter} -I -c {shlex.quote(imports)}"
+        activate = ""
+    else:
+        interpreter = "python"
+        activate = 'source "$HOME/runplz-venv/bin/activate"; '
+        torch_index = (
+            "https://download.pytorch.org/whl/cu121"
+            if has_nvidia
+            else "https://download.pytorch.org/whl/cpu"
+        )
+        setup = (
+            "set -euo pipefail; "
+            + apt_lock_wait_shell(iterations=120, sleep_s=10)
+            + "sudo apt-get update -qq; "
+            "sudo apt-get install -y -qq --no-install-recommends "
+            "  python3 python3-venv python3-pip bzip2 wget rsync build-essential; "
+            f"python3 -m venv {_NATIVE_VENV}; "
+            f"source {_NATIVE_VENV}/bin/activate; "
+            "pip install --quiet --upgrade pip; "
+            f"pip install --quiet torch --index-url {torch_index}; "
+            f"pip install --quiet -e {_remote_repo_shell(remote_run)}"
+        )
     # A superset of ensure_remote_rsync's apt-get, which is retried — the
     # two adjacent calls should not behave differently for the same failure.
     with _environment_setup_events(target, remote_run, ssh_opts):
@@ -1922,14 +1935,14 @@ def run_native(
     )
     inner = (
         "set -euo pipefail; "
-        f'source "$HOME/runplz-venv/bin/activate"; '
+        f"{activate}"
         f'export RUNPLZ_OUT="{_remote_out_shell(remote_run)}"; '
         f'export RUNPLZ_SCRIPT="{_remote_repo_shell(remote_run)}/{rel_script}"; '
         f"{runtime_exports} "
         f"{secret_source}"
         'mkdir -p "$RUNPLZ_OUT"; '
         f'cd "{_remote_repo_shell(remote_run)}"; '
-        f'python -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
+        f'{interpreter} -m runplz._bootstrap > "{_remote_last_log_shell(remote_run)}" 2>&1'
     )
     wrapped = (
         _wrap_remote_command_for_logging(inner, remote_run, post_exit_hook=post_exit_hook)
@@ -3978,7 +3991,15 @@ def dispatch_to_target(
     prepare_remote_run(target, remote_run, manifest=manifest, ssh_opts=ssh_opts)
 
     # Pre-built images (and minimal cloud images) need not ship rsync.
-    ensure_remote_rsync(target, ssh_opts=ssh_opts)
+    from runplz.config import resolve_backend_config
+
+    cfg = resolve_backend_config(app, backend, function) if backend == "gcp" else None
+    native = cfg.native_environment if cfg and mode == "native" else None
+    if native:
+        with _environment_setup_events(target, remote_run, ssh_opts):
+            ssh_exec(target, "command -v rsync >/dev/null", ssh_opts=ssh_opts)
+    else:
+        ensure_remote_rsync(target, ssh_opts=ssh_opts)
     lease = (manifest_extra or {}).get("worker")
     exclude_out = app._backend_kwargs["outputs_dir"] if lease else outputs_dir
     rsync_up(repo, target, outputs_dir=exclude_out, remote_run=remote_run, ssh_opts=ssh_opts)
@@ -4117,6 +4138,7 @@ def dispatch_to_target(
                 )
         else:
             exit_code = run_native(
+                **({"native_environment": native} if native else {}),
                 target=target,
                 function=function,
                 rel_script=str(rel_script),

@@ -64,6 +64,7 @@ _COUNTS = (
     "request_valid_for_seconds",
     "queue_elapsed_seconds",
     "placement_started_at",
+    "setup_seconds",
     "capacity_wait_seconds",
     "capacity_exhausted",
     "vcpus",
@@ -82,9 +83,20 @@ _COUNTS = (
     "started_at",
 )
 _OUTCOMES = {
+    "readiness": {"ready", "failed", "missing", "mismatch", "stale"},
+    "setup": {"checking", "ready", "failed"},
     "allocation": {"requested", "pending", "allocated", "rejected", "uncertain", "reused"},
     "provisioning": {"spot", "on_demand", "flex_start"},
-    "reason": {"capacity", "quota", "validation", "expired", "cancelled", "transport", "unknown"},
+    "reason": {
+        "capacity",
+        "quota",
+        "validation",
+        "expired",
+        "cancelled",
+        "transport",
+        "environment",
+        "unknown",
+    },
     "compute": {"unknown", "succeeded", "failed"},
     "delivery": {"unknown", "succeeded", "failed", "none"},
     "teardown": {"unknown", "retained", "released", "failed", "requested"},
@@ -208,6 +220,9 @@ class Invocation:
         self.pool = fn.app.worker_pool
         backend = fn.app._backend
         cfg = fn.app.resolve_config(backend, fn) if backend else None
+        self.protected_launch = bool(
+            getattr(cfg, "native_environment", None) or getattr(cfg, "readiness", None)
+        )
         self.dry_run = getattr(cfg, "dry_run", False)
         self.identity = dict(
             group_id=None if self.dry_run else fn.app.group_id,

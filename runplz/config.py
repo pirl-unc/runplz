@@ -34,6 +34,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Optional
 
+from runplz.readiness import NativeEnvironment, Profile, Receipt
+
 _VALID_BREV_MODES = ("vm", "container")
 _VALID_BREV_ON_FINISH = ("stop", "delete", "leave")
 
@@ -347,12 +349,28 @@ class GcpConfig:
     capacity_wait_seconds: int = 0
     flex_start: Optional[FlexStart] = None
     exclude_gpus: tuple[str, ...] = ()
+    native_environment: Optional[NativeEnvironment] = None
+    readiness: Optional[Profile] = None
+    readiness_receipt: Optional[Receipt] = None
 
     @property
     def provisioning(self):
         return "flex_start" if self.flex_start else ("spot" if self.spot else "on_demand")
 
     def __post_init__(self):
+        if self.native_environment is not None and (
+            not isinstance(self.native_environment, NativeEnvironment)
+            or self.use_docker
+            or self.on_finish != "delete"
+            or self.detach
+        ):
+            raise ValueError("Preinstalled images require attached native workers with deletion")
+        if self.readiness is not None and not isinstance(self.readiness, Profile):
+            raise ValueError("Expected a readiness.Profile")
+        if self.readiness_receipt is not None and (
+            not self.readiness or not isinstance(self.readiness_receipt, Receipt)
+        ):
+            raise ValueError("A readiness.Receipt needs its execution profile")
         if self.flex_start is not None:
             if not isinstance(self.flex_start, FlexStart):
                 raise ValueError("Use FlexStart for GcpConfig.flex_start")

@@ -361,7 +361,7 @@ format, lint, offline tests, PR checks, clean-main deploy and wheel checks.
 
 ### Subsequent releases
 
-- [ ] Private readiness and native execution (#318). Bind receipts to execution
+- [x] Private readiness and native execution (#318). Bind receipts to execution
   profiles, make checks explicit and use immutable offline images.
 - [ ] Fast verified publication and active telemetry (#319, #323). Share a
   bounded redacted transport and terminal reconciliation across backends.
@@ -374,3 +374,21 @@ The read-only inventory and network fixtures passed, including the two
 96-vCPU shapes and the private subnet projection regression. Standard GPU
 selection remains unchanged. Format and lint passed. The full suite passed
 2,326 tests with six skips and 95.46% coverage.
+
+### 5.12.0 – Execution profiles and offline bootstrap (#318)
+
+- [x] Add opt-in endpoint requirements, redacted stage-specific probes and
+  supplied receipts with scope and freshness checks. Ordinary plans stay
+  offline. Check required readiness again before each paid placement.
+- [x] Support a preinstalled native GCE boot image pinned by numeric identity,
+  validate the actual boot disk and configured Python imports before execution.
+  Use the priced auto-delete boot disk only. Skip package and container setup.
+- [x] Preserve timing, setup failure and teardown evidence. Test missing DNS,
+  HTTPS, return and storage checks, expiry, scope drift, offline setup,
+  dispatch, failure and owned cleanup without provisioning.
+
+### Review
+
+Format and lint passed. All 2,343 tests passed with six skips and 95.48%
+coverage. Simulated private workers confirmed readiness gating, import
+failure, owned deletion, source-image mismatch and no job replay.
