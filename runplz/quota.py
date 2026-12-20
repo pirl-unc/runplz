@@ -1,4 +1,4 @@
-"""Opt-in GCE quota observations and local reservation accounting.
+"""Opt-in GCE and EC2 quota observations and local reservation accounting.
 
 Quota headroom is not an availability probe. Missing data never grants a slot.
 """
@@ -38,7 +38,21 @@ def _read(project, *route):
         return None
 
 
-def snapshot(candidate):
+def _ec2_pool(candidate):
+    family = (candidate.get("machine") or "").partition(".")[0]
+    group = {
+        "g": "G and VT",
+        "p": "P",
+        "m": "Standard (A, C, D, H, I, M, R, T, Z)",
+    }.get(family[:1])
+    if group and candidate.get("provisioning") == "spot":
+        return f"All {group} Spot Instance Requests"
+    if group and candidate.get("provisioning") == "on_demand":
+        return f"Running On-Demand {group} instances"
+    return "UNKNOWN_EC2_POOL"
+
+
+def snapshot(candidate, *, scope=None, alternatives=()):
     """Explicit live read. Share this result across candidates in the same project and region."""
     provider, project, region = (candidate[k] for k in ("provider", "project", "region"))
     result = dict(
@@ -53,10 +67,31 @@ def snapshot(candidate):
     if provider == "gcp" and project and region:
         result["global_quotas"] = _read(project, "project-info", "describe")
         result["regional_quotas"] = _read(project, "regions", "describe", region)
+    if provider == "aws" and scope is not None:
+        from runplz.inventory import ec2_quota
+
+        targets = (candidate, *alternatives)
+        if any(
+            (c["provider"], c["project"], c["region"])
+            != (scope.provider, scope.account, scope.region)
+            or c["zone"] not in scope.zones
+            for c in targets
+        ):
+            raise ValueError("EC2 quota request outside approved scope")
+        result["global_quotas"] = {}
+        result["regional_quotas"] = ec2_quota(scope, {_ec2_pool(c) for c in targets})
     return result
 
 
 def _requirements(c, data):
+    if c["provider"] == "aws":
+        from runplz.planning import hardware
+
+        metric = _ec2_pool(c)
+        vcpus = hardware("aws", c["machine"], None)["vcpus"]
+        if metric == "UNKNOWN_EC2_POOL" or c.get("vcpus") != vcpus:
+            vcpus = None
+        return {"global_quotas": {}, "regional_quotas": {metric: vcpus}}
     regional = {"INSTANCES": 1}
     global_quotas = {}
     spot = c["provisioning"] in ("spot", "flex_start")
@@ -105,16 +140,22 @@ def assess(candidate, data, *, pending=(), max_age=300, now=None):
     result: dict = dict(
         **key, observed_at=stamp, status="unknown", availability="unknown", checks=[]
     )
-    if candidate["provider"] != "gcp" or not candidate["region"] or not candidate["project"]:
+    if (
+        candidate["provider"] not in ("gcp", "aws")
+        or not candidate["region"]
+        or not candidate["project"]
+    ):
         return {**result, "reason": "unsupported provider or missing placement"}
     if data.get("schema_version") != 1 or any(
         candidate[k] != data.get(k) for k in ("project", "region", "provider")
     ):
         return {**result, "reason": "snapshot scope mismatch"}
-    if not _valid(stamp) or not 0 <= (time.time() if now is None else now) - stamp <= max_age:
+    now = time.time() if now is None else now
+    if not _valid(stamp) or not 0 <= now - stamp <= max_age:
         return {**result, "reason": "stale or invalid timestamp"}
     unknown = not isinstance(data.get("global_quotas"), dict)
     exhausted = False
+    stale_usage = False
     others = [
         (p["region"], _requirements(p, data))
         for p in pending
@@ -133,8 +174,16 @@ def assess(candidate, data, *, pending=(), max_age=300, now=None):
             ]
             reserved = sum(amounts) if all(_valid(v) for v in amounts) else None
             headroom = None
+            evidence = {}
+            fresh = True
+            if candidate["provider"] == "aws":
+                observed = entry.get("usage_observed_at")
+                fresh = observed is not None and _valid(observed) and 0 <= now - observed <= max_age
+                stale_usage |= observed is not None and not fresh
+                evidence.update(usage_observed_at=observed, quota_code=entry.get("code"))
             if (
-                limit is not None
+                fresh
+                and limit is not None
                 and usage is not None
                 and reserved is not None
                 and all(_valid(v) for v in (limit, usage, count, reserved))
@@ -152,11 +201,16 @@ def assess(candidate, data, *, pending=(), max_age=300, now=None):
                     usage=usage,
                     pending=reserved,
                     headroom=headroom,
+                    **evidence,
                 )
             )
     result["status"] = "exhausted" if exhausted else "unknown" if unknown else "fits"
     if unknown:
-        result["reason"] = "missing quota, usage, permissions or resource size"
+        result["reason"] = (
+            "stale or invalid usage timestamp"
+            if stale_usage
+            else "missing quota, usage, permissions or resource size"
+        )
     return result
 
 

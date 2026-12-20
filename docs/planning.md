@@ -188,6 +188,96 @@ cannot reserve capacity with a provider. The provider exception `CloudCliError.k
 `quota`, `capacity`, `validation` and `unknown`. Quota and validation errors
 stop automatic cloud allocation retries. No region changes are automatic.
 
+## Compare independent targets for one function
+
+Configure each provider once. Create the handles on the driver and keep one
+per target while jobs overlap. `with_options` selects task resources and
+per-backend config. `for_backend` takes the same options as `App.bind`,
+validates the chosen function, and leaves the source app and other handles
+alone. The repository, group, stage and any required worker deadline carry
+over by default. Specify each target's host, instance, output directory
+and detach settings explicitly. Worker pools stay with the app that owns them.
+
+```python
+from runplz import App, AwsConfig, GcpConfig, Image, inventory, quota
+
+batch = App("batch",
+    aws_config=AwsConfig(region="us-east-1", key_name="runner"),
+    gcp_config=GcpConfig(project="example", zone="us-east1-b"),
+)
+
+@batch.function(image=Image.from_registry("python:3.12"))
+def work(index):
+    return index
+
+def choices():
+    # This is the only provider read in this example. Run it on the driver.
+    scope = inventory.Scope("aws", "123456789012", "us-east-1",
+                            ("us-east-1a", "us-east-1b"), profile="work")
+    pin = inventory.resolve_subnet(scope, "subnet-123abc")
+    return {
+        "cpu": work.with_options(min_cpu=4).for_backend("local", outputs_dir="cpu"),
+        "l4": work.with_options(gpu="L4", min_gpu_memory=24).for_backend(
+            "gcp", outputs_dir="l4", worker_lifetime_seconds=1800),
+        "t4": work.with_options(gpu="T4", backend_config={"aws": {
+            "placement": pin, "instance_type": "g4dn.xlarge", "spot": True,
+        }}).for_backend("aws", outputs_dir="t4"),
+    }
+
+if __name__ == "__main__":
+    targets = choices()
+    plans = {name: job.plan(duration_seconds=600) for name, job in targets.items()}
+    for name, report in plans.items():
+        print(name, report["ok"], report["worker"], report["candidates"])
+```
+
+A driver can call `targets[name].spawn(index)` on each admitted target
+and `gather` the futures. Apply stage compatibility, budgets, storage access,
+data movement policy and concurrency limits before submission. Pin one
+machine per handle when the scheduler must admit each alternative separately.
+An ordered GPU list permits the backend to try eligible alternatives within
+that call. No cross-provider fallback is implicit.
+
+### Check EC2 admission
+
+A subnet resolution uses STS, DescribeSubnets and DescribeAvailabilityZones.
+The subnet must be available and owned by the approved account. The plan
+includes the account in `project`, region, subnet, zone name and stable
+`zone_id`. The same CLI profile follows provisioning through cleanup.
+The default resolution lifetime is 300 seconds. Refresh it before queuing
+a new batch. Each launch rechecks the identity and mapping. Existing
+network access and SSH requirements still apply.
+
+```python
+job = targets["t4"]
+candidate = plans["t4"]["candidates"][0]
+scope = job.app.resolve_config("aws", job).placement.scope
+forecast = inventory.forecast(scope, candidate)
+observed = quota.snapshot(candidate, scope=scope)
+decision = quota.assess(candidate, observed)
+```
+
+`job.plan(live_quota=True)` reads all the pools needed by its candidates.
+An external driver can use `quota.snapshot(first, scope=scope, alternatives=others)`
+and the same reservation ledger as GCE. The account, region, purchasing
+model and [EC2 family pool](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html)
+determine which vCPUs compete across zones. The bundled EC2 shapes cover
+Standard, G and VT, and P pools. Usage comes from the
+[Service Quotas metric dimensions](https://docs.aws.amazon.com/servicequotas/2019-06-24/apireference/API_MetricInfo.html)
+and the latest one-minute CloudWatch maximum. Inspect `usage_observed_at`
+as well as the snapshot time. Unknown machine sizes, missing permissions
+and absent or stale samples leave headroom unknown. Spot scores and
+availability remain separate from quota. Planning never reserves a slot.
+
+Only explicit stockouts across every permitted type raise
+`runplz.CapacityExhausted` with `worker_created=False`. Keep the claim and
+reconcile with EC2 after an inconclusive launch. Scoped cleanup checks the
+account, instance, client token, subnet, type and zone, then waits for EC2
+to confirm stopped or terminated before recording `teardown="released"`.
+This confirms compute release only. Stopped instances and retained disks
+can still incur storage charges. The EC2 driver cannot enforce a worker
+deadline after launcher loss. A required independent deadline excludes it.
+
 ## Follow a group
 
 ```python

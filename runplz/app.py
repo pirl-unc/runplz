@@ -47,6 +47,7 @@ from runplz import monitor
 from runplz.backends import registry
 from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
+    BACKEND_CONFIG_ATTRS,
     BACKEND_CONFIG_TYPES,
     AwsConfig,
     BrevConfig,
@@ -600,6 +601,28 @@ class Function:
             stage=overrides.get("stage", self.stage),
         )
         clone.module_file = self.module_file
+        return clone
+
+    def for_backend(self, backend: str, **binding: Any) -> "Function":
+        """Bind a separate dispatch handle. Pass App.bind options, including outputs_dir.
+
+        Use with_options for per-site resources. Group, stage and repository
+        default to the source app. Workers and dispatch state are never shared.
+        """
+        if self.app.worker_pool:
+            raise ValueError("Cannot change backend in a worker scope")
+        configs = {key: getattr(self.app, key) for key in BACKEND_CONFIG_ATTRS.values()}
+        app = App(self.app.name, **configs)
+        clone = self.with_options()
+        clone.app = app
+        app.functions[clone.name] = clone
+        binding.setdefault(
+            "worker_lifetime_seconds", self.app._backend_kwargs.get("worker_lifetime_seconds")
+        )
+        binding.setdefault("repo_root", self.app.repo_root)
+        binding.setdefault("group_id", self.app.group_id)
+        binding.setdefault("stage", self.app.stage)
+        app.bind(backend, **binding)
         return clone
 
     def _escalate_for_retry(
