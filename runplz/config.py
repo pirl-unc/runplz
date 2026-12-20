@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     from runplz.inventory import Ec2Placement
 
+from runplz.accelerators import Device
 from runplz.readiness import NativeEnvironment, Profile, Receipt
 
 _VALID_BREV_MODES = ("vm", "container")
@@ -768,8 +769,22 @@ class SlurmConfig:
     detach: bool = False
     exclude: tuple[str, ...] = ()
     dry_run: bool = False
+    devices: tuple[Device, ...] = ()
 
     def __post_init__(self):
+        if not isinstance(self.devices, tuple):
+            raise ValueError("Expected a tuple of Slurm devices in site preference order")
+        seen = set()
+        for device in self.devices:
+            if not isinstance(device, Device) or not re.fullmatch(
+                r"[\w.-]+:[\w.-]+", device.name, re.ASCII
+            ):
+                raise ValueError("Expected a typed Slurm resource name such as gpu:mi250")
+            if (device.name.split(":")[0] == "gpu") != (
+                device.kind == "gpu"
+            ) or device.name in seen:
+                raise ValueError("Inconsistent or duplicate Slurm device")
+            seen.add(device.name)
         for field_name in (
             "host",
             "partition",

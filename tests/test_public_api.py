@@ -24,6 +24,7 @@ PUBLIC_MODULES = (
     SHARED_MODULES
     + (
         "runplz.app",
+        "runplz.accelerators",
         "runplz.config",
         "runplz.errors",
         "runplz.metrics",

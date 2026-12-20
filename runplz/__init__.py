@@ -33,6 +33,7 @@ Multi-step driver? Add an explicit ``@app.local_entrypoint()`` and call
 """
 
 from runplz import storage
+from runplz.accelerators import Accelerator, Device
 from runplz.app import (
     App,
     Function,
@@ -66,6 +67,8 @@ from runplz.version import __version__
 
 __all__ = [
     "App",
+    "Accelerator",
+    "Device",
     "Function",
     "Retries",
     "ShardResult",

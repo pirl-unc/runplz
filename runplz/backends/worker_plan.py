@@ -1,5 +1,6 @@
 """Offline worker policy. Task timeouts are distinct from resource expiry."""
 
+from runplz import accelerators
 from runplz.backends import provisioning, registry
 
 
@@ -88,9 +89,11 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
     spec = registry.get(backend)
     if detach and not spec.accepts_detach:
         raise ValueError(f"{backend} does not support detached submission")
+    function, evidence = accelerators.resolve(function, backend)
     cfg = function.app.resolve_config(backend, function)
     detached = getattr(cfg, "detach", False) if detach is None else detach
     plan = {
+        **evidence,
         "backend": backend,
         "detached": detached,
         "on_finish": getattr(cfg, "on_finish", None),
@@ -158,6 +161,13 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
     elif backend == "slurm":
         from runplz.backends.slurm import resolve_gres
 
+        if evidence:
+            request = function.accelerator
+            plan.update(
+                min_gpus=request.count if request.kind == "gpu" else None,
+                min_gpu_memory_gb=request.min_memory_gb if request.kind == "gpu" else None,
+                gpu_validation="site-declared typed GRES" if request.kind == "gpu" else None,
+            )
         plan["placement"] = resolve_gres(function, cfg)
         plan["fallback"] = "one GRES request only, " + (
             "explicit override" if cfg.gres else "first eligible preference"

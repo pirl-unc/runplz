@@ -360,6 +360,9 @@ def _apply_cli_gpu_override(app, raw_gpu: str, fail) -> None:
     fns = list(app.functions.values())
     if not fns:
         return
+    if any(getattr(fn, "accelerator", None) is not None for fn in fns):
+        fail("--gpu cannot override an accelerator requirement")
+        return
     gpu_fns = [fn for fn in fns if fn.gpu is not None or fn.min_gpu_memory is not None]
     targets = gpu_fns if (len(fns) > 1 and gpu_fns) else fns
     for fn in targets:

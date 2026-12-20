@@ -261,7 +261,9 @@ def main():
     if raw_scratch:
         Path(raw_scratch).mkdir(parents=True, exist_ok=True)
 
-    _populate_gpu_env()
+    probe_nvidia = os.environ.get("RUNPLZ_ACCELERATOR_RUNTIME", "cuda") == "cuda"
+    if probe_nvidia:
+        _populate_gpu_env()
 
     os.environ.setdefault("RUNPLZ_ATTEMPT", "1")
     os.environ.setdefault("RUNPLZ_MAX_ATTEMPTS", "1")
@@ -412,7 +414,7 @@ def main():
                         metrics_payload["cpu_user_seconds"] = round(cpu_user, 3)
                         metrics_payload["cpu_system_seconds"] = round(cpu_sys, 3)
                         metrics_payload["cpu_total_seconds"] = round(cpu_user + cpu_sys, 3)
-                peak_vram = probe_gpu_peak_vram_mb()
+                peak_vram = probe_gpu_peak_vram_mb() if probe_nvidia else None
                 if peak_vram is not None:
                     metrics_payload["peak_vram_mb"] = peak_vram
                 write_run_metrics(metrics_out, metrics_payload)

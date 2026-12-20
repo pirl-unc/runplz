@@ -43,7 +43,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
 
-from runplz import monitor
+from runplz import accelerators, monitor
 from runplz.backends import registry
 from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
@@ -475,6 +475,7 @@ class Function:
         *,
         image: Image,
         gpu: Optional[Union[str, Sequence[str]]],
+        accelerator: Optional[accelerators.Accelerator] = None,
         timeout: int,
         env: dict,
         min_cpu: Optional[float] = None,
@@ -493,6 +494,12 @@ class Function:
     ):
         fn_name: str = getattr(fn, "__name__")
         resolved_min_gpus = 1 if min_gpus is None else min_gpus
+        if accelerator is not None:
+            if not isinstance(accelerator, accelerators.Accelerator):
+                raise TypeError("Expected accelerator=Accelerator(...)")
+            if gpu is not None or min_gpu_memory is not None or resolved_min_gpus != 1:
+                raise ValueError("Use accelerator instead of gpu, min_gpus or min_gpu_memory")
+        self.accelerator = accelerator
         normalized_gpu = _normalize_gpu_spec(fn_name, gpu)
         _validate_resources(
             fn_name=fn_name,
@@ -541,6 +548,7 @@ class Function:
         allowed = {
             "image",
             "gpu",
+            "accelerator",
             "min_cpu",
             "min_memory",
             "min_gpu_memory",
@@ -584,6 +592,7 @@ class Function:
             self.fn,
             image=overrides.get("image", self.image),
             gpu=overrides.get("gpu", self.gpu),
+            accelerator=overrides.get("accelerator", self.accelerator),
             min_cpu=overrides.get("min_cpu", self.min_cpu),
             min_memory=overrides.get("min_memory", self.min_memory),
             min_gpu_memory=overrides.get("min_gpu_memory", self.min_gpu_memory),
@@ -858,7 +867,7 @@ class Function:
             else self.retries
         )
 
-        _, repo_root = self.app._validate_dispatch_target(self, call_label="spawn(...)")
+        _, repo_root, _ = self.app._validate_dispatch_target(self, call_label="spawn(...)")
         backend_kwargs_snapshot = dict(self.app._backend_kwargs)
         base_out = str(backend_kwargs_snapshot.get("outputs_dir", "out"))
 
@@ -1030,7 +1039,7 @@ class Function:
         # Fail fast before dispatching a single shard: validate binding, repo
         # containment, JSON-serializability of every shard's arguments, and
         # distinct safe output subdirectories.
-        module, repo_root = self.app._validate_dispatch_target(
+        module, repo_root, staged = self.app._validate_dispatch_target(
             self, call_label=f"{method_name}(...)"
         )
         base_out = str(self.app._backend_kwargs.get("outputs_dir", "out"))
@@ -1070,7 +1079,7 @@ class Function:
         fanout_kwargs = dict(self.app._backend_kwargs)
         prepare_fn = getattr(module, "prepare_fanout", None)
         if callable(prepare_fn):
-            prepared = prepare_fn(self.app, self, **fanout_kwargs)
+            prepared = prepare_fn(self.app, staged, **fanout_kwargs)
             if isinstance(prepared, dict):
                 fanout_kwargs.update(prepared)
 
@@ -1266,6 +1275,7 @@ class App:
         *,
         image: Image,
         gpu: Optional[Union[str, Sequence[str]]] = None,
+        accelerator: Optional[accelerators.Accelerator] = None,
         min_cpu: Optional[float] = None,
         min_memory: Optional[float] = None,
         min_gpu_memory: Optional[float] = None,
@@ -1288,6 +1298,7 @@ class App:
                 fn,
                 image=image,
                 gpu=gpu,
+                accelerator=accelerator,
                 min_cpu=min_cpu,
                 min_memory=min_memory,
                 min_gpu_memory=min_gpu_memory,
@@ -1546,7 +1557,8 @@ class App:
                 f"to the remote and locates the script inside it, so the script "
                 f"must live under it."
             )
-        return module, repo_root
+        concrete, _ = accelerators.resolve(function, self._backend)
+        return module, repo_root, concrete
 
     def resolve_config(self, backend: str, function: Optional[Function] = None) -> Any:
         """Return the effective backend config for ``(self, backend, function)``."""
@@ -1581,7 +1593,7 @@ class App:
         )
         from runplz.storage.runtime import clear_rpc_result, read_rpc_result
 
-        module, repo_root = self._validate_dispatch_target(function)
+        module, repo_root, function = self._validate_dispatch_target(function)
         call_kwargs = (
             dict(backend_kwargs_override)
             if backend_kwargs_override is not None
