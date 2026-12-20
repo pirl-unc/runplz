@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 
 from runplz.backends import gcp
-from runplz.backends.provisioning import GCP_GPUS
+from runplz.backends.provisioning import GCP_GPUS, n1_attachment_counts
 from runplz.config import FlexStart, GcpConfig
 from runplz.planning import hardware
 
@@ -129,33 +129,51 @@ def _gce(scope, kind, zone, machines=None):
     )
 
 
+def _attachments(machine, devices):
+    coverage = {}
+    attached = []
+    for label, entry in GCP_GPUS.items():
+        if not entry.attached:
+            continue
+        counts = n1_attachment_counts(machine, label)
+        offered = devices.get(entry.accelerator)
+        coverage[label] = dict(
+            compatibility="supported" if counts else "unknown",
+            compatible_counts=counts,
+            zonal="unknown" if offered is None else "offered",
+        )
+        if offered is not None and counts:
+            maximum = offered.get("maximumCardsPerInstance")
+            allowed = [n for n in counts if maximum is None or n <= maximum]
+            if allowed:
+                attached.append(dict(gpu=label, gpu_memory_gb=entry.vram_gb, counts=allowed))
+    return attached, coverage
+
+
 def _gcp_rows(scope, machines):
     for zone in scope.zones:
         data = _gce(scope, "machine-types", zone, machines)
         devices = {}
+        device_status = "not_applicable"
         if any(m.startswith("n1-") for m in machines):
-            devices = {
-                d["name"]: d
-                for d in _gce(scope, "accelerator-types", zone)
-                if d["zone"].split("/")[-1] == zone
-            }
+            try:
+                devices = {
+                    d["name"]: d
+                    for d in _gce(scope, "accelerator-types", zone)
+                    if d["zone"].split("/")[-1] == zone
+                }
+                device_status = "observed"
+            except _READ_ERRORS:
+                device_status = "unavailable"
         for row in data:
             machine = row["name"]
             if machine not in machines or row["zone"].split("/")[-1] != zone:
                 continue
             props = hardware("gcp", machine, None)
             props.update(vcpus=row.get("guestCpus"), memory_gb=row["memoryMb"] / 1024)
-            attached = []
-            for label, entry in GCP_GPUS.items():
-                if entry.attached and entry.accelerator in devices:
-                    limit = devices[entry.accelerator].get("maximumCardsPerInstance")
-                    counts = [
-                        s.gpus
-                        for s in entry.offerings
-                        if s.name == machine and (limit is None or s.gpus <= limit)
-                    ]
-                    if counts:
-                        attached.append(dict(gpu=label, gpu_memory_gb=entry.vram_gb, counts=counts))
+            attached, compatibility = (
+                _attachments(machine, devices) if machine.startswith("n1-") else ([], {})
+            )
             cfg = GcpConfig(project=scope.account, zone=zone, spot=True)
             try:
                 policy = gcp.placement_policy(cfg, machine, None, None)
@@ -166,6 +184,9 @@ def _gcp_rows(scope, machines):
                 machine=machine,
                 **props,
                 attached=attached,
+                attachment_coverage=compatibility,
+                zonal_device_status=device_status,
+                zonal_accelerators=sorted(devices),
                 boot_type=policy.get("boot_type"),
                 nic_type=policy.get("nic_type"),
                 minimum_driver_major=policy.get("minimum_driver_major"),
@@ -255,6 +276,8 @@ def snapshot(scope: Scope, machines, *, ttl_seconds=3600):
         rows.extend(reader(scope, machines))
     except _READ_ERRORS:
         return {**data, "status": "partial" if rows else "unavailable"}
+    if any(r.get("zonal_device_status") == "unavailable" for r in rows):
+        return {**data, "status": "partial"}
     return {**data, "status": "observed" if rows else "missing"}
 
 

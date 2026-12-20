@@ -40,6 +40,7 @@ __all__ = [
     "AWS_CPU_SHAPES",
     "GCP_CPU_SHAPES",
     "GCP_GPUS",
+    "n1_attachment_counts",
     "AWS_GPUS",
     "gpu_candidates",
     "resolve_gpu_label",
@@ -589,6 +590,21 @@ GCP_CPU_SHAPES = tuple(
     _offering(f"n2-standard-{vcpus}", vcpus, vcpus * 4)
     for vcpus in (2, 4, 8, 16, 32, 48, 64, 80, 96, 128)
 )
+
+
+# Attachment limits are independent of the default dispatch preferences.
+# https://docs.cloud.google.com/compute/docs/gpus#n1-gpus
+_N1_LIMITS = {"T4": {1: 48, 2: 48, 4: 96}, "V100": {1: 12, 2: 24, 4: 48, 8: 96}}
+
+
+def n1_attachment_counts(machine, label):
+    """Known device counts for a predefined GCE host, independent of auto selection."""
+    if machine.startswith("n1-standard-") and label in _N1_LIMITS:
+        return [s.gpus for s in GCP_GPUS[label].offerings if s.name == machine]
+    host = re.fullmatch(r"n1-(highmem|highcpu)-(2|4|8|16|32|64|96)", machine)
+    return [
+        n for n, maximum in _N1_LIMITS.get(label, {}).items() if host and int(host[2]) <= maximum
+    ]
 
 
 def _n1_offerings(gpu_counts_and_sizes: dict) -> tuple[MachineOffering, ...]:

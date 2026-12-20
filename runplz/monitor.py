@@ -23,6 +23,7 @@ __all__ = [
     "groups",
     "label",
     "observe",
+    "record_network",
     "replay",
     "wait_for_capacity",
     "pending_request",
@@ -357,6 +358,43 @@ def event(state=None, *, allocated=False, **fields):
         current.emit(state, **fields)
 
 
+_NETWORK_COUNTS = (
+    "observed_at",
+    "ttl_seconds",
+    "projects_requested",
+    "projects_covered",
+    "observed_vms",
+    "observed_nics",
+    "stopped_vms",
+    "nat_mappings",
+)
+
+
+def _network_record(group_id, report):
+    return dict(
+        schema_version=1,
+        kind="network",
+        group_id=label(group_id),
+        coverage="observed"
+        if report.get("status", report.get("coverage")) == "observed"
+        else "partial",
+        identity_changed=(
+            isinstance(report.get("unknowns"), list) and "identity_changed" in report["unknowns"]
+        )
+        or report.get("identity_changed") is True,
+        **{
+            k: v
+            for k in _NETWORK_COUNTS
+            if type(v := report.get(k)) in (int, float) and 0 <= v < 1e24
+        },
+    )
+
+
+def record_network(group_id, report):
+    """Append counts only. Network observations never count as jobs."""
+    _append(_network_record(group_id, report))
+
+
 def observe(
     out,
     state=None,
@@ -403,8 +441,17 @@ def replay(events, *, stale_after=900, now=None, group_id=None):
     if not math.isfinite(stale_after) or stale_after <= 0:
         raise ValueError("stale_after must be positive")
     indexed = {}
+    networks = []
     for raw in events:
         if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            continue
+        if raw.get("kind") == "network":
+            if not group_id or group_id == raw.get("group_id"):
+                from runplz.inventory import status
+
+                record = _network_record(group_id, raw)
+                record["stale"] = status(record, now=now) == "stale"
+                networks.append(record)
             continue
         row = _safe(raw)
         if not row.get("invocation_id") or not row.get("timestamp") or not row.get("attempt"):
@@ -449,6 +496,7 @@ def replay(events, *, stale_after=900, now=None, group_id=None):
         schema_version=1,
         group_id=group_id,
         jobs=jobs,
+        networks=networks,
         counts=dict(Counter(j["state"] for j in jobs)),
         in_progress=len(active),
         known_allocated_gpus=sum(allocated.values()),

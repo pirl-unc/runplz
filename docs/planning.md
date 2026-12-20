@@ -352,3 +352,37 @@ omits user labels. `events(redact=False)` includes group, worker, function
 and stage identifiers. Neither form includes provider commands, arguments,
 credentials or output paths. Dry runs return no allocation history.
 Group journals remain available for monitoring across processes.
+
+## Compare attached accelerators and shared networks
+
+For N1 hosts, inspect each offering's `attachment_coverage` alongside
+`zonal_device_status` and `zonal_accelerators`. The [N1 compatibility
+limits](https://docs.cloud.google.com/compute/docs/gpus#n1-gpus) are
+independent of the smaller automatic selection table. An empty `attached`
+list can mean a missing compatibility rule or unavailable device data.
+Keep quota, reservations and the outcome of a real placement separate.
+To use a high-memory host pin `machine_type="n1-highmem-96"` and request
+`gpu="T4", min_gpus=4`. Default machine preferences are unchanged.
+
+```python
+from runplz import inventory, network
+
+scope = inventory.Scope("gcp", "example", "us-east1", ("us-east1-b",))
+base = "projects/example/regions/us-east1/"
+sample = network.dependencies(
+    scope, base + "subnetworks/workers",
+    nat=base + "routers/router/nats/gateway",
+    include_shared=True, group_id="batch",
+)
+print(inventory.status(sample), sample["observed_vms"], sample["unknowns"])
+```
+
+This explicit metadata read checks the regional subnet across all zones
+in the host project, including stopped guests. `include_shared=True`
+also authorizes queries of the host's [Shared VPC service projects](https://docs.cloud.google.com/compute/docs/reference/rest/v1/projects/getXpnResources).
+Pass the previous `identity` as `expected_identity` to detect replacement
+of the subnet or router. NAT mappings cover the entire gateway. They cannot
+rule out stopped guests, other consumers or attachments after observation.
+Counts are lower bounds. Check the scope, freshness, unknowns and unsupported
+classes on each use. No result establishes ownership or authorizes deletion.
+With a group ID the journal and dashboard show redacted counts and coverage.
