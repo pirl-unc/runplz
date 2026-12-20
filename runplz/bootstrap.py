@@ -68,13 +68,14 @@ __all__ = ["main"]
 import importlib.util
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+from runplz.hardware import cuda_model as _normalize_gpu_name
 
 try:
     import resource as _resource
@@ -110,31 +111,7 @@ def _add_script_dir_to_path(script_path: str) -> None:
         sys.path.append(script_dir)
 
 
-_GPU_TIER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bB200\b", re.IGNORECASE), "B200"),
-    (re.compile(r"\bH200\b", re.IGNORECASE), "H200"),
-    (re.compile(r"\bH100\b", re.IGNORECASE), "H100"),
-    (re.compile(r"\bA100\b", re.IGNORECASE), "A100"),
-    (re.compile(r"\bL40S\b", re.IGNORECASE), "L40S"),
-    (re.compile(r"\bL40\b", re.IGNORECASE), "L40"),
-    (re.compile(r"\bL4\b", re.IGNORECASE), "L4"),
-    (re.compile(r"\bA10G\b", re.IGNORECASE), "A10G"),
-    (re.compile(r"\bA10\b", re.IGNORECASE), "A10"),
-    (re.compile(r"\bV100\b", re.IGNORECASE), "V100"),
-    (re.compile(r"\bT4\b", re.IGNORECASE), "T4"),
-    (re.compile(r"RTX\s+PRO\s+6000", re.IGNORECASE), "G4"),
-)
-
-
-def _normalize_gpu_name(raw_name: str) -> str:
-    cleaned = raw_name.strip()
-    for pat, label in _GPU_TIER_PATTERNS:
-        if pat.search(cleaned):
-            return label
-    return cleaned
-
-
-def _populate_gpu_env() -> None:
+def _populate_gpu_env(report=None) -> None:
     """Expose ``RUNPLZ_GPU`` and ``RUNPLZ_GPU_VRAM_GB`` in the worker env (#272).
 
     Uses ``os.environ.setdefault`` so an explicit value provided by the backend
@@ -143,6 +120,13 @@ def _populate_gpu_env() -> None:
     """
     if os.environ.get("RUNPLZ_GPU") and os.environ.get("RUNPLZ_GPU_VRAM_GB"):
         return
+    if report is not None:
+        for card in report["devices"]:
+            if card["runtime"] == "cuda" and card["memory_gb"]:
+                os.environ.setdefault("RUNPLZ_GPU", _normalize_gpu_name(card["name"]))
+                gib = round(card["memory_gb"] * 1e9 / 2**30, 1)
+                os.environ.setdefault("RUNPLZ_GPU_VRAM_GB", f"{gib:g}")
+                return
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
@@ -262,8 +246,15 @@ def main():
         Path(raw_scratch).mkdir(parents=True, exist_ok=True)
 
     probe_nvidia = os.environ.get("RUNPLZ_ACCELERATOR_RUNTIME", "cuda") == "cuda"
+    hardware_report = None
+    perf_id = os.environ.get("RUNPLZ_PERFORMANCE_ID")
+    runtime = os.environ.get("RUNPLZ_ACCELERATOR_RUNTIME")
+    if perf_id or runtime:
+        from runplz.hardware import discover
+
+        hardware_report = discover(runtime=runtime)
     if probe_nvidia:
-        _populate_gpu_env()
+        _populate_gpu_env(hardware_report)
 
     os.environ.setdefault("RUNPLZ_ATTEMPT", "1")
     os.environ.setdefault("RUNPLZ_MAX_ATTEMPTS", "1")
@@ -354,8 +345,12 @@ def main():
     ru_child_before = (
         _resource.getrusage(_resource.RUSAGE_CHILDREN) if _resource is not None else None
     )
+    callable_seconds = None
     try:
+        call_start = time.monotonic() if perf_id else None
         result = fn.local(*args, **kwargs)
+        if call_start is not None:
+            callable_seconds = time.monotonic() - call_start
         if result is not None:
             # Emit a sentinel for CLI consumers, but keep stdout human-readable.
             print(f"[runplz] result: {result!r}")
@@ -395,6 +390,12 @@ def main():
                     "backend_state": "succeeded" if user_exc is None else "failed",
                     "exit_code": 0 if user_exc is None else 1,
                 }
+                if hardware_report is not None:
+                    metrics_payload["hardware"] = hardware_report
+                if perf_id and user_exc is None:
+                    metrics_payload.update(
+                        performance_id=perf_id, callable_seconds=callable_seconds
+                    )
                 if _resource is not None:
                     ru_self_after = _resource.getrusage(_resource.RUSAGE_SELF)
                     ru_child_after = _resource.getrusage(_resource.RUSAGE_CHILDREN)

@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import asdict, dataclass
 
-__all__ = ["Accelerator", "Device", "resolve", "slurm_device"]
+__all__ = ["Accelerator", "Device", "resolve", "slurm_device", "cuda_features"]
 
 
 def _token(value):
@@ -50,11 +50,17 @@ class Device:
     kind: str = "gpu"
     features: tuple[str, ...] = ()
     cuda_cc: tuple[int, int] | None = None
+    model: str | None = None
 
     def __post_init__(self):
         _validate(self, self.memory_gb, self.cuda_cc)
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Device name is required")
+        if self.model is not None and (
+            not isinstance(self.model, str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 +()._\[\]-]{0,95}", self.model)
+        ):
+            raise ValueError("Invalid physical device model")
         object.__setattr__(self, "runtime", _token(self.runtime))
         if self.cuda_cc and self.runtime != "cuda":
             raise ValueError("Only a CUDA device can declare cuda_cc")
@@ -115,6 +121,18 @@ _CUDA_CC = {
     "H100": (9, 0),
     "G4": (12, 0),
 }
+
+
+def cuda_features(cc: tuple[int, int]) -> tuple[str, ...]:
+    """Arithmetic capabilities shared by the catalog and measured devices."""
+    features = []
+    if cc >= (7, 0):
+        features.append("fp16")
+    if cc >= (8, 0):
+        features.extend(["bf16", "tf32"])
+    if cc >= (8, 9):
+        features.append("fp8")
+    return tuple(features)
 
 
 def slurm_device(request: Accelerator, cfg) -> Device:
@@ -204,13 +222,13 @@ def resolve(function, backend):
         if not cc:
             excluded[label] = "unknown capabilities"
             continue
-        features = ["fp16"]
-        if cc >= (8, 0):
-            features.extend(["bf16", "tf32"])
-        if cc >= (8, 9):
-            features.append("fp8")
         device = Device(
-            label, "cuda", p.gpu_vram_gb(label), request.count, features=tuple(features), cuda_cc=cc
+            label,
+            "cuda",
+            p.gpu_vram_gb(label),
+            request.count,
+            features=cuda_features(cc),
+            cuda_cc=cc,
         )
         reasons = request.mismatches(device)
         if reasons:

@@ -337,6 +337,9 @@ def update_receipt_metrics(
     existing = receipt.get("metrics") if isinstance(receipt.get("metrics"), Mapping) else None
     merged = merge_metrics(existing, metrics)
     if execution:
+        for field in ("hardware", "performance_id", "callable_seconds"):
+            if field not in metrics:
+                merged.pop(field, None)
         receipt["execution"] = execution
     receipt["metrics"] = merged
     _atomic_write_json(receipt_path, receipt)

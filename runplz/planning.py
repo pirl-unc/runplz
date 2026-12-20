@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 from datetime import date
 
 from runplz.backends import provisioning as prov
@@ -272,6 +273,33 @@ def plan_call(
             reuse.validate_candidates(fn, candidates)
         except ValueError as exc:
             worker["error"] = str(exc)
+    workload = getattr(fn, "workload", None)
+    if workload is not None:
+        from runplz import performance
+        from runplz.accelerators import Device
+
+        try:
+            reports = performance.compare(workload)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            reports = []
+            worker["performance_error"] = "unavailable history"
+        if backend == "modal" and devices:
+            worker["performance"] = [
+                performance.estimate(workload, Device(**spec), backend=backend, reports=reports)
+                for spec in devices.values()
+            ]
+        for item in candidates:
+            spec = item.get("device")
+            if spec and backend == "slurm":
+                device = Device(**{**spec, "count": fn.accelerator.count})
+            elif item.get("gpu") and item.get("gpu_count"):
+                device = Device(item["gpu"], "cuda", count=item["gpu_count"])
+            else:
+                item["performance"] = {"status": "unknown", "reason": "no single known device"}
+                continue
+            item["performance"] = performance.estimate(
+                workload, device, backend=backend, machine=item["machine"], reports=reports
+            )
     first = candidates[0]
     # A function can try many accelerator models per zone. Only the
     # location changes transfer locality. Avoid repeating large manifests.
@@ -288,7 +316,14 @@ def plan_call(
                 worker_zone=zone,
                 **transfer_options,
             )
-        estimate = _estimate(item, by_zone[zone].transfers, prices, duration_seconds)
+        duration = duration_seconds
+        if workload is not None and duration is None:
+            duration = item["performance"].get("duration_seconds")
+        estimate = _estimate(item, by_zone[zone].transfers, prices, duration)
+        if workload is not None:
+            estimate["duration_source"] = (
+                "explicit" if duration_seconds else "history" if duration else "unknown"
+            )
         estimate["rate_source"] = "supplied" if supplied else "bundled"
         estimate["rate_available"] = estimate["hourly_usd"]["machine"] is not None
         estimate["rate_urls"] = [] if supplied else list(SOURCES)
