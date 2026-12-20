@@ -566,7 +566,7 @@ def test_gcp_machine_types_exist_and_carry_the_requested_gpus(tmp_path, gpu, cou
 
 @pytest.mark.parametrize(
     "gpu,count",
-    [("H100", 1), ("H100", 2), ("A100-40GB", 3), ("L4", 3), ("T4", 2)],
+    [("H100", 3), ("H100", 5), ("A100-40GB", 3), ("L4", 3), ("T4", 3)],
 )
 def test_gcp_refuses_a_gpu_count_the_family_does_not_sell(tmp_path, gpu, count):
     """Better than a fabricated name that gcloud rejects — or worse, accepts."""

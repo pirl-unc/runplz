@@ -26,6 +26,8 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.storage.ranges` | Worker transfer limits with `TransferBudget`, ordered range reads and download counters. |
 | `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
 | `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. |
+| `runplz.inventory` | Scoped catalog snapshots, capacity forecasts, bucket metadata and freshness checks. |
+| `runplz.locality` | Storage and compute locations, directional transfer charges and unknown costs. |
 | `runplz.quota` | Explicit quota reads with `snapshot`, offline `assess` and process-local `Reservations`. |
 | `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |
 | `runplz.dashboard` | Read-only HTML timeline via `render`. |

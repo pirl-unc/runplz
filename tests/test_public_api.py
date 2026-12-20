@@ -32,6 +32,8 @@ PUBLIC_MODULES = (
         "runplz.storage.retention",
         "runplz.storage.ranges",
         "runplz.quota",
+        "runplz.inventory",
+        "runplz.locality",
         "runplz.monitor",
         "runplz.dashboard",
         "runplz.image",

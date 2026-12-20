@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from runplz import App, CapacityExhausted, GcpConfig, Image, monitor, quota
+from runplz import App, CapacityExhausted, FlexStart, GcpConfig, Image, monitor, quota
 from runplz.backends import gcp, ssh_common
 from runplz.backends.provisioning import CloudCliError, ProvisioningError
 
@@ -209,3 +209,202 @@ def test_prior_job_attempt_precludes_no_worker_claim(job):
         future = job.spawn(retries=3)
         error = future.exception(timeout=5)
     assert type(error) is ProvisioningError and future.attempts == 2
+
+
+@pytest.fixture
+def flex(job):
+    job.app.gcp_config = replace(
+        job.app.gcp_config, flex_start=FlexStart(7200, 3600), capacity_wait_seconds=0
+    )
+    job.app.bind("gcp", repo_root=job.app.repo_root, worker_lifetime_seconds=1800)
+    return job
+
+
+@pytest.mark.parametrize(
+    "wait,limit", [(1, 600), (True, 600), (7201, 700), (90, 599), (90, 604801), (90, 601.1)]
+)
+def test_flex_range(wait, limit):
+    with pytest.raises(ValueError):
+        FlexStart(wait, limit)
+
+
+def test_constraints(flex):
+    cfg = flex.app.gcp_config
+    for invalid in (
+        dict(spot=True),
+        dict(detach=True),
+        dict(on_finish="leave"),
+        dict(flex_start=True),
+        dict(exclude_gpus="T4"),
+    ):
+        with pytest.raises(ValueError):
+            replace(cfg, **invalid)
+    for args in ((True, None), (False, 599)):
+        with pytest.raises(ValueError):
+            gcp.worker_deadline(cfg, *args)
+    with pytest.raises(ValueError, match="supported"):
+        gcp.placement_policy(cfg, "n2-standard-4", None, None)
+    assert gcp.worker_deadline(replace(cfg, on_finish="stop"), False, None) == (3600, "STOP")
+
+
+def test_flex_plan(flex):
+    rates = {
+        "as_of": "2026-12-20",
+        "rates": {
+            "gcp/us-east1/flex_start": dict(
+                machines={"n1-standard-4": 1},
+                gpus={"T4": 0.5},
+                boot_gb={"pd-ssd": 0.01},
+                startup_seconds=10,
+                minimum_seconds=60,
+                rounding_seconds=1,
+            )
+        },
+    }
+    choice = flex.plan("gcp", prices=rates, duration_seconds=(90, 100))["candidates"][0]
+    assert choice["worker_lifetime_seconds"] == 1800
+    assert choice["termination_action"] == "DELETE"
+    assert choice["quota_class"] == "preemptible"
+    assert choice["request_valid_for_seconds"] == 7200
+    assert choice["estimate"]["billable_seconds"] == [100, 110]
+    assert choice["estimate"]["rate_source"] == "supplied"
+    assert not flex.plan("gcp")["candidates"][0]["estimate"]["rate_available"]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "lost",
+        "poll",
+        "expired",
+        "quota",
+        "unknown",
+        "wrong",
+        "cancel",
+        "unverified",
+        "timeout",
+        "lost-poll",
+        "damaged",
+        "malformed",
+        "pending",
+        "cleanup",
+    ],
+)
+def test_flex_insert(flex, mode, monkeypatch):
+    creates = []
+    pending = threading.Event()
+    operation = {}
+    statuses = iter(["PENDING", "PROVISIONING", "STAGING", "RUNNING"])
+    if mode != "cancel":
+        monkeypatch.setattr(
+            monitor,
+            "pending_request",
+            lambda: mock.MagicMock(__enter__=lambda _: mock.Mock(wait=lambda s: False)),
+        )
+    else:
+        original = monitor.Invocation.emit
+
+        def emit(self, *a, **kw):
+            original(self, *a, **kw)
+            if kw.get("allocation") == "pending":
+                pending.set()
+
+        monkeypatch.setattr(monitor.Invocation, "emit", emit)
+
+    def run(cmd, **kw):
+        if "create" in cmd:
+            creates.append(cmd)
+            assert kw["policy"].attempts == 1 and kw["timeout"] >= 7500
+            assert {
+                "--async",
+                "--provisioning-model=FLEX_START",
+                "--request-valid-for-duration=7200s",
+                "--max-run-duration=1800s",
+                "--instance-termination-action=DELETE",
+            } <= set(cmd)
+            if mode == "damaged":
+                raise CloudCliError(
+                    "returned output that is not JSON: ZONE_RESOURCE_POOL_EXHAUSTED"
+                )
+            if mode in ("lost", "unverified"):
+                raise CloudCliError("timed out")
+            zone = next(x.split("=")[1] for x in cmd if x.startswith("--zone="))
+            operation.update(
+                name="operation-1", targetLink=f"/zones/{zone}/instances/{cmd[4]}", status="PENDING"
+            )
+            if mode == "wrong":
+                operation.update(targetLink="bad")
+            if mode == "timeout":
+                monkeypatch.setattr(gcp, "monotonic", lambda: 1e20)
+            return [operation]
+        if "operations" in cmd:
+            if mode == "lost-poll":
+                raise CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED")
+            result = dict(operation, status="DONE")
+            if mode == "malformed":
+                result["error"] = {"errors": [None]}
+            if len(creates) == 1 and mode in ("expired", "quota", "unknown"):
+                code = {
+                    "expired": "ZONE_RESOURCE_POOL_EXHAUSTED",
+                    "quota": "QUOTA_EXCEEDED",
+                    "unknown": "OTHER",
+                }[mode]
+                result["error"] = {"errors": [{"code": code}]}
+            return result
+        token = next(t for t in creates[-1] if t.startswith("--labels=")).split("=")[-1]
+        return dict(
+            id="44",
+            name=cmd[4],
+            status=next(statuses) if mode == "pending" else "RUNNING",
+            labels={"runplz": "1", "runplz-launch": "different" if mode == "unverified" else token},
+        )
+
+    state = "PENDING" if mode == "cancel" else "RUNNING"
+    with (
+        mock.patch.object(gcp, "run_cli", side_effect=run),
+        mock.patch.object(gcp, "_config_ssh"),
+        mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
+        mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
+        mock.patch.object(
+            gcp,
+            "instance_state",
+            side_effect=[state, "RUNNING" if mode == "cleanup" else "DELETED"],
+        ),
+        mock.patch.object(gcp, "apply_on_finish", return_value=True) as teardown,
+    ):
+        future = flex.spawn(retries=1)
+        if mode == "cancel":
+            assert pending.wait(3)
+            assert future.events()[-1]["allocation"] == "pending"
+            assert future.cancel()
+            with pytest.raises(CancelledError):
+                future.get(timeout=3)
+        else:
+            error = future.exception(timeout=4)
+            if mode in (
+                "wrong",
+                "unknown",
+                "quota",
+                "unverified",
+                "timeout",
+                "lost-poll",
+                "malformed",
+            ):
+                assert isinstance(error, ProvisioningError)
+            else:
+                assert error is None
+    assert len(creates) == (2 if mode == "expired" else 1)
+    assert dispatch.call_count == int(
+        mode in ("lost", "expired", "poll", "cleanup", "damaged", "pending")
+    )
+    assert teardown.call_count == int(mode not in ("quota", "unverified"))
+    events = future.events()
+    assert all("function" not in row and "group_id" not in row for row in events)
+    assert future.events(redact=False)[-1]["function"] == "work"
+    if mode == "expired":
+        assert any(e["reason"] == "capacity" and e["no_worker_created"] == 1 for e in events)
+        assert events[-1]["zone"] == "us-east1-c"
+    if mode == "quota":
+        assert events[-1]["reason"] == "quota"
+    if teardown.called:
+        assert events[-1]["teardown"] == ("failed" if mode == "cleanup" else "released")

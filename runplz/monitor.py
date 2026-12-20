@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -24,6 +25,7 @@ __all__ = [
     "observe",
     "replay",
     "wait_for_capacity",
+    "pending_request",
 ]
 
 _ACTIVE: ContextVar[Invocation | None] = ContextVar("runplz_invocation", default=None)
@@ -56,6 +58,11 @@ _COUNTS = (
     "attempt",
     "gpu_count",
     "capacity_attempts",
+    "no_worker_created",
+    "gpu_memory_gb",
+    "request_valid_for_seconds",
+    "queue_elapsed_seconds",
+    "placement_started_at",
     "capacity_wait_seconds",
     "capacity_exhausted",
     "vcpus",
@@ -74,6 +81,9 @@ _COUNTS = (
     "started_at",
 )
 _OUTCOMES = {
+    "allocation": {"requested", "pending", "allocated", "rejected", "uncertain", "reused"},
+    "provisioning": {"spot", "on_demand", "flex_start"},
+    "reason": {"capacity", "quota", "validation", "expired", "cancelled", "transport", "unknown"},
     "compute": {"unknown", "succeeded", "failed"},
     "delivery": {"unknown", "succeeded", "failed", "none"},
     "teardown": {"unknown", "retained", "released", "failed", "requested"},
@@ -190,13 +200,16 @@ class Invocation:
 
     def __init__(self, fn, shard=None):
         self.cancelled = threading.Event()
+        self._events = []
+        self._event_lock = threading.Lock()
         self._wait_lock = threading.Lock()
         self._waiting = False
         self.pool = fn.app.worker_pool
         backend = fn.app._backend
-        cfg = fn.app.resolve_config(backend, fn) if backend and fn.app.group_id else None
+        cfg = fn.app.resolve_config(backend, fn) if backend else None
+        self.dry_run = getattr(cfg, "dry_run", False)
         self.identity = dict(
-            group_id=None if getattr(cfg, "dry_run", False) else fn.app.group_id,
+            group_id=None if self.dry_run else fn.app.group_id,
             invocation_id=uuid.uuid4().hex,
             function=fn.name,
             stage=fn.stage or fn.app.stage,
@@ -206,10 +219,26 @@ class Invocation:
         )
         self.attempts = []
         self.row = {}
-        if self.identity["group_id"]:
-            self.emit("queued", attempt=1)
+        self.emit("queued", attempt=1)
+
+    def events(self, *, redact=True):
+        """Snapshot of structured transitions, safe to read during execution."""
+        if self.dry_run:
+            return []
+        omit = {"function", "stage", "group_id", "worker_id"} if redact else set()
+        with self._event_lock:
+            return [{k: v for k, v in row.items() if k not in omit} for row in self._events]
 
     def emit(self, state=None, **changes):
+        placement = changes.get("machine") and state == "provisioning"
+        if placement:
+            changes.update(
+                placement_started_at=time.time(),
+                reason="unknown",
+                no_worker_created=None,
+                queue_elapsed_seconds=None,
+                allocation="requested",
+            )
         self.row = _safe(
             {
                 **self.identity,
@@ -219,8 +248,14 @@ class Invocation:
                 "timestamp": time.time(),
             }
         )
-        if changes.get("machine") and state == "provisioning":
+        if placement:
             self.placements.append(self.row)
+        elif getattr(self, "placements", None) and (
+            "allocation" in changes or "teardown" in changes
+        ):
+            self.placements[-1] = self.row
+        with self._event_lock:
+            self._events.append(self.row)
         _append(self.row)
 
     def cancel_wait(self):
@@ -231,17 +266,22 @@ class Invocation:
                 self.cancelled.set()
             return self.cancelled.is_set()
 
-    def wait(self, seconds):
+    @contextmanager
+    def cancellable(self):
         with self._wait_lock:
             self._waiting = True
         try:
-            self.emit("retrying")
-            self.cancelled.wait(seconds)
+            yield self.cancelled
         finally:
             with self._wait_lock:
                 self._waiting = False
-        if self.cancelled.is_set():
-            raise CancelledError("Cancelled waiting for GCE capacity")
+            if self.cancelled.is_set():
+                raise CancelledError("Cancelled waiting for GCE capacity")
+
+    def wait(self, seconds):
+        with self.cancellable():
+            self.emit("retrying")
+            self.cancelled.wait(seconds)
 
     def retry(self, attempt):
         self.row = {}
@@ -266,6 +306,7 @@ class Invocation:
             fields.update(_published(self.pub))
         if self.cancelled.is_set():
             result = "cancelled"
+            fields["reason"] = "cancelled"
         elif detached and error is None:
             result = "running" if self.row.get("state") == "running" else "queued"
         else:
@@ -285,6 +326,17 @@ class Invocation:
         return {**self.row, "history": self.attempts}
 
 
+@contextmanager
+def pending_request():
+    """A provider queue can be cancelled until the dispatch thread claims it."""
+    current = _ACTIVE.get()
+    if current is None:
+        yield threading.Event()
+    else:
+        with current.cancellable() as signal:
+            yield signal
+
+
 def wait_for_capacity(seconds):
     """Offer cancellation only while no create can be in flight."""
     current = _ACTIVE.get()
@@ -299,7 +351,7 @@ def event(state=None, *, allocated=False, **fields):
     current = _ACTIVE.get()
     if current:
         if allocated:
-            fields["allocated_at"] = time.time()
+            fields.update(allocated_at=time.time(), allocation="allocated", no_worker_created=0)
         if fields.get("teardown") == "released":
             fields["released_at"] = time.time()
         current.emit(state, **fields)

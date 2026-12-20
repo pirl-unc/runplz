@@ -302,3 +302,39 @@ Review for #313. The short-write reproducer failed before the fix and passed
 afterwards. Repeated the original concurrent scenario 40 times and checked
 2,400 distinct records from eight local processes. Format and lint passed.
 The full suite passed 2,238 tests, skipped seven and reached 95.48% coverage.
+
+## Provider placement and evidence (#314, #315, #316, v5.10.0)
+
+- [x] Add attached GCE Flex-start with explicit queue validity, independent
+  provider lifetime, preemptible admission and model-specific prices. Preserve
+  allowlisted zones and private networking. Track a single queued operation,
+  require ownership before use or cleanup and retry only definitive stockouts.
+  Test deadline, interruption, cancellation and lost responses without launches.
+- [x] Share G4 and A3 hardware restrictions between plan and create. Account
+  for bundled accelerators, valid models, gVNIC, boot and local disks, image
+  requirements, per-device VRAM, quota and exclusions.
+- [x] Expose sanitized live events and per-placement receipts for spawned
+  calls, including capacity or quota rejection, allocation and teardown.
+  Keep ambiguous results distinct from proof of no worker.
+- [x] Implement exact-zone GCE capacity advice with model-specific fields.
+  Build explicit scoped read-only catalogs for GCE and AWS with source,
+  freshness, constraints and partial or unknown facts. Separate offerings,
+  forecasts, quota and reservations from measured allocation.
+- [x] Add metadata-only storage locality and directional, volume-aware
+  transfer evidence, with explicit unknowns and verified zeros. Ordinary
+  planning stays offline. Reject out-of-scope requests before provider calls.
+- [x] Test with isolated provider fixtures, document public Python APIs and
+  limitations, run format, lint and full tests. Check downstream reports.
+
+### Review
+
+The four-A100 single-zone plan preserves the private subnet, separate
+1,200-second queue and 7,200-second runtime, and preemptible admission.
+Operation fixtures exercise successful dispatch, stockouts, transport loss,
+cancellation, unknown ownership and cleanup verification. GCP and AWS
+catalog, advice and bucket fixtures check scope and stale evidence. Transfer
+tests keep zero and unknown costs distinct. No live workers launched.
+
+Format and lint passed. The full suite passed 2,305 tests, skipped six and
+reached 95.44% coverage. CI, merge and clean-main publication are tracked
+by the linked PR and release tag.

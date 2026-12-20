@@ -295,6 +295,11 @@ class RemoteFuture:
 
         return format_metrics_summary(self.metrics)
 
+    def events(self, *, redact: bool = True) -> list[dict]:
+        """Read per-attempt lifecycle observations without blocking on completion."""
+        invocation = self._state.invocation
+        return invocation.events(redact=redact) if invocation else []
+
     def done(self) -> bool:
         return self._future.done()
 
@@ -879,10 +884,9 @@ class Function:
 
         pool = self.app._get_spawn_executor()
         fut = pool.submit(_run_spawn)
-        if invocation.identity["group_id"]:
-            fut.add_done_callback(
-                lambda done: invocation.emit("cancelled") if done.cancelled() else None
-            )
+        fut.add_done_callback(
+            lambda done: invocation.emit("cancelled") if done.cancelled() else None
+        )
         return RemoteFuture(
             function=self,
             args=tuple(args),

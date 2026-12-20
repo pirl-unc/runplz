@@ -59,7 +59,7 @@ def snapshot(candidate):
 def _requirements(c, data):
     regional = {"INSTANCES": 1}
     global_quotas = {}
-    spot = c["provisioning"] == "spot"
+    spot = c["provisioning"] in ("spot", "flex_start")
     prefix = "PREEMPTIBLE_" if spot else ""
     machine = (c["machine"] or "").split("-", 1)[0].upper()
     # G2 and A2/A3 consume accelerator quota instead of ordinary vCPU pools.
@@ -70,12 +70,20 @@ def _requirements(c, data):
             global_quotas["CPUS_ALL_REGIONS"] = c["vcpus"]
     if c["gpu_count"] != 0:
         model = {"A100-40GB": "A100", "A100-80GB": "A100_80GB"}.get(c["gpu"], c["gpu"])
-        regional[f"{prefix}NVIDIA_{model}_GPUS"] = c["gpu_count"]
+        model = "RTX_PRO_6000" if model == "G4" else model
+        metric = f"{prefix}NVIDIA_{model}_GPUS"
+        family = f"GPU_FAMILY:NVIDIA_{model}"
+        if not spot and (model == "RTX_PRO_6000" or family in (data.get("regional_quotas") or {})):
+            metric = family
+        regional[metric] = c["gpu_count"]
         if "GPUS_ALL_REGIONS" in (data.get("global_quotas") or {}):
             global_quotas["GPUS_ALL_REGIONS"] = c["gpu_count"]
-    if c["local_ssd_gb"]:
+    if c["local_ssd_gb"] and not c.get("bundled_ssd"):
         regional[f"LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY/{machine}"] = c["local_ssd_gb"]
     disk = {
+        "hyperdisk-balanced": "HDB-TOTAL-GB"
+        if "HDB-TOTAL-GB" in (data.get("regional_quotas") or {})
+        else "HDB_TOTAL_GB",
         "pd-standard": "DISKS_TOTAL_GB",
         "pd-balanced": "SSD_TOTAL_GB",
         "pd-ssd": "SSD_TOTAL_GB",
@@ -214,6 +222,8 @@ class Reservations:
                         "local_ssd_gb",
                     )
                 }
+                if candidate.get("bundled_ssd"):
+                    claim["bundled_ssd"] = True
                 if db is None:
                     self._pending[token] = claim
                 else:
@@ -229,6 +239,11 @@ class Reservations:
         from runplz.backends.provisioning import CapacityExhausted
 
         if not future.done() or future.attempts > 1:
+            return False
+        if future.cancelled() and any(
+            event["allocation"] in ("pending", "allocated", "uncertain")
+            for event in future.events()
+        ):
             return False
         if not future.cancelled() and not isinstance(future.exception(), CapacityExhausted):
             return False

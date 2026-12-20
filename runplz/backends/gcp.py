@@ -75,6 +75,8 @@ __all__ = [
     "ssh_alias",
     "uses_iap",
     "placements",
+    "placement_policy",
+    "gpu_excluded",
     "placement_gpu",
     "worker_deadline",
     "validate_detached_outputs",
@@ -152,6 +154,12 @@ def worker_deadline(
     """Return the GCE duration and termination action, independent of SSH timeouts."""
     if requested is not None and (type(requested) is not int or not 30 <= requested <= 120 * 86400):
         raise ValueError("GCE worker_lifetime_seconds must be between 30 seconds and 120 days")
+    if cfg.flex_start:
+        if detached:
+            raise ValueError("Flex-start supports attached workers only")
+        requested = min(cfg.flex_start.max_run_seconds, requested or cfg.flex_start.max_run_seconds)
+        if requested < 600:
+            raise ValueError("Flex-start requires at least 600 seconds of worker lifetime")
     if detached:
         if cfg.max_inactivity_seconds is not None:
             raise ValueError("GCP detach does not support max_inactivity_seconds")
@@ -201,8 +209,87 @@ def placement_gpu(machine, accelerator):
     return accelerator
 
 
+def gpu_excluded(cfg, label):
+    from runplz.backends.provisioning import resolve_gpu_in_table
+
+    if not label:
+        return False
+    for raw in cfg.exclude_gpus:
+        if raw.upper() == "A100" and label.startswith("A100-"):
+            return True
+        mapped = resolve_gpu_in_table(raw, GCP_GPUS, None)
+        if not mapped:
+            raise ValueError(f"Unknown excluded GCE GPU {raw!r}")
+        if mapped == label:
+            return True
+    return False
+
+
+def placement_policy(cfg, machine, accelerator, scratch):
+    """Validate a specific GCE choice and return its effective disk and network policy."""
+    label = placement_gpu(machine, accelerator)
+    if gpu_excluded(cfg, label):
+        raise ValueError(f"Excluded GCE GPU {label}")
+    if cfg.flex_start and not (
+        label in GCP_GPUS
+        and any(
+            s.name == machine
+            and (
+                not GCP_GPUS[label].attached
+                or accelerator == _accelerator_value(GCP_GPUS[label].accelerator, s.gpus)
+            )
+            for s in GCP_GPUS[label].offerings
+        )
+    ):
+        raise ValueError("Flex-start requires a supported GPU machine")
+    if machine in ("a3-highgpu-1g", "a3-highgpu-2g", "a3-highgpu-4g") and not (
+        cfg.spot or cfg.flex_start
+    ):
+        raise ValueError(f"{machine} requires Spot or Flex-start")
+    boot = cfg.boot_disk_type
+    if machine.startswith("g4-"):
+        if label != "G4":
+            raise ValueError("Only full-device G4 shapes are supported")
+        if boot and boot != "hyperdisk-balanced":
+            raise ValueError("G4 requires a hyperdisk-balanced boot disk")
+        boot = "hyperdisk-balanced"
+    bundled = machine.startswith(("a3-highgpu-", "a2-ultragpu-"))
+    if bundled:
+        count = int(machine.rsplit("-", 1)[1][:-1]) * (2 if machine.startswith("a3-") else 1)
+        if scratch and scratch > count * 375:
+            raise ValueError(f"{machine} has only {count * 375} GiB of bundled scratch")
+    elif label == "G4" and scratch:
+        count = int(machine.rsplit("-", 1)[1]) // 12
+        if scratch > count * 375:
+            raise ValueError(f"{machine} supports at most {count * 375} GiB of scratch")
+    else:
+        count = local_ssd_count_for(scratch) if scratch else 0
+    image_family = cfg.image_family
+    if (
+        label == "G4"
+        and image_family == "common-cu123-py310"
+        and cfg.image_project == "deeplearning-platform-release"
+    ):
+        image_family = "common-cu129-ubuntu-2204-nvidia-580"
+    return dict(
+        image_family=image_family,
+        boot_type=boot or "default",
+        local_ssd_gb=count * 375,
+        bundled_ssd=bundled,
+        nic_type="GVNIC" if machine.startswith(("a3-", "g4-")) else None,
+        minimum_driver_major=580 if label == "G4" else None,
+        provisioning=cfg.provisioning,
+        quota_class="preemptible" if cfg.spot or cfg.flex_start else "standard",
+        request_valid_for_seconds=cfg.flex_start.request_valid_for_seconds
+        if cfg.flex_start
+        else None,
+    )
+
+
 def placements(cfg, function):
     shapes = resolve_shapes(cfg, function)
+    for machine, accelerator in shapes:
+        placement_policy(cfg, machine, accelerator, function_local_nvme_gb(function))
     return [
         (machine, accelerator, zone)
         for machine, accelerator in shapes
@@ -280,6 +367,106 @@ def run(
             counts = json.loads(cache.read_text())
             monitor.event(cache_hits=counts["hits"], cache_misses=counts["misses"])
         monitor.event(teardown="retained")
+
+
+def _owned(meta, launch_id):
+    info = run_cli(
+        _describe_command(meta),
+        label=f"verify {meta['instance']}",
+        timeout=30,
+        parse_json=True,
+        policy=GCP_RETRY_POLICY,
+    )
+    if (
+        not isinstance(info, dict)
+        or not str(info.get("id", "")).isdigit()
+        or info.get("name") != meta["instance"]
+        or not isinstance(info.get("labels"), dict)
+        or info["labels"].get("runplz") != "1"
+        or info["labels"].get("runplz-launch") != launch_id
+        or (meta.get("instance_id") and str(info["id"]) != meta["instance_id"])
+    ):
+        raise CloudCliError(
+            f"Cannot establish ownership of {meta['instance']}. Check GCE manually."
+        )
+    meta.update(instance_id=str(info["id"]), launch_id=launch_id)
+    return info.get("status")
+
+
+def _flex_result(operation, meta, launch_id, start):
+    """Follow exactly one zonal insert. Only terminal provider errors prove rejection."""
+    if isinstance(operation, list) and len(operation) == 1:
+        operation = operation[0]
+    if not isinstance(operation, dict):
+        operation = {}
+    op_name = operation.get("name")
+    if not isinstance(op_name, str) or not re.fullmatch(r"operation-[a-zA-Z0-9_-]+", op_name):
+        op_name = None
+    zone = meta["zone"]
+    deadline = start + meta["request_valid_for_seconds"] + 300
+    with monitor.pending_request() as cancel:
+        while True:
+            monitor.event(allocation="pending", queue_elapsed_seconds=monotonic() - start)
+            if op_name:
+                if not isinstance(operation, dict) or operation.get("name") != op_name:
+                    raise ProvisioningError("Unexpected GCE operation response")
+                target = operation.get("targetLink", "")
+                if (
+                    not str(target).endswith(f"/zones/{zone}/instances/{meta['instance']}")
+                    or operation.get("operationType", "insert") != "insert"
+                    or (
+                        "/projects/" in str(target)
+                        and f"/projects/{meta['project']}/zones/" not in str(target)
+                    )
+                ):
+                    raise ProvisioningError("Unexpected GCE insert target")
+                if operation.get("status") == "DONE":
+                    if operation.get("error"):
+                        error = operation["error"]
+                        errors = error.get("errors") if isinstance(error, dict) else None
+                        if not isinstance(errors, list) or not all(
+                            isinstance(e, dict) and isinstance(e.get("code"), str) for e in errors
+                        ):
+                            raise ProvisioningError("Malformed GCE insert result")
+                        codes = {item["code"] for item in errors}
+                        if codes and codes <= {
+                            "ZONE_RESOURCE_POOL_EXHAUSTED",
+                            "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
+                        }:
+                            return CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED")
+                        if codes and all("QUOTA" in str(code) for code in codes):
+                            return CloudCliError("GCE quota rejected the insert")
+                        raise ProvisioningError("Unconfirmed GCE insert failure")
+                    op_name = None
+            if not op_name:
+                state = _owned(meta, launch_id)
+                if state == "RUNNING":
+                    return None
+                if state not in ("PENDING", "PROVISIONING", "STAGING"):
+                    raise ProvisioningError("Flex-start worker is not running")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise ProvisioningError("GCE queue outcome unconfirmed after deadline")
+            if cancel.wait(min(5, remaining)):
+                break
+            if op_name:
+                operation = run_cli(
+                    [
+                        "gcloud",
+                        "compute",
+                        "operations",
+                        "describe",
+                        op_name,
+                        "--project=" + meta["project"],
+                        "--zone=" + zone,
+                        "--format=json",
+                    ],
+                    label="GCE insert status",
+                    timeout=30,
+                    parse_json=True,
+                    policy=GCP_RETRY_POLICY,
+                )
+    return None
 
 
 class _CapacityWait:
@@ -376,6 +563,10 @@ def _run(
         "project": cfg.project,
         "zone": cfg.zone,
         "on_finish": cfg.on_finish,
+        "provisioning": cfg.provisioning,
+        "request_valid_for_seconds": cfg.flex_start.request_valid_for_seconds
+        if cfg.flex_start
+        else None,
         "iap_tunnel": iap,
         "local_ssd": local_ssd,
         "worker_lifetime_seconds": limit,
@@ -401,22 +592,32 @@ def _run(
         except CapacityExhausted:
             raise
         except (CloudCliError, OSError) as exc:
+            if created["unverified"]:
+                monitor.event(allocation="uncertain", reason="transport")
             # A job-level retry cannot safely replay a create or an
             # inconclusive ownership check, even for a single placement.
             raise ProvisioningError(str(exc)) from exc
 
     def allocate():
-        nonlocal cfg
+        nonlocal cfg, local_ssd
         last_stockout = None
         wait = _CapacityWait(cfg.capacity_wait_seconds)
         for cand_machine, cand_accel, zone in wait.placements(attempts):
             cfg = replace(cfg, zone=zone, fallback_zones=())
             from runplz.planning import hardware
 
-            meta.update(zone=zone, machine_type=cand_machine, accelerator=cand_accel)
+            choice = placement_policy(
+                cfg, cand_machine, cand_accel, function_local_nvme_gb(function)
+            )
+            local_ssd = bool(choice["local_ssd_gb"])
+            meta.update(
+                zone=zone, machine_type=cand_machine, accelerator=cand_accel, local_ssd=local_ssd
+            )
             monitor.event(
                 "provisioning",
                 capacity_attempts=0 if reused else wait.count,
+                provisioning=cfg.provisioning,
+                request_valid_for_seconds=meta["request_valid_for_seconds"],
                 capacity_wait_seconds=wait.waited,
                 zone=zone,
                 region=zone.rsplit("-", 1)[0],
@@ -425,10 +626,16 @@ def _run(
             )
             if worker is not None and reused:
                 created["ok"] = True
-                monitor.event(allocated_at=worker.allocated_at)
+                monitor.event(
+                    allocated_at=worker.allocated_at, allocation="reused", no_worker_created=0
+                )
                 return worker.connection
+            start = monotonic()
+            created["unverified"] = bool(cfg.flex_start and not cfg.dry_run)
+            failure = None
+            operation = None
             try:
-                run_cli(
+                operation = run_cli(
                     build_create_command(
                         replace(cfg, on_finish="stop") if worker is not None else cfg,
                         function,
@@ -440,33 +647,51 @@ def _run(
                         worker_lifetime_seconds=worker_lifetime_seconds,
                     ),
                     label=f"gcloud compute instances create {name}",
-                    timeout=900,
+                    timeout=max(
+                        900,
+                        (cfg.flex_start.request_valid_for_seconds if cfg.flex_start else 0) + 300,
+                    ),
                     dry_run=cfg.dry_run,
+                    parse_json=bool(cfg.flex_start),
                     # A lost response must not be followed by a second allocation.
                     policy=RetryPolicy(),
                 )
-                break
             except CloudCliError as exc:
-                # Project, instance and subnet names in the echoed command
-                # are not evidence of either a stockout or a create conflict.
                 reason = str(exc).lower().split("  stderr: ", 1)[-1]
-                if exc.kind in ("quota", "validation"):
-                    raise
-                if (
+                if "returned output that is not json" in reason:
+                    # A malformed response may describe an accepted request.
+                    monitor.event(allocation="uncertain", reason="transport")
+                elif exc.kind in ("quota", "validation"):
+                    failure = exc
+                elif (
                     ALREADY_EXISTS in reason
                     or "timed out" in reason
-                    # A stockout can include "try again later". Other
-                    # transport errors take precedence over capacity text.
                     or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
                     or "timeout" in reason
                 ):
                     print(f"+ gcp: verifying uncertain create for {name} in {zone}", flush=True)
-                    break
-                if len(reason) >= 2000 or not is_capacity_error(reason, "gcp"):
+                    monitor.event(allocation="uncertain", reason="transport")
+                elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
+                    failure = exc
+                else:
                     created["unverified"] = True
                     raise
-                last_stockout = exc
-                print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
+            if cfg.flex_start and not cfg.dry_run and failure is None:
+                # Errors from a status read cannot establish that the insert failed.
+                failure = _flex_result(operation, meta, launch_id, start)
+                monitor.event(queue_elapsed_seconds=monotonic() - start)
+            if failure is None:
+                break
+            created["unverified"] = False
+            monitor.event(
+                allocation="rejected",
+                reason=failure.kind,
+                no_worker_created=1 if failure.kind == "capacity" else None,
+            )
+            if failure.kind != "capacity":
+                raise failure
+            last_stockout = failure
+            print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
         else:
             assert last_stockout is not None
             monitor.event(capacity_exhausted=1)
@@ -479,25 +704,12 @@ def _run(
             # Even an ALREADY_EXISTS retry must prove that this launch owns
             # the VM before we dispatch or attempt cleanup by name.
             created["unverified"] = True
-            info = run_cli(
-                _describe_command(meta),
-                label=f"verify {name}",
-                timeout=30,
-                parse_json=True,
-                policy=GCP_RETRY_POLICY,
-            )
-            if (
-                not isinstance(info, dict)
-                or not str(info.get("id", "")).isdigit()
-                or info.get("name") != name
-                or not isinstance(info.get("labels"), dict)
-                or (info.get("labels") or {}).get("runplz") != "1"
-                or (info.get("labels") or {}).get("runplz-launch") != launch_id
-            ):
-                raise CloudCliError(f"Cannot establish ownership of {name}. Check GCE manually.")
-            meta.update(instance_id=str(info["id"]), launch_id=launch_id)
+            if not cfg.flex_start:
+                _owned(meta, launch_id)
             created["unverified"] = False
-            monitor.event(allocated=True)
+            if worker is not None and cfg.flex_start:
+                worker.started = monotonic()
+            monitor.event(allocated=True, reason="unknown")
         created["ok"] = True
         if private_ssh:
             connection = _resolve_private_ssh(cfg, name)
@@ -521,6 +733,15 @@ def _run(
         # run_on_provisioned_vm always calls teardown, including when
         # provision() died before the create landed. Deleting a name that
         # was never created would warn about a phantom billing leak.
+        if created["unverified"] and cfg.flex_start:
+            # Cancellation, timeout or a lost poll. Act only on this launch,
+            # even if it transitioned from PENDING to RUNNING during cancellation.
+            try:
+                _owned(meta, launch_id)
+            except (CloudCliError, OSError):
+                monitor.event(allocation="uncertain", teardown="unknown")
+            else:
+                created.update(unverified=False, ok=True)
         if created["unverified"]:
             print(
                 f"+ WARNING: {name} might still be billing. Check GCE ownership.", file=sys.stderr
@@ -536,6 +757,7 @@ def _run(
             try:
                 state = instance_state(meta)
             except RuntimeError as exc:
+                monitor.event(teardown="failed")
                 print(f"+ WARNING: {exc}", file=sys.stderr)
                 return
             if state == "DELETED":
@@ -545,9 +767,12 @@ def _run(
                         monitor.observe(out, teardown="released")
                 return
             if state == "UNKNOWN":
+                monitor.event(teardown="unknown")
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
                 return
         finish = replace(cfg, on_finish="stop") if preserve else cfg
+        if not cfg.dry_run and cfg.flex_start and state == "PENDING":
+            finish = replace(cfg, on_finish="delete")
         if preserve:
             print(
                 f"+ preserving {name} boot disk after failure. Disk charges may continue.",
@@ -557,6 +782,19 @@ def _run(
             released = apply_on_finish(finish, name, local_ssd=True)
         else:
             released = apply_on_finish(finish, name)
+        if cfg.flex_start and not cfg.dry_run and released:
+            try:
+                observed = instance_state(meta)
+            except RuntimeError:
+                observed = "UNKNOWN"
+            released = observed == "DELETED" or (
+                finish.on_finish == "stop" and observed in ("STOPPED", "TERMINATED")
+            )
+            if not released:
+                monitor.event(teardown="failed", released_at=None)
+                print(f"+ WARNING: unconfirmed Flex-start cleanup for {name}", file=sys.stderr)
+            else:
+                monitor.event(teardown="released")
         if worker is not None:
             for out in worker.receipts:
                 monitor.observe(out, teardown="released" if released else "failed")
@@ -852,6 +1090,8 @@ def resolve_shapes(cfg, function) -> list[tuple]:
     shapes: list[tuple] = []
     last_err: Optional[CloudCliError] = None
     for label in labels:
+        if gpu_excluded(cfg, label):
+            continue
         entry = GCP_GPUS[label]
         try:
             selected = select_machine(
@@ -868,8 +1108,8 @@ def resolve_shapes(cfg, function) -> list[tuple]:
         pair = (selected.name, accel)
         if pair not in shapes:
             shapes.append(pair)
-    if not shapes and last_err is not None:
-        raise last_err
+    if not shapes:
+        raise last_err or CloudCliError("All requested GCE GPUs are excluded")
     return shapes
 
 
@@ -922,7 +1162,7 @@ def resolve_shape(cfg, function) -> tuple:
 
 
 def _has_builtin_gpus(machine_type: str) -> bool:
-    return machine_type.startswith(("a2-", "a3-", "g2-"))
+    return machine_type.startswith(("a2-", "a3-", "g2-", "g4-"))
 
 
 def _accelerator_value(accelerator: Optional[str], count: int) -> Optional[str]:
@@ -961,6 +1201,7 @@ def build_create_command(
     worker_lifetime_seconds: Optional[int] = None,
 ) -> list:
     """Assemble the `gcloud compute instances create` argv."""
+    policy = placement_policy(cfg, machine_type, accelerator, function_local_nvme_gb(function))
     cmd = [
         "gcloud",
         "compute",
@@ -970,7 +1211,7 @@ def build_create_command(
         f"--project={cfg.project}",
         f"--zone={cfg.zone}",
         f"--machine-type={machine_type}",
-        f"--image-family={cfg.image_family}",
+        "--image-family=" + policy["image_family"],
         f"--image-project={cfg.image_project}",
         # runplz labels every box it makes so a leak is greppable in the
         # console and in billing exports.
@@ -980,24 +1221,35 @@ def build_create_command(
     ]
     if accelerator:
         cmd.append(f"--accelerator={accelerator}")
+    if accelerator or _has_builtin_gpus(machine_type):
         # GPU instances cannot live-migrate; without this GCP rejects the
         # create outright.
         cmd.append("--maintenance-policy=TERMINATE")
     disk_gb = cfg.boot_disk_gb or getattr(function, "min_disk", None)
     if disk_gb:
         cmd.append(f"--boot-disk-size={int(disk_gb)}GB")
-    if cfg.boot_disk_type:
-        cmd.append(f"--boot-disk-type={cfg.boot_disk_type}")
-    nvme_gb = function_local_nvme_gb(function)
-    if nvme_gb is not None:
-        for _ in range(local_ssd_count_for(nvme_gb)):
-            cmd.append("--local-ssd=interface=NVME")
-    if cfg.network:
-        cmd.append(f"--network={cfg.network}")
-    if cfg.subnet:
-        cmd.append(f"--subnet={cfg.subnet}")
-    if getattr(cfg, "no_address", False):
-        cmd.append("--no-address")
+    if policy["boot_type"] != "default":
+        cmd.append("--boot-disk-type=" + policy["boot_type"])
+    nvme_gb = policy["local_ssd_gb"]
+    if not policy["bundled_ssd"]:
+        cmd.extend(["--local-ssd=interface=NVME"] * (nvme_gb // 375))
+    if policy["nic_type"]:
+        interface = ["nic-type=GVNIC"]
+        for key, value in (("network", cfg.network), ("subnet", cfg.subnet)):
+            if value:
+                if "," in value:
+                    raise ValueError("Invalid network interface value")
+                interface.append(f"{key}={value}")
+        if cfg.no_address:
+            interface.append("no-address")
+        cmd.append("--network-interface=" + ",".join(interface))
+    else:
+        if cfg.network:
+            cmd.append(f"--network={cfg.network}")
+        if cfg.subnet:
+            cmd.append(f"--subnet={cfg.subnet}")
+        if cfg.no_address:
+            cmd.append("--no-address")
     if cfg.service_account:
         cmd.append(f"--service-account={cfg.service_account}")
     scopes = cfg.scopes
@@ -1007,6 +1259,15 @@ def build_create_command(
         scopes = "cloud-platform"
     if scopes:
         cmd.append(f"--scopes={scopes}")
+    if cfg.flex_start:
+        cmd.extend(
+            [
+                "--provisioning-model=FLEX_START",
+                f"--request-valid-for-duration={cfg.flex_start.request_valid_for_seconds}s",
+                "--no-restart-on-failure",
+                "--async",
+            ]
+        )
     if cfg.spot:
         cmd.append("--provisioning-model=SPOT")
         # Spot instances that GCP reclaims should stay down; a restart
@@ -1143,7 +1404,7 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> bool:
             dry_run=cfg.dry_run,
         )
         released = True
-        monitor.event(teardown="released")
+        monitor.event(teardown="requested" if cfg.flex_start else "released")
 
     apply_teardown(
         on_finish=cfg.on_finish,

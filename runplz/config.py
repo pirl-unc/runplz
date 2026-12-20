@@ -14,6 +14,7 @@ __all__ = [
     "BrevConfig",
     "SshConfig",
     "ModalConfig",
+    "FlexStart",
     "GcpConfig",
     "AwsConfig",
     "ColabConfig",
@@ -244,6 +245,21 @@ _VALID_CLOUD_ON_FINISH = ("delete", "stop", "leave")
 
 
 @dataclass(frozen=True)
+class FlexStart:
+    """GCE standalone queue validity and mandatory VM runtime, in seconds."""
+
+    request_valid_for_seconds: int
+    max_run_seconds: int
+
+    def __post_init__(self):
+        wait = self.request_valid_for_seconds
+        if type(wait) is not int or (wait != 0 and not 90 <= wait <= 7200):
+            raise ValueError("Flex-start wait must be zero or 90–7200 seconds")
+        if type(self.max_run_seconds) is not int or not 600 <= self.max_run_seconds <= 604800:
+            raise ValueError("Flex-start runtime must be 600–604800 seconds")
+
+
+@dataclass(frozen=True)
 class GcpConfig:
     """Config for the `gcp` backend — provision a GCE VM, run, tear down.
 
@@ -329,8 +345,26 @@ class GcpConfig:
     dry_run: bool = False
     # Deadline for starting extra placement attempts after a full stockout.
     capacity_wait_seconds: int = 0
+    flex_start: Optional[FlexStart] = None
+    exclude_gpus: tuple[str, ...] = ()
+
+    @property
+    def provisioning(self):
+        return "flex_start" if self.flex_start else ("spot" if self.spot else "on_demand")
 
     def __post_init__(self):
+        if self.flex_start is not None:
+            if not isinstance(self.flex_start, FlexStart):
+                raise ValueError("Use FlexStart for GcpConfig.flex_start")
+            if self.spot or self.detach or self.on_finish == "leave":
+                raise ValueError(
+                    "Flex-start requires attached, non-Spot workers with delete or stop"
+                )
+        if not isinstance(self.exclude_gpus, (tuple, list)) or not all(
+            isinstance(g, str) and g.strip() for g in self.exclude_gpus
+        ):
+            raise ValueError("exclude_gpus must be a sequence of GPU names")
+        object.__setattr__(self, "exclude_gpus", tuple(self.exclude_gpus))
         if (
             type(self.capacity_wait_seconds) is not int
             or not 0 <= self.capacity_wait_seconds <= 86400

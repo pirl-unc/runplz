@@ -397,7 +397,7 @@ def test_gpu_fallback_edge_cases_across_provisioning_gcp_aws_and_cli(tmp_path: P
         return "no"
 
     # Case-insensitive / A100-80GB alias resolution
-    assert provisioning.resolve_gpu_labels(a100_80_fn, provisioning.GCP_GPUS) == ["A100-80GB"]
+    assert provisioning.resolve_gpu_labels(a100_80_fn, provisioning.GCP_GPUS) == ["A100-80GB", "G4"]
 
     # GCP resolve_shapes: explicit machine_type, CPU-only, and all-fail raises CloudCliError
     gcfg_pinned = GcpConfig(project="p", zone="z", machine_type="n2-standard-8")

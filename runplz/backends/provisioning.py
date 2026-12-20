@@ -667,7 +667,13 @@ GCP_GPUS = {
         "nvidia-h100-80gb",
         "a3-highgpu",
         80,
-        (_offering("a3-highgpu-8g", 208, 1872, 8),),
+        tuple(_offering(f"a3-highgpu-{n}g", 26 * n, 234 * n, n) for n in (1, 2, 4, 8)),
+    ),
+    "G4": GpuShapes(
+        "nvidia-rtx-pro-6000",
+        "g4-standard",
+        96,
+        tuple(_offering(f"g4-standard-{48 * n}", 48 * n, 180 * n, n) for n in (1, 2, 4, 8)),
     ),
 }
 
@@ -803,7 +809,7 @@ def check_pinned_memory(machine, function, table, accelerator=None):
 
 def gpu_vram_gb(label: str) -> Optional[int]:
     """Nominal per-card GB, including portable names, size and count suffixes."""
-    base = label.split(":", 1)[0].upper().rstrip("!")
+    base = label.split(":", 1)[0].upper().rstrip("!").replace(" ", "-")
     explicit = re.fullmatch(r"(.+)-(\d+)GB", base)
     if explicit:
         base = explicit[1]
@@ -812,7 +818,7 @@ def gpu_vram_gb(label: str) -> Optional[int]:
     shape = GCP_GPUS.get(base) or AWS_GPUS.get(base)
     if shape is not None:
         return shape.vram_gb
-    return {"A10": 24, "H200": 141, "B200": 192, "G4": 96, "RTX-PRO-6000": 96}.get(
+    return {"A10": 24, "H200": 141, "B200": 192, "RTX-PRO-6000": 96, "NVIDIA-RTX-PRO-6000": 96}.get(
         base, int(explicit[2]) if explicit else None
     )
 
@@ -860,6 +866,8 @@ def is_capacity_error(err: str, cloud: str) -> bool:
 
 def resolve_gpu_in_table(raw_label: str, table: dict, need_vram) -> Optional[str]:
     label = raw_label.split(":", 1)[0].rstrip("!").strip()
+    if "G4" in table and label.upper().replace(" ", "-") in ("RTX-PRO-6000", "NVIDIA-RTX-PRO-6000"):
+        return "G4"
     if label in table:
         return label
     sized = re.fullmatch(r"(.+)-(\d+)GB", label.upper())

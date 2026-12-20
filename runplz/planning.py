@@ -37,12 +37,13 @@ def hardware(backend, machine, accelerator):
         gpu=gpu,
         gpu_count=count if count is not None else (0 if shape else None),
         gpu_bundled=bool(gpu and not accelerator),
+        gpu_memory_gb=table[gpu].vram_gb if gpu in table else None,
     )
 
 
 def placements_for(fn, worker):
     """Expand the backend's actual ordered selection, including disk rounding."""
-    from runplz.backends import aws, gcp
+    from runplz.backends import aws
 
     backend = worker["backend"]
     cfg = fn.app.resolve_config(backend, fn)
@@ -81,7 +82,8 @@ def placements_for(fn, worker):
         project=cfg.project,
         boot_type=cfg.boot_disk_type or "default",
         boot_gb=int(boot) if boot else None,
-        local_ssd_gb=gcp.local_ssd_count_for(requested) * 375 if requested else 0,
+        worker_lifetime_seconds=worker["lifetime"]["worker_lifetime_seconds"],
+        termination_action=worker["lifetime"]["termination_action"],
     )
     return [
         {
@@ -132,7 +134,11 @@ def _estimate(candidate, transfers, prices, duration):
         "boot": rate(
             "boot disk", rates.get("boot_gb", {}).get(candidate["boot_type"]), candidate["boot_gb"]
         ),
-        "scratch": rate("local SSD", rates.get("local_ssd_gb"), candidate["local_ssd_gb"]),
+        "scratch": rate(
+            "local SSD",
+            rates.get("local_ssd_gb"),
+            0 if candidate.get("bundled_ssd") else candidate["local_ssd_gb"],
+        ),
     }
     startup = rates.get("startup_seconds")
     minimum = rates.get("minimum_seconds")
@@ -267,6 +273,7 @@ def plan_call(
             )
         estimate = _estimate(item, by_zone[zone].transfers, prices, duration_seconds)
         estimate["rate_source"] = "supplied" if supplied else "bundled"
+        estimate["rate_available"] = estimate["hourly_usd"]["machine"] is not None
         estimate["rate_urls"] = [] if supplied else list(SOURCES)
         item["estimate"] = estimate
     plan = by_zone[first["zone"]]
