@@ -21,6 +21,8 @@ import shlex
 import subprocess
 import time
 import uuid
+from _thread import LockType
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -210,6 +212,8 @@ class RetryPolicy:
     # are: aws sends --client-token, and gcp verifies the owner after
     # a name conflict. Set False for anything that is not.
     retry_timeouts: bool = True
+    # Serialize only the CLI subprocess when attempts share mutable state.
+    attempt_lock: Optional[LockType] = None
 
     @property
     def attempts(self) -> int:
@@ -243,6 +247,28 @@ def retry_budget_spent(
     return True
 
 
+@contextmanager
+def _attempt_window(policy, started_all, timeout, label):
+    """Keep queueing and subprocess time inside a serialized command's budget."""
+    lock = policy.attempt_lock
+    if lock is None:
+        yield timeout
+        return
+
+    deadline = started_all + policy.deadline_s if policy.deadline_s is not None else None
+    wait = max(0.0, deadline - time.monotonic()) if deadline is not None else timeout
+    if not lock.acquire(timeout=wait):
+        raise CloudCliError(f"`{label}` timed out waiting for another CLI operation")
+    try:
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise CloudCliError(f"`{label}` retry deadline reached before launch")
+        yield timeout
+    finally:
+        lock.release()
+
+
 def run_with_retries(
     cmd: list,
     *,
@@ -274,6 +300,12 @@ def run_with_retries(
     nap = sleep or time.sleep
     for attempt, wait_s in enumerate(policy.waits, start=1):
         if wait_s:
+            if policy.attempt_lock is not None and policy.deadline_s is not None:
+                # No time for the next attempt. Preserve the last CLI diagnostic.
+                if time.monotonic() + wait_s >= started_all + policy.deadline_s:
+                    if last is not None:
+                        return last
+                    raise CloudCliError(f"`{label}` retry deadline reached before launch")
             nap(wait_s)
         started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         started = time.monotonic()
@@ -285,7 +317,10 @@ def run_with_retries(
             env = None
             if cmd[:3] == ["aws", "ec2", "run-instances"]:
                 env = {**os.environ, "AWS_MAX_ATTEMPTS": "1"}
-            last = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            with _attempt_window(policy, started_all, timeout, label) as attempt_timeout:
+                last = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=attempt_timeout, env=env
+                )
         except subprocess.TimeoutExpired:
             elapsed_s = time.monotonic() - started
             print(
