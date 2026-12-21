@@ -20,6 +20,7 @@ __all__ = [
     "probe_gpu_peak_vram_mb",
     "normalize_metrics",
     "merge_metrics",
+    "atomic_write_json",
     "write_run_metrics",
     "read_run_metrics",
     "clear_run_metrics",
@@ -250,7 +251,8 @@ def merge_metrics(*layers: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     return normalize_metrics(merged)
 
 
-def _atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
+def atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically replace one local JSON receipt via a private sibling file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Optional[str] = None
     try:
@@ -277,7 +279,7 @@ def _atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
 def write_run_metrics(out_dir: Union[str, Path], metrics: Mapping[str, Any]) -> Path:
     """Atomically write worker telemetry to ``<out_dir>/.runplz/metrics.json``."""
     dest = Path(out_dir) / METRICS_RELPATH
-    return _atomic_write_json(dest, normalize_metrics(metrics))
+    return atomic_write_json(dest, normalize_metrics(metrics))
 
 
 def read_run_metrics(out_dir: Union[str, Path]) -> Optional[dict[str, Any]]:
@@ -342,7 +344,7 @@ def update_receipt_metrics(
                 merged.pop(field, None)
         receipt["execution"] = execution
     receipt["metrics"] = merged
-    _atomic_write_json(receipt_path, receipt)
+    atomic_write_json(receipt_path, receipt)
     return merged
 
 
@@ -352,7 +354,7 @@ def record_execution(out_dir, execution):
     try:
         data = json.loads(path.read_text())
         if isinstance(data, dict):
-            _atomic_write_json(path, {**data, "execution": execution})
+            atomic_write_json(path, {**data, "execution": execution})
     except (OSError, ValueError):
         return
 

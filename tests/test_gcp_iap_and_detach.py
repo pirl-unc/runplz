@@ -669,7 +669,7 @@ def test_private_first_connection_uses_selected_key_and_route(tmp_path, iap):
         return mock.Mock(stdout=f"ssh -i {key} alice@10.2.3.4\n")
 
     with mock.patch.object(gcp, "run_cli", side_effect=enroll):
-        target, opts = gcp._resolve_private_ssh(cfg, "box")
+        target, opts = gcp.resolve_private_ssh(cfg, "box")
     assert target == ("alice@box" if iap else "alice@10.2.3.4")
     assert opts.identity_file == str(key)
     assert bool(opts.proxy_command) == iap
@@ -679,13 +679,13 @@ def test_private_resolution_fails_closed(tmp_path):
     cfg = GcpConfig(project="proj", zone="z", no_address=True)
     with mock.patch.object(gcp, "run_cli", side_effect=provisioning.CloudCliError("denied")):
         with pytest.raises(provisioning.CloudCliError, match="denied"):
-            gcp._resolve_private_ssh(cfg, "box")
+            gcp.resolve_private_ssh(cfg, "box")
     with mock.patch.object(gcp, "run_cli", return_value=mock.Mock(stdout="bad")):
         with pytest.raises(provisioning.CloudCliError, match="resolve SSH"):
-            gcp._resolve_private_ssh(cfg, "box")
+            gcp.resolve_private_ssh(cfg, "box")
     for bad in (dict(project="!"), dict(ssh_user="-o")):
         with pytest.raises(ValueError, match="Invalid"):
-            gcp._validate_ssh_fields(GcpConfig(**{"zone": "z", "project": "p", **bad}))
+            gcp.validate_ssh_fields(GcpConfig(**{"zone": "z", "project": "p", **bad}))
     with pytest.raises(ValueError, match="instance name"):
         gcp.iap_proxy_command(cfg, "bad name")
 

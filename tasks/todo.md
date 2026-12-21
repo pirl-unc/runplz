@@ -578,3 +578,27 @@ Format, lint and 2,498 tests passed with six skips and 95.64% coverage. Simulate
 ### Review
 
 Format, lint and 2,506 tests passed with six skips and 95.59% coverage. Offline VM tests verified immutable image checks, host imports, unsupported candidates, async preparation, idle expiry, close during pull, worker handoff and preservation of failed call outputs. Dockerfile builds still require staging and take place at dispatch.
+
+## Native GCE image baking (#335)
+
+- [x] Add an opt-in readiness.bake_native_environment Python API. Validate
+  the base configuration, target, lifetime and script before creating a VM.
+  Use an isolated labelled builder, a DELETE deadline, auto-delete boot
+  disk and the existing GCE SSH/IAP setup. Pass user setup only on stdin.
+- [x] Verify rsync, Python, runplz and requested imports before stopping.
+  Capture only the owned stopped boot disk. Verify the finished image's
+  numeric ID, source disk ID and operation labels. Return JSON-serializable
+  native environment metadata. Optionally bind fresh readiness checks from
+  the builder to the baked configuration without inventing missing evidence.
+- [x] Always reconcile the builder in a finally block, including ambiguous
+  creates. Recheck identity before destructive actions and verify the VM
+  and disk are gone. Record pending local cleanup before creating resources,
+  with an explicit recovery API for process loss during the stopped window.
+  Preserve the final image and refuse foreign or unverified resources.
+- [x] Exercise successful and failed control-plane operations, interrupted
+  SSH and cleanup, stale ownership and JSON round trips with simulated
+  cloud responses. Document cost, scope and recovery. Run the release gates.
+
+### Review
+
+Format, lint and 2,527 tests passed with six skips and 95.60% coverage. The first full run caught a private cross-module import, resolved by exporting the shared JSON receipt helper and GCE checks. Verified the installed gcloud flags, shell syntax, rsync and isolated local Python imports. Builder control-plane and IAP lifecycle tests used fake responses. No live GCE resources or charges were requested.

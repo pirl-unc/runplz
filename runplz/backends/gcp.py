@@ -75,6 +75,11 @@ _DEFAULT_DETACHED_RUNTIME = 7 * 24 * 3600
 __all__ = [
     "run",
     "ssh_alias",
+    "verify_owned",
+    "validate_ssh_fields",
+    "resolve_private_ssh",
+    "resource_not_found",
+    "accelerator_value",
     "uses_iap",
     "placements",
     "placement_policy",
@@ -272,7 +277,7 @@ def placement_policy(cfg, machine, accelerator, scratch):
             any(s.name == machine for s in entry.offerings)
             if not entry.attached
             else any(
-                accelerator == _accelerator_value(entry.accelerator, n)
+                accelerator == accelerator_value(entry.accelerator, n)
                 for n in n1_attachment_counts(machine, label)
             )
         ):
@@ -427,6 +432,11 @@ def _owned(meta, launch_id):
         parse_json=True,
         policy=GCP_RETRY_POLICY,
     )
+    return verify_owned(info, meta, launch_id)
+
+
+def verify_owned(info, meta, launch_id):
+    """Verify a described instance and pin its numeric identity for later checks."""
     if (
         not isinstance(info, dict)
         or not str(info.get("id", "")).isdigit()
@@ -574,7 +584,7 @@ def _run(
     iap = uses_iap(cfg)
     private_ssh = iap or cfg.no_address or bool(cfg.ssh_key_path or cfg.ssh_user)
     if private_ssh:
-        _validate_ssh_fields(cfg)
+        validate_ssh_fields(cfg)
     if detached and cfg.on_finish != "leave":
         durable = validate_detached_outputs(cfg, function)
         print(
@@ -819,7 +829,7 @@ def _run(
                         1, min(cfg.ssh_ready_wait_seconds, int(worker.remaining()))
                     ),
                 )
-            connection = _resolve_private_ssh(ssh_cfg, name)
+            connection = resolve_private_ssh(ssh_cfg, name)
         else:
             _config_ssh(cfg)
             connection = (ssh_alias(cfg, name), None)
@@ -1049,7 +1059,7 @@ def uses_iap(cfg) -> bool:
 
 def iap_proxy_command(cfg, name: str) -> str:
     """OpenSSH ``ProxyCommand`` that tunnels port 22 over GCP IAP."""
-    _validate_ssh_fields(cfg)
+    validate_ssh_fields(cfg)
     if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
         raise ValueError("Invalid IAP instance name")
     return (
@@ -1246,7 +1256,7 @@ def resolve_shapes(cfg, function) -> list[tuple]:
         except CloudCliError as exc:
             last_err = exc
             continue
-        accel = _accelerator_value(entry.accelerator, count) if entry.attached else None
+        accel = accelerator_value(entry.accelerator, count) if entry.attached else None
         pair = (selected.name, accel)
         if pair not in shapes:
             shapes.append(pair)
@@ -1284,7 +1294,7 @@ def resolve_shape(cfg, function) -> tuple:
             return (cfg.machine_type, None)
         if accelerator is None and label:
             accelerator = GCP_GPUS[label].accelerator
-        return (cfg.machine_type, _accelerator_value(accelerator, count))
+        return (cfg.machine_type, accelerator_value(accelerator, count))
 
     if label is None:
         return (select_machine(function, GCP_CPU_SHAPES, cloud="GCE").name, None)
@@ -1299,7 +1309,7 @@ def resolve_shape(cfg, function) -> tuple:
     )
     accelerator = None
     if entry.attached:
-        accelerator = _accelerator_value(cfg.accelerator or entry.accelerator, count)
+        accelerator = accelerator_value(cfg.accelerator or entry.accelerator, count)
     return (selected.name, accelerator)
 
 
@@ -1307,7 +1317,7 @@ def _has_builtin_gpus(machine_type: str) -> bool:
     return machine_type.startswith(("a2-", "a3-", "g2-", "g4-"))
 
 
-def _accelerator_value(accelerator: Optional[str], count: int) -> Optional[str]:
+def accelerator_value(accelerator: Optional[str], count: int) -> Optional[str]:
     if not accelerator:
         return None
     return f"type={accelerator},count={count}"
@@ -1431,7 +1441,7 @@ def build_create_command(
     return cmd
 
 
-def _validate_ssh_fields(cfg):
+def validate_ssh_fields(cfg):
     for field in (cfg.zone, cfg.project):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", field):
             raise ValueError("Invalid GCP project or zone")
@@ -1440,7 +1450,7 @@ def _validate_ssh_fields(cfg):
         raise ValueError("Invalid GCP ssh_user")
 
 
-def _resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
+def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
     """Have gcloud enroll the selected key and use its resolved login for SSH."""
     iap = uses_iap(cfg)
     cmd = [
@@ -1636,7 +1646,7 @@ def _describe_command(meta):
     ]
 
 
-def _not_found(stderr):
+def resource_not_found(stderr):
     text = (stderr or "").lower()
     return "was not found" in text or "not_found" in text
 
@@ -1647,7 +1657,7 @@ def instance_state(meta: dict) -> str:
             _describe_command(meta), capture_output=True, text=True, timeout=30, check=False
         )
         if r.returncode:
-            return "DELETED" if _not_found(r.stderr) else "UNKNOWN"
+            return "DELETED" if resource_not_found(r.stderr) else "UNKNOWN"
         info = json.loads(r.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return "UNKNOWN"
@@ -1768,7 +1778,7 @@ def kill(outputs_dir: Path) -> int:
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
     if r.returncode != 0:
         err = (r.stderr or "").strip()
-        if _not_found(err):
+        if resource_not_found(err):
             print(f"gcp instance {instance}: already deleted")
             return 0
         print(err or f"gcloud compute instances {verb} {instance} failed", file=sys.stderr)
