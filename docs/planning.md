@@ -791,3 +791,25 @@ This measures sensitivity to latency and excludes real network costs.
 |---|---|---|---|---|---|
 | Sequential | 4.62 | 1.33 | 110.9 | 44.1 | 1 / 64 / 0 |
 | 4 | 2.20 | 2.15 | 232.6 | 73.7 | 5 / 64 / 4 |
+
+### GCE boot disks and fixed scratch
+
+Use `GcpConfig(boot_disk_type="balanced")` or `"fast"` to keep different GPU
+families eligible for an `Accelerator` request. The plan shows the concrete disk
+for each candidate. Fast requests use pd-ssd where supported. C4 and G4 use
+hyperdisk-balanced for both tiers. With the type unset, C3, C4 and G4 default
+to hyperdisk-balanced, N1, A2, A3 High and G2 to pd-balanced, and N2 keeps
+the provider default. Use the resolved keys in custom price cards. Explicit
+provider types are pins. Incompatible candidates appear in the accelerator
+exclusions and incompatible pinned launches fail before VM creation.
+
+Automatic CPU selection still uses N2. For a C3 or C4 VM specify
+`machine_type`, for example `"c3-standard-176-lssd"`. The plan includes
+176 vCPUs, 704 GB RAM and 12,000 GiB of fixed scratch (32 × 375 GiB).
+The scratch request is a minimum against the fixed capacity. A plain C3/C4
+VM has none. The create command uses gVNIC and never adds extra SSDs.
+These tables cover virtual machines, excluding bare metal.
+
+Sources include Google's [general-purpose machine
+tables](https://docs.cloud.google.com/compute/docs/general-purpose-machines)
+and [GPU machine disk support](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines).

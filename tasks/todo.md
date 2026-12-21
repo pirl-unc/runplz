@@ -497,3 +497,29 @@ three generated job scripts without a scheduler and verified per-run
 measurement capture and planning in an isolated history. This checked the
 data path only. CUDA, ROCm and Level Zero probes used offline fixtures.
 The release PR tracks CI and publication.
+
+## Scheduling releases, first step (#331, #332)
+
+Release sequence and dependencies
+1. Resolve GCE CPU shape, networking and disk policy (#331, #332).
+2. Expose retained GCS composite upload risk (#337).
+3. Match empirical CPU targets and expand verified rates (#333, #334).
+4. Reuse native and capability workers with bounded warm-up (#336).
+5. Build and verify immutable GCE images (#335).
+
+### Specification
+
+- [x] Keep automatic CPU selection on N2. Look up explicitly selected C3/C4 VM
+  capacities and fixed local SSD quantities in the published machine tables.
+  Report them consistently in plans and inventory. Reject excess or unsupported
+  scratch before create and preserve private networking in the gVNIC flag.
+- [x] Resolve portable balanced/fast boot tiers and defaults per candidate.
+  Validate explicit disk types against documented family support in the
+  shared planning, matching and launch path. Preserve existing N2 defaults.
+- [x] Test exact capacities, invalid requests, mixed accelerator candidates,
+  create flags and cost inputs offline. Document the source differences,
+  bump the version, run format, lint and tests, then release via PR.
+
+### Review
+
+Format and lint passed. All 2,479 tests passed with six skips and 95.63% coverage. Checked candidate-specific disk tiers, VM inventory, quota, pricing and command generation offline. Google's C3 table lists 32 × 375 GiB on c3-standard-176-lssd and allows pd-ssd. C4 uses Hyperdisk. No live VM was launched.

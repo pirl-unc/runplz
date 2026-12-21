@@ -310,6 +310,7 @@ def _gcp_rows(scope, machines):
                 policy = gcp.placement_policy(cfg, machine, None, None)
             except ValueError:
                 policy = {}
+            props.setdefault("bundled_nvme_gb", policy.get("local_ssd_gb"))
             yield dict(
                 zone=zone,
                 machine=machine,
@@ -321,7 +322,6 @@ def _gcp_rows(scope, machines):
                 boot_type=policy.get("boot_type"),
                 nic_type=policy.get("nic_type"),
                 minimum_driver_major=policy.get("minimum_driver_major"),
-                bundled_nvme_gb=policy.get("local_ssd_gb"),
                 optional_nvme_gb=props["gpu_count"] * 1500 if props["gpu"] == "G4" else None,
                 accelerators=row.get("accelerators", []),
             )

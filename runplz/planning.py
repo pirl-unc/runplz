@@ -23,6 +23,8 @@ def hardware(backend, machine, accelerator):
     gpu = gcp.placement_gpu(machine, accelerator) if backend == "gcp" else None
     count = int(accelerator.rsplit("=", 1)[1]) if accelerator else None
     shape = next((item for item in cpu if item.name == machine), None)
+    pinned = prov.GCP_PINNED_CPU.get(machine) if backend == "gcp" else None
+    shape = pinned or shape
     for label, entry in table.items():
         if entry.attached and label != gpu:
             continue
@@ -37,7 +39,7 @@ def hardware(backend, machine, accelerator):
     if backend == "gcp" and re.fullmatch("n1-highmem-(2|4|8|16|32|64|96)", machine):
         cores = int(machine.rsplit("-", 1)[1])
         memory = 6.5 * cores
-    return dict(
+    result = dict(
         vcpus=cores,
         memory_gb=memory,
         gpu=gpu,
@@ -45,6 +47,9 @@ def hardware(backend, machine, accelerator):
         gpu_bundled=bool(gpu and not accelerator),
         gpu_memory_gb=table[gpu].vram_gb if gpu in table else None,
     )
+    if pinned:
+        result["bundled_nvme_gb"] = pinned.bundled_nvme_gb
+    return result
 
 
 def placements_for(fn, worker):

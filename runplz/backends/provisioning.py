@@ -40,6 +40,7 @@ __all__ = [
     "GpuShapes",
     "AWS_CPU_SHAPES",
     "GCP_CPU_SHAPES",
+    "GCP_PINNED_CPU",
     "GCP_GPUS",
     "n1_attachment_counts",
     "AWS_GPUS",
@@ -547,6 +548,7 @@ class MachineOffering:
     vcpus: int
     memory_gb: float
     gpus: int = 0
+    bundled_nvme_gb: int = 0
 
     def satisfies(self, *, min_cpu: float, min_memory: float, gpus: int) -> bool:
         return self.gpus == gpus and self.vcpus >= min_cpu and self.memory_gb >= min_memory
@@ -596,6 +598,31 @@ GCP_CPU_SHAPES = tuple(
     _offering(f"n2-standard-{vcpus}", vcpus, vcpus * 4)
     for vcpus in (2, 4, 8, 16, 32, 48, 64, 80, 96, 128)
 )
+
+
+# Explicit GCE VM pins only. Keep automatic selection on GCP_CPU_SHAPES.
+# https://docs.cloud.google.com/compute/docs/general-purpose-machines
+def _gce_cpu_vms():
+    for family, disks, ratios in (
+        ("c3", {4: 1, 8: 2, 22: 4, 44: 8, 88: 16, 176: 32}, (4, 2, 8)),
+        (
+            "c4",
+            {2: 0, 4: 1, 8: 1, 16: 2, 24: 4, 32: 5, 48: 8, 96: 16, 144: 24, 192: 32, 288: 48},
+            (3.75, 2, 7.75),
+        ),
+    ):
+        for kind, ratio in zip(("standard", "highcpu", "highmem"), ratios):
+            for cores, count in disks.items():
+                name = f"{family}-{kind}-{cores}"
+                memory = int(cores * ratio)
+                yield MachineOffering(name, cores, memory)
+                if count and (kind == "standard" or (family, kind) == ("c4", "highmem")):
+                    yield MachineOffering(
+                        name + "-lssd", cores, memory, bundled_nvme_gb=count * 375
+                    )
+
+
+GCP_PINNED_CPU = {shape.name: shape for shape in _gce_cpu_vms()}
 
 
 # Attachment limits are independent of the default dispatch preferences.

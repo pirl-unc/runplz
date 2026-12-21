@@ -32,7 +32,7 @@ def prices():
     rates = dict(
         machines={"g2-standard-4": 1.5, "n1-standard-4": 1},
         gpus={"T4": 0.5, "L4": 20},
-        boot_gb={"default": 0.001},
+        boot_gb={"pd-balanced": 0.001},
         local_ssd_gb=0.001,
         startup_seconds=5,
         minimum_seconds=60,
