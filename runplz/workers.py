@@ -7,6 +7,7 @@ import contextvars
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
 from runplz.backends import registry
@@ -49,12 +50,24 @@ class WorkerReuse:
     def validate(self, backend, cfg, detached):
         if not backend or not registry.get(backend).supports_reuse:
             raise ValueError(f"{backend} does not support scoped worker reuse")
-        if not cfg or detached or not cfg.use_docker or cfg.dry_run or cfg.on_finish == "leave":
-            raise ValueError("Worker reuse requires attached GCE Docker with delete or stop")
+        if (
+            not cfg
+            or detached
+            or cfg.dry_run
+            or cfg.on_finish == "leave"
+            or (not cfg.use_docker and not cfg.native_environment)
+        ):
+            raise ValueError(
+                "Worker reuse requires attached GCE Docker or a NativeEnvironment with cleanup"
+            )
 
     def validate_candidates(self, fn, candidates):
         from runplz.backends.provisioning import GCP_GPUS, resolve_gpu_labels
 
+        if fn.accelerator:
+            from runplz.accelerators import resolve
+
+            fn, _ = resolve(fn, "gcp")
         labels = resolve_gpu_labels(fn, GCP_GPUS) if fn.gpu or fn.min_gpu_memory else ()
         for c in candidates:
             if (
@@ -65,7 +78,7 @@ class WorkerReuse:
                 raise ValueError("Unverified CPU or memory capacity for worker reuse")
             if (c["boot_gb"] or 0) < (fn.min_disk or 0):
                 raise ValueError("Insufficient boot disk for worker reuse")
-            if labels and (c["gpu"] not in labels or (c["gpu_count"] or 0) < fn.min_gpus):
+            if labels and (c["gpu"] not in labels or c["gpu_count"] != fn.min_gpus):
                 raise ValueError("Incompatible accelerator for worker reuse")
         for spec in (fn.volumes or {}).values():
             source = getattr(spec, "source", None)
@@ -77,7 +90,8 @@ class WorkerReuse:
 
 
 class _Worker:
-    def __init__(self, key):
+    def __init__(self, key, lifetime):
+        self.lifetime = lifetime
         self.id = uuid.uuid4().hex
         self.key = key
         self.started = time.monotonic()
@@ -90,6 +104,9 @@ class _Worker:
         self.busy = True
         self.receipts = []
 
+    def remaining(self):
+        return self.lifetime - (time.monotonic() - self.started)
+
 
 class WorkerPool:
     """One scope per bound App. Only idle workers can be transferred or retired."""
@@ -100,6 +117,9 @@ class WorkerPool:
         self._lock = threading.Condition()
         self._workers: list[_Worker] = []
         self._closed = False
+        self._closing = threading.Event()
+        self._executor = ThreadPoolExecutor(max_workers=policy.max_concurrency)
+        self._warming = set()
         self._lifetime = policy.lifetime_seconds
         self._producer = None
         self.outputs = []
@@ -120,6 +140,39 @@ class WorkerPool:
         self.app.worker_pool = self
         return self
 
+    def warm(self, fn):
+        """Prepare one worker asynchronously. The returned Future yields its worker ID.
+
+        No invocation or output receipt is created. The next compatible call
+        still acquires a lease and checks worker health.
+        """
+        from runplz.backends import gcp
+
+        with self._lock:
+            if self._closed or self.app.worker_pool is not self or fn.app is not self.app:
+                raise ValueError("Warm a function of this App inside its active worker scope")
+            if len(self._warming) >= self.policy.max_concurrency:
+                raise ValueError("Worker warm-up limit reached")
+            _, _, concrete = self.app._validate_dispatch_target(fn)
+            future = self._executor.submit(
+                gcp.run,
+                self.app,
+                concrete,
+                (),
+                {},
+                pool=self,
+                detach=self.app._backend_kwargs.get("detach"),
+                worker_lifetime_seconds=self._lifetime,
+                warm_cancel=self._closing,
+            )
+            self._warming.add(future)
+            future.add_done_callback(self._warmed)
+            return future
+
+    def _warmed(self, future):
+        with self._lock:
+            self._warming.discard(future)
+
     def archive_attempt(self, path, attempt):
         """Preserve a failed shard's receipt and output instead of clearing it for retry."""
         archived = path.with_name(path.name + f".attempt-{attempt}-{uuid.uuid4().hex}")
@@ -130,18 +183,19 @@ class WorkerPool:
     def __exit__(self, *exc):
         with self._lock:
             self._closed = True
+            self._closing.set()
             self._lock.notify_all()
             idle = [w for w in self._workers if not w.busy]
-        self.app.worker_pool = None
-        for worker in idle:
-            self._expire(worker)
+        try:
+            for worker in idle:
+                self._expire(worker)
+        finally:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self.app.worker_pool = None
 
     def _expired(self, worker):
         now = time.monotonic()
-        return (
-            now - worker.started >= self._lifetime
-            or now - worker.idle_since >= self.policy.idle_seconds
-        )
+        return worker.remaining() <= 0 or now - worker.idle_since >= self.policy.idle_seconds
 
     def _retire(self, worker, preserve=False):
         try:
@@ -169,7 +223,7 @@ class WorkerPool:
         for worker in workers:
             self._expire(worker)
 
-    def _acquire(self, key):
+    def _acquire(self, key, lifetime):
         with self._lock:
             while True:
                 if self._closed:
@@ -188,14 +242,14 @@ class WorkerPool:
                             f"Worker lost or expired. Restore a committed input or "
                             f"rerun producer {self._producer} in a new scope."
                         )
-                    worker = _Worker(key)
+                    worker = _Worker(key, min(self._lifetime, lifetime or self._lifetime))
                     self._workers.append(worker)
                     return worker
                 self._lock.wait()
 
     def _idle(self, worker):
         with self._lock:
-            remaining = self._lifetime - (time.monotonic() - worker.started)
+            remaining = worker.remaining()
             if not self._closed and remaining > 0:
                 worker.busy = False
                 worker.idle_since = time.monotonic()
@@ -209,9 +263,9 @@ class WorkerPool:
         self._retire(worker)
 
     @contextlib.contextmanager
-    def lease(self, key, producer, healthy):
+    def lease(self, key, producer, healthy, *, lifetime=None):
         while True:
-            worker = self._acquire(key)
+            worker = self._acquire(key, lifetime)
             if worker.connection is None:
                 break
             if worker.key != key and self.policy.affinity == "require":
@@ -227,7 +281,7 @@ class WorkerPool:
         try:
             yield worker
         except BaseException:
-            self._retire(worker, preserve=True)
+            self._retire(worker, preserve=bool(producer or worker.receipts))
             raise
         else:
             self._producer = self._producer or producer

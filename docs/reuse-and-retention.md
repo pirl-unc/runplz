@@ -4,7 +4,8 @@
 
 Calls normally allocate independently. To reuse a VM, bind an App and put
 the calls in a worker scope. The first supported backend is attached GCE
-with Docker. A scope belongs to one trusted application run. It never
+with Docker or a preinstalled `NativeEnvironment` (`use_docker=False`).
+Ad hoc host installation is unsupported. A scope belongs to one trusted application run. It never
 discovers or borrows an existing VM by name.
 
 ```python
@@ -62,7 +63,8 @@ workers when their calls return. Avoid rebinding the app during a scope.
   Lost or expired workers raise `WorkerLost` with the first producer name.
   Start a fresh scope with a committed input or rerun that producer.
   Scratch is disposable and must never be the only copy of a required result.
-- Each call has its own container, remote run root and local receipt.
+- Each call has its own remote run root and local receipt. Docker calls
+  also get separate containers. Native calls share the host environment.
   Only staged, read-only, SHA-256-pinned files marked `lifetime="cache"`
   use the worker cache. The worker checks the digest before reusing bytes,
   then copies them into the container. Budget space for the cache, per-call
@@ -79,6 +81,34 @@ protects against launcher loss. Stopped VMs can incur disk charges and
 lose local SSD contents. Inspect the instance and run ID in the receipt,
 recover required files, and explicitly retire the stopped instance when
 safe. A hard deadline can interrupt a long-running call.
+
+## Prepare the next stage
+
+```python
+with app.reuse_workers(**limits) as pool:
+    ready = pool.warm(job)
+    # Upstream work can continue here without the job's final input bindings.
+    worker_id = ready.result()
+    result = job.remote()
+```
+
+Warm-up is opt-in and can start billing immediately. It checks the job's
+placement, including `Accelerator` requirements and readiness, then leases a
+worker under the normal concurrency and lifetime limits. The Future returns
+the worker ID or raises the setup error. A closed or foreign scope rejects
+requests. At most `max_concurrency` warm requests can be outstanding.
+An available matching worker can be warmed again. Warm-up waits if all
+worker slots are busy. Reserve a slot for overlap within one pool.
+
+Warm-up checks SSH and pulls the registry base. Dockerfile builds and image
+operations run at dispatch, after the repository is available. Preinstalled
+native workers verify the immutable source image ID, rsync, Python and
+imports. No application code, inputs, secrets or receipt are staged by the
+warm request. A speculative worker has no producer or reserved next call.
+The idle clock starts when preparation finishes. A subsequent call checks
+worker health and can replace an expired worker. Scope exit cancels queued
+warm requests and waits for active setup and cleanup. Provider and SSH
+operations already in flight may take time to return.
 
 ## Choose retention by destination
 

@@ -1888,8 +1888,7 @@ def run_native(
     remote and run the bootstrap directly (no docker)."""
     if native_environment:
         interpreter = native_environment.python
-        imports = "import " + ", ".join(("runplz", *native_environment.imports))
-        setup = f"{interpreter} -I -c {shlex.quote(imports)}"
+        setup = native_environment.check_command()
         activate = ""
     else:
         interpreter = "python"

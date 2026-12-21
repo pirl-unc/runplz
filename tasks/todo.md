@@ -558,3 +558,23 @@ Format, lint and 2,493 tests passed with six skips and 95.65% coverage. The test
 ### Review
 
 Format, lint and 2,498 tests passed with six skips and 95.64% coverage. Simulated dispatch verified exact CPU history and allocation estimates. The DWS table is a variable reference, with an eight-GPU price different from Google's accelerator table. No Spot price or capacity was inferred.
+
+## Bounded worker preparation (#336)
+
+- [x] Allow attached preinstalled native environments under the existing
+  deletion and immutable source-image checks. Reject ad hoc native setup.
+  Compile accelerator requests with the GCE resolver and validate every
+  candidate against eligible labels, counts, memory and host minima.
+- [x] Implement pool.warm(fn) as an opt-in Future in an active scope.
+  Use the ordinary lease, placement key and ownership checks. Limit active
+  warm requests, workers and deadlines. Prepare SSH and the registry base or
+  isolated native import check only. Never stage code, inputs or outputs,
+  call user code or claim a warm worker as an affinity producer.
+- [x] Drain pending warm requests at scope exit and release failed speculative
+  workers safely. Preserve existing job results on dispatch failures. Verify
+  native reuse, concurrency, idle expiry, cleanup and receipt isolation with
+  fake VMs, document bounds and run release checks.
+
+### Review
+
+Format, lint and 2,506 tests passed with six skips and 95.59% coverage. Offline VM tests verified immutable image checks, host imports, unsupported candidates, async preparation, idle expiry, close during pull, worker handoff and preservation of failed call outputs. Dockerfile builds still require staging and take place at dispatch.

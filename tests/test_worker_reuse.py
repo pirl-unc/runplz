@@ -297,3 +297,148 @@ def test_health_unknown_and_deadline(vm):
         with pytest.raises(WorkerLost, match="uncertain"):
             vm.fn.remote(retries=2)
     assert len(vm.creates) == 1 and not vm.deletes
+
+
+def test_warm_registry_before_inputs(vm, monkeypatch):
+    from runplz import Accelerator
+
+    execute = Mock()
+    monkeypatch.setattr(ssh, "ssh_exec", execute)
+    job = vm.fn.with_options(
+        gpu=None, accelerator=Accelerator(min_memory_gb=24, features=("bf16",))
+    )
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        worker = pool.warm(job).result(timeout=5)
+        assert not vm.calls and not pool.outputs and not ssh.rsync_up.called
+        assert "--machine-type=g2-standard-4" in vm.creates[0]
+        assert "docker pull -- python" in execute.call_args.args[1]
+        assert execute.call_args.kwargs["timeout_s"] <= 300
+        job.remote()
+        assert len(vm.creates) == len(vm.calls) == 1
+        receipt = json.loads((pool.outputs[0] / ".runplz/run.json").read_text())
+        assert receipt["execution"]["worker_id"] == worker
+        assert receipt["execution"]["worker_reused"] == 1
+    assert len(vm.deletes) == 1
+    with pytest.raises(ValueError, match="active"):
+        pool.warm(job)
+
+
+def test_capability_candidate_rejected(vm):
+    from runplz import Accelerator
+
+    req = Accelerator(min_memory_gb=24, count=2, features=("bf16",))
+    job = vm.fn.with_options(gpu=None, accelerator=req)
+    policy = WorkerReuse(**LIMITS)
+    report = job.plan(reuse=policy)
+    assert report["ok"]
+    c = report["candidates"][0]
+    for change in (dict(gpu="T4"), dict(gpu_count=1), dict(gpu_count=4)):
+        with pytest.raises(ValueError, match="accelerator"):
+            policy.validate_candidates(job, [dict(c, **change)])
+    invalid = job.with_options(backend_config={"gcp": {"machine_type": "n2-standard-2"}})
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        with pytest.raises(ValueError, match="No matching"):
+            pool.warm(invalid)
+    assert not vm.creates
+
+
+@pytest.mark.parametrize("failure", [None, "image", "job"])
+def test_native_warm(vm, monkeypatch, failure):
+    from runplz.readiness import NativeEnvironment
+
+    env = NativeEnvironment("golden", "101", "/env/bin/python", ("numpy",))
+    vm.app.gcp_config = replace(vm.app.gcp_config, use_docker=False, native_environment=env)
+    cloud = gcp.run_cli
+
+    def run(cmd, **opts):
+        if cmd[2] == "disks":
+            return dict(sourceImageId="102" if failure == "image" else "101")
+        result = cloud(cmd, **opts)
+        if cmd[3] in ("stop", "delete"):
+            vm.status = "DELETED" if cmd[3] == "delete" else "TERMINATED"
+        return result
+
+    def native(**kw):
+        assert kw["native_environment"] == env
+        ssh.run_container_detached(**kw)
+        return 0
+
+    monkeypatch.setattr(gcp, "run_cli", run)
+    monkeypatch.setattr(ssh, "run_native", native)
+    execute = Mock()
+    monkeypatch.setattr(ssh, "ssh_exec", execute)
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        future = pool.warm(vm.fn)
+        if failure == "image":
+            with pytest.raises(gcp.ProvisioningError, match="Unverified"):
+                future.result(timeout=5)
+            assert not execute.called and not vm.calls
+        else:
+            future.result(timeout=5)
+            assert "/env/bin/python -I -c 'import runplz, numpy'" in execute.call_args.args[1]
+            assert not vm.calls
+            if failure == "job":
+                vm.fail = RuntimeError("failed call")
+                with pytest.raises(RuntimeError, match="failed call"):
+                    vm.fn.remote()
+            else:
+                vm.fn.remote()
+                vm.fn.remote()
+                assert len(vm.calls) == 2
+    assert len(vm.creates) == 1
+    assert "--image=golden" in vm.creates[0]
+    assert "--instance-termination-action=STOP" in vm.creates[0]
+    assert not ssh.ensure_docker.called
+    assert len(vm.stops if failure == "job" else vm.deletes) == 1
+
+
+def test_bounded_warm_and_idle(vm, monkeypatch):
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def pull(*args, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+
+    monkeypatch.setattr(ssh, "ssh_exec", pull)
+    with vm.app.reuse_workers(**LIMITS, affinity="require") as pool:
+        future = pool.warm(vm.fn)
+        assert entered.wait(5) and not future.done()
+        with pytest.raises(ValueError, match="limit"):
+            pool.warm(vm.fn)
+        finish.set()
+        future.result(timeout=5)
+        vm.now += 31
+        pool.expire_idle()
+        assert len(vm.deletes) == 1
+        vm.fn.remote()
+        assert len(vm.creates) == 2
+    assert len(vm.deletes) == 2
+
+
+def test_warm_failure(vm, monkeypatch):
+    monkeypatch.setattr(ssh, "ssh_exec", Mock(side_effect=RuntimeError("pull failed")))
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        with pytest.raises(RuntimeError, match="pull failed"):
+            pool.warm(vm.fn).result(timeout=5)
+        assert len(vm.deletes) == 1 and not pool.outputs
+        vm.fn.remote()
+    assert len(vm.creates) == len(vm.deletes) == 2
+
+
+def test_warm_close(vm, monkeypatch):
+    from concurrent.futures import CancelledError
+
+    entered = threading.Event()
+    with vm.app.reuse_workers(**LIMITS) as pool:
+
+        def pull(*args, **kwargs):
+            entered.set()
+            assert pool._closing.wait(5)
+
+        monkeypatch.setattr(ssh, "ssh_exec", pull)
+        future = pool.warm(vm.fn)
+        assert entered.wait(5)
+    with pytest.raises(CancelledError):
+        future.result(timeout=1)
+    assert len(vm.deletes) == 1 and not vm.calls

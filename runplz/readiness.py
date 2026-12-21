@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import re
+import shlex
 import socket
 import ssl
 import time
@@ -80,6 +81,11 @@ class NativeEnvironment:
         ):
             raise ValueError("Expected an image name, numeric ID, absolute Python path and modules")
         object.__setattr__(self, "imports", tuple(self.imports))
+
+    def check_command(self):
+        """Verify imports in the same isolated interpreter used at dispatch."""
+        imports = "import " + ", ".join(("runplz", *self.imports))
+        return f"{self.python} -I -c {shlex.quote(imports)}"
 
 
 @dataclass(frozen=True)
