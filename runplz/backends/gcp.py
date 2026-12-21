@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -351,6 +352,7 @@ def run(
     detach=None,
     worker_lifetime_seconds=None,
     pool=None,
+    warm_cancel=None,
 ):
     if pool is None:
         return _run(
@@ -380,7 +382,8 @@ def run(
             raise WorkerLost("Worker state is uncertain. Check the VM before replacing it.")
         return state == "RUNNING"
 
-    with pool.lease(key, function.name, healthy) as worker:
+    producer = function.name if warm_cancel is None else None
+    with pool.lease(key, producer, healthy, lifetime=lifetime) as worker:
         _run(
             app,
             function,
@@ -391,7 +394,10 @@ def run(
             worker_lifetime_seconds=lifetime,
             worker=worker,
             shared=pool.policy.share_scratch,
+            warm_cancel=warm_cancel,
         )
+        if warm_cancel is not None:
+            return worker.id
         host_out = app.require_repo_root() / outputs_dir
         worker.receipts.append(host_out)
         required = [dest for dest in function_outputs(function) if dest.required]
@@ -437,7 +443,7 @@ def _owned(meta, launch_id):
     return info.get("status")
 
 
-def _flex_result(operation, meta, launch_id, start):
+def _flex_result(operation, meta, launch_id, start, warm_cancel=None):
     """Follow exactly one zonal insert. Only terminal provider errors prove rejection."""
     if isinstance(operation, list) and len(operation) == 1:
         operation = operation[0]
@@ -491,6 +497,8 @@ def _flex_result(operation, meta, launch_id, start):
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise ProvisioningError("GCE queue outcome unconfirmed after deadline")
+            if warm_cancel is not None and warm_cancel.is_set():
+                raise CancelledError()
             if cancel.wait(min(5, remaining)):
                 break
             if op_name:
@@ -556,6 +564,7 @@ def _run(
     worker_lifetime_seconds: Optional[int] = None,
     worker=None,
     shared=False,
+    warm_cancel=None,
 ):
     cfg = resolve_backend_config(app, "gcp", function)
     detached = cfg.detach if detach is None else bool(detach)
@@ -649,6 +658,8 @@ def _run(
         last_stockout = None
         wait = _CapacityWait(cfg.capacity_wait_seconds)
         for cand_machine, cand_accel, zone in wait.placements(attempts):
+            if warm_cancel is not None and warm_cancel.is_set():
+                raise CancelledError()
             cfg = replace(cfg, zone=zone, fallback_zones=())
             from runplz.planning import hardware
 
@@ -696,13 +707,14 @@ def _run(
             try:
                 operation = run_cli(
                     build_create_command(
-                        replace(cfg, on_finish="stop") if worker is not None else cfg,
+                        cfg,
                         function,
                         name=name,
                         machine_type=cand_machine,
                         accelerator=cand_accel,
                         detached=detached,
                         launch_id=launch_id,
+                        preserve_at_deadline=worker is not None,
                         worker_lifetime_seconds=worker_lifetime_seconds,
                     ),
                     label=f"gcloud compute instances create {name}",
@@ -737,7 +749,7 @@ def _run(
                     raise
             if cfg.flex_start and not cfg.dry_run and failure is None:
                 # Errors from a status read cannot establish that the insert failed.
-                failure = _flex_result(operation, meta, launch_id, start)
+                failure = _flex_result(operation, meta, launch_id, start, warm_cancel)
                 monitor.event(queue_elapsed_seconds=monotonic() - start)
             if failure is None:
                 break
@@ -795,8 +807,19 @@ def _run(
             except (CloudCliError, OSError):
                 monitor.event(setup="failed", reason="environment")
                 raise
+        if warm_cancel is not None and warm_cancel.is_set():
+            raise CancelledError()
         if private_ssh:
-            connection = _resolve_private_ssh(cfg, name)
+            ssh_cfg = cfg
+            if warm_cancel is not None:
+                assert worker is not None
+                ssh_cfg = replace(
+                    cfg,
+                    ssh_ready_wait_seconds=max(
+                        1, min(cfg.ssh_ready_wait_seconds, int(worker.remaining()))
+                    ),
+                )
+            connection = _resolve_private_ssh(ssh_cfg, name)
         else:
             _config_ssh(cfg)
             connection = (ssh_alias(cfg, name), None)
@@ -854,7 +877,7 @@ def _run(
                 monitor.event(teardown="unknown")
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
                 return
-        finish = replace(cfg, on_finish="stop") if preserve else cfg
+        finish = replace(cfg, on_finish="stop", native_environment=None) if preserve else cfg
         if not cfg.dry_run and cfg.flex_start and state == "PENDING":
             finish = replace(cfg, on_finish="delete")
         if preserve:
@@ -897,6 +920,41 @@ def _run(
         else:
             teardown()
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
+        return
+
+    if warm_cancel is not None:
+        from runplz.backends import ssh_common as ssh
+
+        def budget():
+            assert worker is not None
+            if warm_cancel.is_set():
+                raise CancelledError()
+            seconds = int(worker.remaining())
+            if seconds < 1:
+                raise ProvisioningError("Worker lifetime expired during warm-up")
+            return seconds
+
+        try:
+            target, opts = provision()
+            ssh.wait_until_ssh_reachable(
+                target,
+                ssh_opts=opts,
+                max_wait_s=min(budget(), cfg.ssh_ready_wait_seconds),
+                refresh_callback=None if private_ssh else lambda: _config_ssh(cfg, quiet=True),
+            )
+            if cfg.native_environment:
+                command = "command -v rsync >/dev/null && " + cfg.native_environment.check_command()
+            else:
+                ssh.ensure_docker(target, timeout_s=min(budget(), 420), ssh_opts=opts)
+                base = function.image.base
+                if not base:
+                    budget()
+                    return
+                command = "sudo docker pull -- " + shlex.quote(base)
+            ssh.ssh_exec(target, command, ssh_opts=opts, timeout_s=budget())
+            budget()
+        finally:
+            teardown()
         return
 
     def classify_termination() -> Optional[str]:
@@ -1282,6 +1340,7 @@ def build_create_command(
     accelerator,
     detached: bool = False,
     launch_id: Optional[str] = None,
+    preserve_at_deadline: bool = False,
     worker_lifetime_seconds: Optional[int] = None,
 ) -> list:
     """Assemble the `gcloud compute instances create` argv."""
@@ -1363,6 +1422,8 @@ def build_create_command(
         cmd.append("--no-restart-on-failure")
     limit, term_action = worker_deadline(cfg, detached, worker_lifetime_seconds)
     if limit is not None:
+        if preserve_at_deadline:
+            term_action = "STOP"
         cmd.append(f"--max-run-duration={limit}s")
         cmd.append(f"--instance-termination-action={term_action}")
         if nvme_gb and term_action == "STOP":
