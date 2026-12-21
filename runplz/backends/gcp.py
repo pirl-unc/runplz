@@ -28,6 +28,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from concurrent.futures import CancelledError
 from dataclasses import replace
@@ -1450,6 +1451,35 @@ def validate_ssh_fields(cfg):
         raise ValueError("Invalid GCP ssh_user")
 
 
+# Even compute ssh --dry-run can generate keys and update OS Login before
+# printing the command. config-ssh shares the same local key files. Guard
+# individual gcloud attempts, never the retry sleeps or the worker session.
+_SSH_SETUP_LOCK = threading.Lock()
+
+
+def _ssh_setup_policy(budget, *, connect=False):
+    def transient(err):
+        message = err.lower()
+        if "multiple concurrent mutations were attempted" in message:
+            return True
+        # A numeric account or instance identifier can also contain 255.
+        return connect and (
+            bool(re.search(r"\b(?:return code|exit code|exit status)\s*\[?255\b", message))
+            or any(
+                word in message
+                for word in ("connection refused", "timed out", "failed to connect to backend")
+            )
+        )
+
+    return RetryPolicy(
+        waits=(0, 1, 2, 4) + ((10,) * (budget // 10) if connect else ()),
+        deadline_s=budget,
+        retry_timeouts=connect,
+        is_transient=transient,
+        attempt_lock=_SSH_SETUP_LOCK,
+    )
+
+
 def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
     """Have gcloud enroll the selected key and use its resolved login for SSH."""
     iap = uses_iap(cfg)
@@ -1476,22 +1506,14 @@ def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
         label=f"authorize SSH on {name}",
         timeout=min(budget, 120),
         dry_run=cfg.dry_run,
-        policy=RetryPolicy(
-            waits=(0,) + (10,) * (budget // 10),
-            deadline_s=budget,
-            is_transient=lambda err: any(
-                word in err.lower()
-                for word in (
-                    "255",
-                    "connection refused",
-                    "timed out",
-                    "failed to connect to backend",
-                )
-            ),
-        ),
+        policy=_ssh_setup_policy(budget, connect=True),
     )
     result = run_cli(
-        [*cmd, "--dry-run"], label=f"resolve SSH on {name}", timeout=120, dry_run=cfg.dry_run
+        [*cmd, "--dry-run"],
+        label=f"resolve SSH on {name}",
+        timeout=120,
+        dry_run=cfg.dry_run,
+        policy=_ssh_setup_policy(min(budget, 120)),
     )
     if cfg.dry_run:
         return name, SshOptions()
@@ -1519,6 +1541,7 @@ def _config_ssh(cfg, *, quiet: bool = False) -> None:
         ["gcloud", "compute", "config-ssh", f"--project={cfg.project}", "--quiet"],
         label="gcloud compute config-ssh",
         timeout=120,
+        policy=_ssh_setup_policy(120),
         dry_run=cfg.dry_run,
         # During the ssh wait this runs every poll; a transient failure
         # there should not abort a run that is otherwise coming up fine.

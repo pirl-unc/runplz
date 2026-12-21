@@ -602,3 +602,44 @@ Format, lint and 2,506 tests passed with six skips and 95.59% coverage. Offline 
 ### Review
 
 Format, lint and 2,527 tests passed with six skips and 95.60% coverage. The first full run caught a private cross-module import, resolved by exporting the shared JSON receipt helper and GCE checks. Verified the installed gcloud flags, shell syntax, rsync and isolated local Python imports. Builder control-plane and IAP lifecycle tests used fake responses. No live GCE resources or charges were requested.
+
+## Concurrent GCE SSH registration (#345)
+
+### Specification
+
+Concurrent launches from one controller can both observe a missing local key
+or attempt to mutate the same OS Login account. Each VM still needs its own
+authorization and identity lookup. Coordinate gcloud's SSH setup commands
+across threads, including config-ssh and the identity dry run. Do not cache
+a successful VM's user, route or key for another VM.
+
+- [x] Reproduce overlapping launches and OS Login mutation conflicts offline.
+  Exercise the real command and retry path with a fake subprocess and
+  explicitly coordinate the interleaving. Verify both workers can proceed.
+- [x] Share one process-local lock across SSH setup attempts. Release it on
+  every exit and before any backoff. Bound waiting by the retry deadline.
+  Keep unrelated cloud commands, VM creation, remote calls and transfers
+  independent. Preserve the local dry-run guarantee and custom SSH flags.
+- [x] Retry the reported concurrent mutation message within the SSH budget.
+  Keep normal connection retries and surface permanent errors immediately.
+  Verify exhaustion, timeout, release, public/private overlap and key routing.
+- [x] Document the scope, bump to 5.21.2 and run format, lint, focused and
+  complete offline tests. Prepare the release for CI and wheel verification.
+
+### Verification update (#346)
+
+- [x] The full run blocked on a real Docker request from the SSH credentials
+  test. Select the mocked SSH backend explicitly in this test and retain its
+  key and port assertions. Leave the CLI's default fan-out and its tests
+  unchanged. Restart the full suite and verify that all tests finish.
+
+### Review
+
+Five regression cases failed on 5.21.1. All 140 focused tests passed with
+the fix. A 12-worker Function.spawn check with simulated provisioning
+used 25 fake gcloud subprocesses. One key was created, one OS Login
+conflict recovered and all 12 workers resolved their own targets with
+no overlapping writes. No live cloud resources were used.
+
+The full run passed after isolating the SSH test in #346. Formatting and
+lint passed, with 2,540 tests passed, 6 skipped and 95.59% coverage.

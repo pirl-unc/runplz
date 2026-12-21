@@ -117,8 +117,12 @@ Use `no_address=True` for an internal-only VM. By default SSH and rsync use an I
 The caller needs [IAP access and a firewall rule for SSH](https://cloud.google.com/iap/docs/using-tcp-forwarding).
 Set `iap_tunnel=False` to use the VM's internal IP from a connected network.
 The first connection runs a bounded `gcloud compute ssh --command=true` to register the
-selected key, then resolves the SSH identity for subsequent connections. Runplz dry runs
-do not contact Google Cloud.
+selected key, then resolves the SSH identity for subsequent connections.
+Concurrent launches in one Python process serialize each gcloud SSH setup command,
+including identity lookup and external-IP `config-ssh`. They retry OS Login concurrent
+mutation errors and release the lock during backoff. VM provisioning, job execution
+and file transfers can proceed in parallel. Separate controller processes do not
+share the lock. Runplz dry runs do not contact Google Cloud.
 
 | Field | Default | Notes |
 |---|---|---|

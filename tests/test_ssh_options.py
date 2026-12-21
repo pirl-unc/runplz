@@ -309,11 +309,13 @@ def test_cli_rejects_an_out_of_range_ssh_port(tmp_path):
 
 
 def test_ps_can_authenticate_to_a_host_that_needs_a_key(tmp_path):
-    """`runplz ps --host` against the EC2 box this PR enables."""
+    """Forward the selected key and port to the SSH backend only."""
     from runplz.backends import ssh as ssh_backend
 
     with mock.patch.object(ssh_backend, "list_jobs", return_value=[]) as jobs:
-        cli.main(["ps", "--host", "ubuntu@1.2.3.4", "--ssh-key", "/k.pem", "--ssh-port", "2200"])
+        cli.main(
+            ["ps", "ssh", "--host", "ubuntu@1.2.3.4", "--ssh-key", "/k.pem", "--ssh-port", "2200"]
+        )
     kwargs = jobs.call_args.kwargs
     assert kwargs["ssh_key_path"] == "/k.pem"
     assert kwargs["port"] == 2200
