@@ -523,3 +523,19 @@ Release sequence and dependencies
 ### Review
 
 Format and lint passed. All 2,479 tests passed with six skips and 95.63% coverage. Checked candidate-specific disk tiers, VM inventory, quota, pricing and command generation offline. Google's C3 table lists 32 × 375 GiB on c3-standard-176-lssd and allows pd-ssd. C4 uses Hyperdisk. No live VM was launched.
+
+## GCS composite retention (#337)
+
+- [x] Report soft-delete seconds on scoped GCS bucket reads, preserving
+  unknowns for unavailable, malformed or absent policies. Keep S3 unchanged.
+- [x] For composite GCS publications, opt-in metadata preflight reads only the
+  target bucket policy once per bucket and profile. Use the configured storage
+  credentials. Warn about possible ongoing charges for retained or unknown
+  parts without blocking access, changing policy or requesting a write probe.
+  Honor function env overrides and keep planning offline by default.
+- [x] Test disabled, retained and inaccessible policies, redaction and read
+  scope, document the public interfaces and verify the versioned release.
+
+### Review
+
+Format, lint and 2,493 tests passed with six skips and 95.65% coverage. The tests use fake bucket responses, including denied access, and check that ordinary planning does not request metadata.

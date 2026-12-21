@@ -335,7 +335,11 @@ def plan_call(
         item["estimate"] = estimate
     plan = by_zone[first["zone"]]
     if preflight:
-        plan = preflight_plan(plan, write_probe=write_probe)
+        plan = preflight_plan(
+            plan,
+            write_probe=write_probe,
+            composite_parts=(fn.env or {}).get("RUNPLZ_GCS_COMPOSITE_PARTS"),
+        )
     if live_quota or quota_snapshot is not None:
         from runplz.quota import assess, snapshot
 

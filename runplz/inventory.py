@@ -582,6 +582,8 @@ def bucket_location(scope: Scope, bucket: str, *, ttl_seconds=3600):
     _identifier(bucket)
     data = scope.observation("bucket metadata", ttl_seconds)
     data.update(provider=scope.provider, kind="bucket", region=None, zone=None)
+    if scope.provider == "gcp":
+        data["soft_delete_retention_seconds"] = None
     try:
         if scope.provider == "aws":
             _account(scope)
@@ -623,6 +625,9 @@ def bucket_location(scope: Scope, bucket: str, *, ttl_seconds=3600):
             )
             if str(row["projectNumber"]) != str(project["projectNumber"]) or row["name"] != bucket:
                 raise ValueError("Bucket outside approved project")
+            from runplz.storage.object_store import gcs_soft_delete_seconds
+
+            data["soft_delete_retention_seconds"] = gcs_soft_delete_seconds(row)
             location = row["location"].lower()
             kind = row["locationType"].lower()
             data.update(

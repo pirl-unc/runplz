@@ -33,6 +33,7 @@ __all__ = [
     "gcs_profile",
     "S3CompatibleProvider",
     "GCSProvider",
+    "gcs_soft_delete_seconds",
 ]
 
 import base64
@@ -1822,11 +1823,33 @@ def _resolve_gcs_token(
     )
 
 
+def gcs_soft_delete_seconds(metadata) -> Optional[int]:
+    """Parse a bucket policy. Only explicit zero proves soft delete is disabled."""
+    if not isinstance(metadata, dict):
+        return None
+    policy = metadata.get("softDeletePolicy", metadata.get("soft_delete_policy"))
+    if not isinstance(policy, dict):
+        return None
+    value = policy.get("retentionDurationSeconds", policy.get("retention_duration_seconds"))
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
 class GCSProvider(StorageProvider):
     """Google Cloud Storage provider over the GCS JSON API (``gs://``)."""
 
     name = "gcs"
     schemes = ("gs",)
+
+    def soft_delete_seconds(self, ref: StorageRef, *, profile=None) -> Optional[int]:
+        """Read only the bucket policy using the destination's endpoint and credentials."""
+        bucket, _ = _split_bucket_key(ref)
+        name = urllib.parse.quote(bucket, safe="")
+        url = f"{self._endpoint(profile)}/storage/v1/b/{name}?fields=softDeletePolicy"
+        resp = self._request("GET", url, profile=profile)
+        _raise_for_http_status(resp, method="GET", url=url)
+        return gcs_soft_delete_seconds(json.loads(resp.body))
 
     def __init__(
         self,
