@@ -30,12 +30,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 from runplz import monitor
 from runplz.backends import docker
 from runplz.backends.provisioning import RetryPolicy, retry_budget_spent
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
+
+_T = TypeVar("_T")
 
 __all__ = [
     # --- running one function on a reachable box -------------------------
@@ -926,14 +928,14 @@ def is_ssh_transport_failure(returncode: Optional[int]) -> bool:
 
 
 def retry_on_transport_failure(
-    action: Callable[[], Any],
+    action: Callable[[], _T],
     *,
     label: str,
     policy: RetryPolicy = SSH_PREP_POLICY,
     retriable_exits: tuple = (SSH_TRANSPORT_EXIT,),
     can_retry: Optional[Callable[[], bool]] = None,
     sleep=None,
-):
+) -> _T:
     """Run `action`, retrying it when the *transport* fails.
 
     Only for operations that converge on the same state when repeated.
@@ -1737,11 +1739,11 @@ def prepare_local_nvme_scratch(
 ) -> str:
     """Format/mount any unmounted local NVMe SSD on ``target`` and return the host scratch path."""
     script = _render_nvme_scratch_setup_script()
-    r = retry_on_transport_failure(
+    out = retry_on_transport_failure(
         lambda: ssh_capture(target, f"bash -c {shlex.quote(script)}", ssh_opts=ssh_opts),
         label=f"prepare local NVMe scratch on {target}",
     )
-    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
     scratch_host = lines[-1] if lines else "/tmp/runplz-scratch"
     _record_remote_event(
         target,

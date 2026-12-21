@@ -492,15 +492,23 @@ def test_ssh_common_nvme_scratch_script_syntax_and_dispatch(tmp_path: Path, monk
     chk = subprocess.run(["bash", "-n"], input=nvme_script, text=True, capture_output=True)
     assert chk.returncode == 0, chk.stderr
 
-    # Verify prepare_local_nvme_scratch captures last stdout line.
+    # Verify prepare_local_nvme_scratch consumes ssh_capture's real str return value.
+    monkeypatch.setattr(ssh_common, "_record_remote_event", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        ssh_common.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0, stdout="setup ok\n/mnt/runplz-scratch\n", stderr=""
+        ),
+    )
+    assert ssh_common.prepare_local_nvme_scratch("box-1") == "/mnt/runplz-scratch"
+
+    # Also verify direct ssh_capture patching with a str return.
     monkeypatch.setattr(
         ssh_common,
         "ssh_capture",
-        lambda target, cmd, ssh_opts=None: SimpleNamespace(
-            returncode=0, stdout="/mnt/runplz-scratch\n", stderr=""
-        ),
+        lambda target, cmd, ssh_opts=None: "/mnt/runplz-scratch\n",
     )
-    monkeypatch.setattr(ssh_common, "_record_remote_event", lambda *a, **kw: None)
     assert ssh_common.prepare_local_nvme_scratch("box-1") == "/mnt/runplz-scratch"
 
     # Verify _shell_bootstrap_exports includes RUNPLZ_SCRATCH when passed.
