@@ -169,3 +169,21 @@ Anything written under `os.environ["RUNPLZ_OUT"]` syncs back to `--outputs-dir` 
 ## Advanced submodules
 
 Provider classes, offline transfer planners, verified HTTPS mirror caches, and cluster filesystem routing live in dedicated submodules (`runplz.storage.object_store`, `runplz.storage.planning`, `runplz.storage.https`, `runplz.storage.cluster`, `runplz.storage.publication`, `runplz.storage.collection`, `runplz.storage.volumes`).
+
+### Composite upload retention
+
+When `RUNPLZ_GCS_COMPOSITE_PARTS` is set to 2–32, call
+`fn.plan("gcp", preflight=True)` or use `runplz plan gcp ... --preflight`
+before staging large files. The function environment overrides the submitter
+setting. Regular planning stays offline. Metadata preflight reads the
+destination bucket's soft-delete policy once per bucket and storage profile
+using the profile credentials. A `gcs_soft_delete:<bucket>` warning in
+`checks` means temporary parts could remain billable after deletion. It does
+not block the job. Set the part count to zero or choose a scratch bucket
+with a reviewed retention policy. Preflight never changes bucket policy.
+
+`inventory.bucket_location(scope, bucket)["soft_delete_retention_seconds"]`
+exposes the same policy on scoped GCS reads. Zero means explicitly disabled.
+Missing, unreadable or malformed policies yield `None` and trigger the
+advisory during composite upload preflight. See Google's
+[bucket metadata reference](https://docs.cloud.google.com/storage/docs/json_api/v1/buckets).

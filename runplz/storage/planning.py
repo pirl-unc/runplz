@@ -32,6 +32,7 @@ __all__ = [
 ]
 
 import json
+import os
 import shutil
 import uuid
 from dataclasses import dataclass, replace
@@ -196,7 +197,7 @@ class PreflightCheck:
 
     name: str
     context: str  # "submitter" | "worker" | "store"
-    status: str  # "passed" | "failed" | "pending_worker" | "skipped"
+    status: str  # "passed" | "failed" | "warning" | "pending_worker" | "skipped"
     detail: str
     remedy: Optional[str] = None
 
@@ -853,6 +854,53 @@ def plan_transfers(
     )
 
 
+def _composite_checks(transfers, context, parts):
+    """Check the actual upload destination once per bucket and credential profile."""
+    from runplz.storage.object_store import GCSProvider
+
+    if parts is None:
+        parts = os.environ.get("RUNPLZ_GCS_COMPOSITE_PARTS", "0")
+    seen = set()
+    for transfer in transfers:
+        if transfer.blocked or transfer.strategy not in ("publish", "relay"):
+            continue
+        if transfer.destination_uri:
+            ref = _parse_planned_ref(transfer.destination_uri, transfer.destination_profile)
+        else:
+            ref = _parse_planned_ref(transfer.source_uri, transfer.source_profile)
+        if ref is None or ref.scheme != "gs":
+            continue
+        try:
+            count = int(parts)
+        except ValueError as exc:
+            raise StorageConfigError("Invalid GCS component count") from exc
+        if count <= 1:
+            return
+        bucket = ref.location.lstrip("/").partition("/")[0]
+        key = (bucket, ref.profile)
+        if key in seen:
+            continue
+        seen.add(key)
+        seconds = None
+        try:
+            provider, profile = resolve_provider(ref)
+            if isinstance(provider, GCSProvider):
+                seconds = provider.soft_delete_seconds(ref, profile=profile)
+        except (StorageError, OSError, ValueError):
+            # Object write credentials may not include storage.buckets.get.
+            pass
+        if seconds != 0:
+            retention = "unknown" if seconds is None else f"{seconds} seconds"
+            yield PreflightCheck(
+                name=f"gcs_soft_delete:{bucket}",
+                context=context,
+                status="warning",
+                detail=f"Soft-delete retention for gs://{bucket} is {retention}. "
+                "Deleted composite upload parts may continue to incur storage charges.",
+                remedy="Set RUNPLZ_GCS_COMPOSITE_PARTS=0 or choose a bucket without soft delete.",
+            )
+
+
 def preflight_plan(
     plan: TransferPlan,
     *,
@@ -860,6 +908,7 @@ def preflight_plan(
     local_dir: Optional[Path] = None,
     check_tools: bool = True,
     check_metadata: bool = True,
+    composite_parts: Optional[Union[str, int]] = None,
     write_probe: bool = False,
     expected_versions: Optional[dict[str, str]] = None,
 ) -> TransferPlan:
@@ -903,6 +952,7 @@ def preflight_plan(
 
     # 2. Metadata / version / worker-only distinction / opt-in disposable write probes
     if check_metadata:
+        checks.extend(_composite_checks(updated_transfers, context, composite_parts))
         for idx, t in enumerate(updated_transfers):
             if t.blocked:
                 continue
