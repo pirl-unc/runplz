@@ -539,3 +539,22 @@ Format and lint passed. All 2,479 tests passed with six skips and 95.63% coverag
 ### Review
 
 Format, lint and 2,493 tests passed with six skips and 95.65% coverage. The tests use fake bucket responses, including denied access, and check that ordinary planning does not request metadata.
+
+## CPU workload estimates and regional price cards (#333, #334)
+
+- [x] Add a canonical CPU target using logical CPU count and architecture,
+  keeping machine and backend in the history key. Classify actual CPU-only
+  calls during dispatch. Reject mismatched or incomplete worker evidence and
+  preserve all invocation, retry and freshness gates for every target.
+- [x] Match only known CPU VM shapes when planning. Include explicit EC2 C7i
+  VM sizes without changing automatic selection. Unknown shapes stay unpriced
+  or unmeasured where inputs are missing.
+- [x] Expand the dated GCE rate table for us-central1, Hyperdisk, C3 local SSD
+  totals and A3. Use supported provisioning models, keep Spot rates unknown
+  and document variable rates and site overrides.
+- [x] Test worker-to-plan round trips, isolation, explicit durations, total costs
+  and unsupported combinations. Verify format, lint, tests and wheel packaging.
+
+### Review
+
+Format, lint and 2,498 tests passed with six skips and 95.64% coverage. Simulated dispatch verified exact CPU history and allocation estimates. The DWS table is a variable reference, with an eight-GPU price different from Google's accelerator table. No Spot price or capacity was inferred.

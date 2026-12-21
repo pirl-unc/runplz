@@ -1691,7 +1691,12 @@ class App:
             metrics = read_run_metrics(resolved_out) or {} if not detached and not dry_run else {}
             execution = invocation.finish(detached, run_exc, metrics)
             if function.workload is not None and not dry_run and not detached:
-                count = function.accelerator.count if function.accelerator else function.min_gpus
+                # Accelerator requirements have already been compiled to concrete placements.
+                count = (
+                    function.accelerator.count
+                    if function.accelerator
+                    else (function.min_gpus if function.gpu or function.min_gpu_memory else 0)
+                )
                 execution["performance_sample"] = performance.observe(
                     function.workload, execution, metrics, expected_count=count
                 )

@@ -17,7 +17,7 @@ from runplz import hardware
 from runplz.accelerators import Device
 from runplz.monitor import label
 
-__all__ = ["Workload", "record", "compare", "estimate", "observe"]
+__all__ = ["Workload", "cpu_target", "record", "compare", "estimate", "observe"]
 
 _WINDOW = 30 * 86400
 _MIN_SAMPLES = 3
@@ -58,10 +58,35 @@ def _group(workload):
     return json.dumps([workload.key, workload.unit, workload.units])
 
 
+def cpu_target(logical_cpus: int, architecture: str) -> Device:
+    """Describe one CPU worker by the actual logical CPU count and ISA."""
+    if not isinstance(architecture, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", architecture
+    ):
+        raise ValueError("A CPU target needs an architecture")
+    arch = architecture.lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    return Device(arch, "cpu", count=logical_cpus, kind="cpu")
+
+
 def _target(device, backend, machine):
     name = device.model or device.name
     if not label(backend) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 +()._:\[\]-]{0,95}", name):
         raise ValueError("Expected a model and backend identifier")
+    if device.kind == "cpu" or device.runtime == "cpu":
+        if device.kind != device.runtime or not label(machine):
+            raise ValueError("CPU history requires a machine, CPU kind and CPU runtime")
+        arch = cpu_target(device.count, name).name
+        return dict(
+            backend=backend,
+            machine=machine,
+            model=arch,
+            kind="cpu",
+            runtime="cpu",
+            count=device.count,
+            logical_cpus=device.count,
+            architecture=arch,
+        )
     return dict(
         backend=backend,
         machine=label(machine),
@@ -193,26 +218,37 @@ def observe(workload: Workload, execution, metrics, *, expected_count=None) -> s
     try:
         report = metrics.get("hardware", {})
         found = hardware.devices(report)
-        if (
-            len(found) != 1
-            or report["probes"].get(found[0].runtime) != "observed"
-            or "partial" in report["probes"].values()
-        ):
-            return "ambiguous"
-        device = found[0]
-        if device.model is not None:
-            return "ambiguous"
-        if any(
-            count is not None and count != device.count
-            for count in (expected_count, execution.get("gpu_count"))
-        ):
-            return "mismatch"
-        if execution.get("gpu") and execution["gpu"] != device.name:
-            return "mismatch"
         backend = execution["backend"]
-        machine = execution.get("machine") if backend in ("aws", "gcp") else None
-        if backend in ("aws", "gcp") and not (machine and execution.get("gpu")):
-            return "ambiguous"
+        machine = execution.get("machine")
+        if not found and not execution.get("gpu") and expected_count in (None, 0):
+            if not machine or execution.get("gpu_count") not in (None, 0):
+                return "ambiguous"
+            device = cpu_target(report["logical_cpus"], report["architecture"])
+            if execution.get("vcpus") not in (None, device.count):
+                return "mismatch"
+        else:
+            if expected_count == 0:
+                return "ambiguous"
+            if backend not in ("aws", "gcp"):
+                machine = None
+            if (
+                len(found) != 1
+                or report["probes"].get(found[0].runtime) != "observed"
+                or "partial" in report["probes"].values()
+            ):
+                return "ambiguous"
+            device = found[0]
+            if device.model is not None:
+                return "ambiguous"
+            if any(
+                count is not None and count != device.count
+                for count in (expected_count, execution.get("gpu_count"))
+            ):
+                return "mismatch"
+            if execution.get("gpu") and execution["gpu"] != device.name:
+                return "mismatch"
+            if backend in ("aws", "gcp") and not (machine and execution.get("gpu")):
+                return "ambiguous"
         added = record(
             workload,
             device,

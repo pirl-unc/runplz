@@ -61,7 +61,7 @@ def test_a3_and_g4(count):
     g4 = fn.plan("gcp")["candidates"][0]
     assert g4["gpu"] == "G4" and g4["gpu_memory_gb"] == 96
     assert g4["estimate"]["hourly_usd"]["machine"] == pytest.approx(4.5 * count, abs=0.002)
-    assert g4["estimate"]["hourly_usd"]["boot"] is None
+    assert g4["estimate"]["hourly_usd"]["boot"] == pytest.approx(0.0109589)
     argv = gcp.build_create_command(
         fn.app.gcp_config, fn, name="test", machine_type=g4["machine"], accelerator=None
     )
