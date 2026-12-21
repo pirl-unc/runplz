@@ -725,6 +725,67 @@ performed. Source staging still uses rsync. Only the existing auto-deleted
 boot disk is needed. Set its size and type to price it. Account separately
 for image storage, image creation and any applicable cross-region costs.
 
+### Bake a native GCE image
+
+`readiness.bake_native_environment` is an explicit, billable Python API.
+The builder runs in the specified project, zone and network and honors IAP.
+Supply a base family and project or a verified native base. The default VM
+is `n2-standard-2` unless you pin a machine type. Use an attached configuration
+without Flex-start. Any readiness requirements on the base must already pass.
+Choose a new image name and a trusted setup script. Make sure the guest can
+install the exact software you need. Do not write credentials to the disk.
+
+```python
+from dataclasses import replace
+from pathlib import Path
+from runplz import GcpConfig, readiness
+
+base = GcpConfig(
+    project="example", zone="us-east1-b", boot_disk_gb=50,
+    image_project="ubuntu-os-cloud", image_family="ubuntu-2204-lts",
+    machine_type="n2-standard-4", no_address=True, subnet="private",
+)
+baked = readiness.bake_native_environment(
+    base, image="worker-v3", lifetime_seconds=3600,
+    setup=Path("setup.sh").read_text(),
+    python="/opt/worker/bin/python", imports=("numpy",),
+)
+Path("worker-v3.json").write_text(baked.to_json())
+worker = replace(
+    base, image_project=baked.image_project, use_docker=False,
+    native_environment=baked.native_environment, on_finish="delete",
+)
+```
+
+Setup runs as the SSH user with Bash error checking. Use noninteractive
+commands, `sudo` as needed, and install rsync, runplz and all declared modules.
+Script content goes over SSH stdin. The helper suppresses remote output
+and reports the failing stage. Python runs in isolated mode for validation.
+The output image belongs to the builder project. Keep it until all workers
+are retired. The helper never overwrites or deletes an image. After an
+interrupted capture, inspect the named image before trying again.
+
+Pass an optional `profile=readiness.Profile(...)` for the resulting worker.
+Provide `metadata_check=` and `return_path_check=` Bash scripts exactly when
+required by that profile. Each must exit zero only after verifying its
+respective requirement from the builder. HTTPS profiles require runplz
+5.21 or later on the builder for the endpoint probe. Assign the same profile
+and `baked.readiness_receipt` to the worker config. The timestamp precedes capture. Check freshness with
+`readiness.assess(worker)` and re-probe on a representative worker as needed.
+The receipt records builder-site checks and cannot prove a later boot succeeded.
+
+The temporary VM has a DELETE deadline and an auto-deleting boot disk.
+The helper [stops the VM for capture](https://docs.cloud.google.com/compute/docs/images/create-custom)
+and verifies the [source disk ID](https://docs.cloud.google.com/compute/docs/reference/rest/v1/images).
+It checks both VM and disk deletion on success and failure.
+[GCE clears the deadline when stopped](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime).
+If the driver is killed or access is lost, a stopped VM or disk can remain
+billable. After the driver exits, inspect the pending JSON record under
+`$XDG_STATE_HOME/runplz/builders/` (default `~/.local/state/runplz/builders/`).
+Call `readiness.cleanup_native_builder(launch_id)` with its filename stem
+from the original account. Recovery refuses changed identities. If it
+cannot verify ownership, inspect the named resources in GCE.
+
 ## Observe running work
 
 Enable `env={"RUNPLZ_TELEMETRY": "1"}` on a function. The worker can emit

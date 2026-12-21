@@ -14,7 +14,19 @@ import time
 from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit
 
-__all__ = ["Endpoint", "Profile", "Receipt", "NativeEnvironment", "probe", "assess", "scope_key"]
+__all__ = [
+    "Endpoint",
+    "Profile",
+    "Receipt",
+    "NativeEnvironment",
+    "probe",
+    "probe_endpoint",
+    "assess",
+    "scope_key",
+    "BakedEnvironment",
+    "bake_native_environment",
+    "cleanup_native_builder",
+]
 
 
 @dataclass(frozen=True)
@@ -124,8 +136,12 @@ def scope_key(cfg, *, image_family=None):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def _endpoint(endpoint, timeout):
+def probe_endpoint(endpoint: Endpoint, timeout: float = 5):
+    """Test one HTTPS endpoint from the current host without following redirects."""
+    if not isinstance(endpoint, Endpoint) or not 0 < timeout <= 60:
+        raise ValueError("Expected an Endpoint and a bounded timeout")
     parts = urlsplit(endpoint.url)
+    assert parts.hostname is not None  # Validated by Endpoint.
     stage = "dns"
     result = {}
     try:
@@ -157,7 +173,7 @@ def probe(cfg, *, image_family=None, metadata=None, return_path=None, timeout=5)
     stamp = time.time()
     results = {}
     for index, endpoint in enumerate(cfg.readiness.endpoints):
-        results.update({f"{index}.{k}": v for k, v in _endpoint(endpoint, timeout).items()})
+        results.update({f"{index}.{k}": v for k, v in probe_endpoint(endpoint, timeout).items()})
     for key, check in (("metadata", metadata), ("return_path", return_path)):
         if getattr(cfg.readiness, key) and check:
             try:
@@ -199,3 +215,56 @@ def assess(cfg, *, image_family=None, now=None):
         missing=missing,
         failed=failed,
     )
+
+
+@dataclass(frozen=True)
+class BakedEnvironment:
+    """The image project, verified image and optional builder-site evidence."""
+
+    image_project: str
+    native_environment: NativeEnvironment
+    readiness_receipt: Receipt | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True)
+
+
+def bake_native_environment(
+    cfg,
+    *,
+    image: str,
+    setup: str,
+    python: str,
+    imports=(),
+    lifetime_seconds: int = 3600,
+    profile: Profile | None = None,
+    metadata_check: str | None = None,
+    return_path_check: str | None = None,
+) -> BakedEnvironment:
+    """Create a billable GCE image from a temporary builder in cfg.project.
+
+    setup and optional check scripts run as the SSH user under bash -euo
+    pipefail. Use trusted scripts and never bake secrets into an image.
+    Checks must exit zero to attest success. The output profile is independent
+    of any preconditions configured for the base image.
+    """
+    from runplz.backends.gcp_bake import bake
+
+    return bake(
+        cfg,
+        image,
+        setup,
+        python,
+        imports,
+        lifetime_seconds,
+        profile,
+        metadata_check,
+        return_path_check,
+    )
+
+
+def cleanup_native_builder(launch_id: str) -> None:
+    """Reconcile a recorded, interrupted bake after its driver has exited."""
+    from runplz.backends.gcp_bake import cleanup
+
+    cleanup(launch_id)

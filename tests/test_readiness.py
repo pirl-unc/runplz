@@ -89,7 +89,7 @@ def test_invalid():
     ):
         with pytest.raises(ValueError):
             build()
-    with patch.object(r, "_endpoint", return_value={}):
+    with patch.object(r, "probe_endpoint", return_value={}):
         assert r.assess(replace(CFG, readiness_receipt=r.probe(CFG)))["status"] == "missing"
 
 
@@ -135,7 +135,7 @@ def test_dispatch(tmp_path, mode, monkeypatch):
 
     with (
         patch.object(gcp, "run_cli", side_effect=cli),
-        patch.object(gcp, "_resolve_private_ssh", return_value=("host", None)),
+        patch.object(gcp, "resolve_private_ssh", return_value=("host", None)),
         patch.object(ssh, "wait_until_ssh_reachable"),
         patch.object(ssh, "prepare_remote_run"),
         patch.object(ssh, "rsync_up"),
