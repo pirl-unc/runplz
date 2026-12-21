@@ -299,6 +299,7 @@ class GcpConfig:
     image_project: str = "deeplearning-platform-release"
     # Boot disk. None → Function.min_disk, else GCP's default.
     boot_disk_gb: Optional[int] = None
+    # Portable tier (balanced/fast), exact provider type, or family default.
     boot_disk_type: Optional[str] = None
     # Existing network / subnet to attach to. None → project default.
     network: Optional[str] = None

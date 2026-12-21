@@ -203,6 +203,7 @@ def _option_values() -> dict:
         AWS_GPUS,
         GCP_CPU_SHAPES,
         GCP_GPUS,
+        GCP_PINNED_CPU,
     )
 
     return {
@@ -213,13 +214,21 @@ def _option_values() -> dict:
                 "--format": {"choices": ["json", "yaml", "text", "csv", "none"]},
             },
             "compute/instances/create": {
-                "--machine-type": {"choices": _machine_names(GCP_CPU_SHAPES, GCP_GPUS)},
+                "--machine-type": {
+                    "choices": _machine_names((*GCP_CPU_SHAPES, *GCP_PINNED_CPU.values()), GCP_GPUS)
+                },
                 "--accelerator": {"accelerator": _accelerator_names(GCP_GPUS)},
                 "--maintenance-policy": {"choices": ["MIGRATE", "TERMINATE"]},
                 "--provisioning-model": {"choices": ["SPOT", "STANDARD"]},
                 "--boot-disk-size": {"int": True, "units": ["GB", "MB", "TB", "GiB", "TiB"]},
                 "--boot-disk-type": {
-                    "choices": ["pd-standard", "pd-balanced", "pd-ssd", "pd-extreme"]
+                    "choices": [
+                        "pd-standard",
+                        "pd-balanced",
+                        "pd-ssd",
+                        "pd-extreme",
+                        "hyperdisk-balanced",
+                    ]
                 },
                 "--instance-termination-action": {"choices": ["DELETE", "STOP"]},
             },

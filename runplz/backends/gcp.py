@@ -41,6 +41,7 @@ from runplz.backends.provisioning import (
     ALREADY_EXISTS,
     GCP_CPU_SHAPES,
     GCP_GPUS,
+    GCP_PINNED_CPU,
     GCP_RETRY_POLICY,
     GCP_TEARDOWN_POLICY,
     CapacityExhausted,
@@ -225,6 +226,38 @@ def gpu_excluded(cfg, label):
     return False
 
 
+def _boot_disk(machine, requested):
+    # Bootable disk types (data-only types are intentionally excluded).
+    # https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines
+    # https://docs.cloud.google.com/compute/docs/general-purpose-machines
+    pd = ("pd-balanced", "pd-ssd")
+    hyper = ("hyperdisk-balanced",)
+    family = machine.split("-", 1)[0]
+    allowed = {
+        "n1": (*pd, "pd-standard"),
+        "n2": (*pd, "pd-standard", *hyper),
+        "g2": pd,
+        "a2": pd,
+        "a3": hyper if machine.startswith("a3-ultragpu-") else (*pd, *hyper),
+        "c3": (*hyper, *pd),
+        "c4": hyper,
+        "g4": hyper,
+    }.get(family)
+    if not allowed:
+        if requested in ("balanced", "fast"):
+            raise ValueError(f"No portable boot disk mapping for {machine}")
+        return requested
+    if requested is None:
+        return None if family == "n2" else allowed[0]
+    if requested in ("balanced", "fast"):
+        return "pd-ssd" if requested == "fast" and "pd-ssd" in allowed else allowed[0]
+    if requested not in allowed:
+        raise ValueError(
+            f"{machine} cannot boot from {requested}. Choose from {', '.join(allowed)}"
+        )
+    return requested
+
+
 def placement_policy(cfg, machine, accelerator, scratch):
     """Validate a specific GCE choice and return its effective disk and network policy."""
     label = placement_gpu(machine, accelerator)
@@ -247,15 +280,21 @@ def placement_policy(cfg, machine, accelerator, scratch):
         cfg.spot or cfg.flex_start
     ):
         raise ValueError(f"{machine} requires Spot or Flex-start")
-    boot = cfg.boot_disk_type
-    if machine.startswith("g4-"):
-        if label != "G4":
-            raise ValueError("Only full-device G4 shapes are supported")
-        if boot and boot != "hyperdisk-balanced":
-            raise ValueError("G4 requires a hyperdisk-balanced boot disk")
-        boot = "hyperdisk-balanced"
+    boot = _boot_disk(machine, cfg.boot_disk_type)
+    if machine.startswith("g4-") and label != "G4":
+        raise ValueError("Only full-device G4 shapes are supported")
+    fixed_cpu = machine.startswith(("c3-", "c4-"))
     bundled = machine.startswith(("a3-highgpu-", "a2-ultragpu-"))
-    if bundled:
+    if fixed_cpu:
+        shape = GCP_PINNED_CPU.get(machine)
+        if shape is None and "-lssd" in machine:
+            raise ValueError(f"Unknown bundled SSD capacity for {machine}")
+        capacity = shape.bundled_nvme_gb if shape else 0
+        bundled = bool(capacity)
+        count = capacity // 375
+        if scratch and scratch > capacity:
+            raise ValueError(f"{machine} has only {capacity} GiB of fixed scratch")
+    elif bundled:
         count = int(machine.rsplit("-", 1)[1][:-1]) * (2 if machine.startswith("a3-") else 1)
         if scratch and scratch > count * 375:
             raise ValueError(f"{machine} has only {count * 375} GiB of bundled scratch")
@@ -281,7 +320,7 @@ def placement_policy(cfg, machine, accelerator, scratch):
         boot_type=boot or "default",
         local_ssd_gb=count * 375,
         bundled_ssd=bundled,
-        nic_type="GVNIC" if machine.startswith(("a3-", "g4-")) else None,
+        nic_type="GVNIC" if fixed_cpu or machine.startswith(("a3-", "g4-")) else None,
         minimum_driver_major=580 if label == "G4" else None,
         provisioning=cfg.provisioning,
         quota_class="preemptible" if cfg.spot or cfg.flex_start else "standard",
