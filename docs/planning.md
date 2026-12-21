@@ -77,10 +77,11 @@ are outside this estimate.
 
 Omit `--prices` or Python `prices=` for a small USD list-price snapshot
 dated 2026-12-20. The [snapshot](../runplz/prices.py) covers selected A2,
-G2, G4, N2 and C3 Linux on-demand machines in `us-east1` and specified zonal
-disk types. It includes the [machine tables](https://cloud.google.com/products/compute/pricing/general-purpose),
+A3, G2, G4, N2 and C3 Linux on-demand machines in `us-east1` and
+`us-central1`, plus zonal disks including Hyperdisk Balanced capacity. It includes the [machine tables](https://cloud.google.com/products/compute/pricing/general-purpose),
 [accelerator prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
-[regional A2 and G4 prices](https://instances.usage.ai/gcp/compute/region/us-east1),
+[South Carolina](https://instances.usage.ai/gcp/compute/region/us-east1) and
+[Iowa](https://instances.usage.ai/gcp/compute/region/us-central1) machine totals,
 [disk prices](https://cloud.google.com/compute/disks-image-pricing) and
 [one-minute billing minimum](https://cloud.google.com/compute/all-pricing).
 The snapshot assumes the input duration includes all billable setup, idle
@@ -96,6 +97,17 @@ costs are known. No automatic price lookup or currency conversion occurs.
 Pass a current site file for other placements, default boot disks, separate
 accelerators, spot prices, discounts or transfer rates. A supplied file
 replaces the entire snapshot. Verify prices before committing spend.
+
+The C3 local SSD machine total already includes fixed SSDs. A3 High on
+demand is priced for eight GPUs. The [DWS Flex-start table](https://cloud.google.com/products/dws/pricing)
+supplies variable reference rates for 1, 2, 4 and 8 GPUs. These have
+`estimate.reference_only=True` for both regions. Google also lists a
+different eight-GPU Flex-start price on the accelerator pricing page.
+Confirm your site rate and zonal availability. To supply a current rate,
+copy `runplz.prices.list_prices()`, set the matching
+`rates["gcp/us-central1/flex_start"]["machines"]["a3-highgpu-1g"]` in USD
+per hour and pass the full card to `fn.plan(prices=card)`. Add measured
+transfer prices under `transfer_per_gib` for the applicable route classes.
 
 ## Account for transfers
 
@@ -246,6 +258,16 @@ The example only plans. The driver records samples when you actually submit
 jobs. Set `fn.with_options(workload=work)` per batch or pass `workload=None`
 to disable learning. The key and units define the comparison group even
 across functions. Avoid reusing the same key for unrelated jobs.
+
+CPU jobs use a separate history for each backend, machine, logical CPU count
+and architecture. With `workload=work` and no accelerator requirements,
+a CPU-only worker needs a machine identity and its own hardware report.
+The planner recognizes N2, C3, C4, M6i and explicitly pinned
+[C7i](https://aws.amazon.com/ec2/instance-types/c7i/) VMs. A history query
+for a specific machine can use
+`performance.estimate(work, performance.cpu_target(176, "x86_64"), backend="gcp", machine="c3-standard-176-lssd")`.
+Discovered accelerators on a CPU request make the sample ambiguous.
+Unknown architectures and shapes never borrow another machine's timings.
 
 Workers with `accelerator=` or `workload=` include discovery evidence in
 their metrics. An attached, successful first attempt contributes its own
@@ -542,8 +564,8 @@ gVNIC and 750 GB of bundled local SSD per GPU. Whole-device G4
 Hyperdisk Balanced, gVNIC and optional scratch in groups of four
 375 GB disks per GPU. The default image switches to an
 [R580 driver](https://docs.cloud.google.com/compute/docs/gpus/install-drivers-gpu)
-family. Check custom image compatibility yourself. Hyperdisk charges
-require a supplied rate. Exclusions apply before launch and never introduce
+family. Check custom image compatibility yourself. Provisioned Hyperdisk
+IOPS and throughput beyond the baseline need separate pricing. Exclusions apply before launch and never introduce
 a different region or purchasing model.
 
 ## Sample an approved site

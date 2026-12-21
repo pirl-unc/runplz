@@ -23,7 +23,7 @@ def hardware(backend, machine, accelerator):
     gpu = gcp.placement_gpu(machine, accelerator) if backend == "gcp" else None
     count = int(accelerator.rsplit("=", 1)[1]) if accelerator else None
     shape = next((item for item in cpu if item.name == machine), None)
-    pinned = prov.GCP_PINNED_CPU.get(machine) if backend == "gcp" else None
+    pinned = (prov.GCP_PINNED_CPU if backend == "gcp" else prov.AWS_PINNED_CPU).get(machine)
     shape = pinned or shape
     for label, entry in table.items():
         if entry.attached and label != gpu:
@@ -47,7 +47,10 @@ def hardware(backend, machine, accelerator):
         gpu_bundled=bool(gpu and not accelerator),
         gpu_memory_gb=table[gpu].vram_gb if gpu in table else None,
     )
-    if pinned:
+    if shape and not gpu and not count:
+        # The current CPU catalogs contain only Intel VM shapes.
+        result["architecture"] = "x86_64"
+    if pinned and backend == "gcp":
         result["bundled_nvme_gb"] = pinned.bundled_nvme_gb
     return result
 
@@ -189,6 +192,7 @@ def _estimate(candidate, transfers, prices, duration):
         currency="USD",
         as_of=prices.get("as_of"),
         rate_key=key,
+        reference_only=rates.get("reference_only", False),
         hourly_usd=hourly,
         duration_seconds=duration,
         startup_seconds=startup,
@@ -293,11 +297,14 @@ def plan_call(
                 performance.estimate(workload, Device(**spec), backend=backend, reports=reports)
                 for spec in devices.values()
             ]
+        cpu_only = not (fn.gpu or fn.min_gpu_memory or fn.accelerator)
         for item in candidates:
             spec = item.get("device")
             if spec and backend == "slurm":
                 device = Device(**{**spec, "count": fn.accelerator.count})
-            elif item.get("gpu") and item.get("gpu_count"):
+            elif cpu_only and item.get("architecture") and item["gpu_count"] == 0:
+                device = performance.cpu_target(item["vcpus"], item["architecture"])
+            elif not cpu_only and item.get("gpu") and item.get("gpu_count"):
                 device = Device(item["gpu"], "cuda", count=item["gpu_count"])
             else:
                 item["performance"] = {"status": "unknown", "reason": "no single known device"}

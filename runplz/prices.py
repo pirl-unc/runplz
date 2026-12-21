@@ -11,11 +11,13 @@ SOURCES = (
     "https://cloud.google.com/compute/disks-image-pricing",
     "https://cloud.google.com/compute/all-pricing",
     "https://instances.usage.ai/gcp/compute/region/us-east1",
+    "https://instances.usage.ai/gcp/compute/region/us-central1",
+    "https://cloud.google.com/products/dws/pricing",
 )
 
-# The regional tables include accelerators on A2 and G2. Separately attached
+# Machine totals include fixed accelerators and bundled scratch. Separately attached
 # GPUs, spot prices and data movement require a site-supplied rate card.
-_US_EAST1 = {
+_ON_DEMAND = {
     "machines": {
         "a2-highgpu-1g": 3.673385,
         "a2-highgpu-2g": 7.34677,
@@ -41,8 +43,15 @@ _US_EAST1 = {
         "n2-standard-32": 1.553888,
         "n2-standard-64": 3.107776,
         "c3-standard-176": 8.870752,
+        "c3-standard-176-lssd": 10.186,
+        "a3-highgpu-8g": 88.490000119,
     },
-    "boot_gb": {"pd-ssd": 0.000232877, "pd-balanced": 0.000136986, "pd-standard": 0.000054795},
+    "boot_gb": {
+        "pd-ssd": 0.000232877,
+        "pd-balanced": 0.000136986,
+        "pd-standard": 0.000054795,
+        "hyperdisk-balanced": 0.000109589,
+    },
     "local_ssd_gb": 0.000109589,
     "startup_seconds": 0,
     "minimum_seconds": 60,
@@ -50,9 +59,27 @@ _US_EAST1 = {
 }
 
 
+# Google's standalone DWS Flex-start table. Variable snapshot, not a Spot
+# quote. The 1/2/4 GPU A3 High shapes cannot run on demand.
+_FLEX = {
+    **_ON_DEMAND,
+    "machines": {
+        "a3-highgpu-1g": 5.73,
+        "a3-highgpu-2g": 11.46,
+        "a3-highgpu-4g": 22.92,
+        "a3-highgpu-8g": 45.83,
+    },
+    "reference_only": True,
+}
+
+
 def list_prices():
     """Get a private copy. Duration must include setup, idle and teardown time."""
     return {
         "as_of": AS_OF,
-        "rates": {"gcp/us-east1/on_demand": deepcopy(_US_EAST1)},
+        "rates": {
+            f"gcp/{region}/{model}": deepcopy(table)
+            for region in ("us-east1", "us-central1")
+            for model, table in (("on_demand", _ON_DEMAND), ("flex_start", _FLEX))
+        },
     }

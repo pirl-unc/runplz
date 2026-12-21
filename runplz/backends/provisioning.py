@@ -39,6 +39,7 @@ __all__ = [
     "MachineOffering",
     "GpuShapes",
     "AWS_CPU_SHAPES",
+    "AWS_PINNED_CPU",
     "GCP_CPU_SHAPES",
     "GCP_PINNED_CPU",
     "GCP_GPUS",
@@ -593,6 +594,17 @@ AWS_CPU_SHAPES = tuple(
         ("m6i.32xlarge", 128),
     )
 )
+
+# https://aws.amazon.com/ec2/instance-types/c7i/ (explicit VM pins only)
+AWS_PINNED_CPU = {
+    f"c7i.{size}": _offering(f"c7i.{size}", cores, 2 * cores)
+    for size, cores in (
+        ("large", 2),
+        ("xlarge", 4),
+        *((f"{n}xlarge", 4 * n) for n in (2, 4, 8, 12, 16, 24, 48)),
+    )
+}
+
 
 GCP_CPU_SHAPES = tuple(
     _offering(f"n2-standard-{vcpus}", vcpus, vcpus * 4)
