@@ -12,6 +12,7 @@ import socket
 import ssl
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 __all__ = [
@@ -240,6 +241,7 @@ def bake_native_environment(
     profile: Profile | None = None,
     metadata_check: str | None = None,
     return_path_check: str | None = None,
+    log_path: Path | str | None = None,
 ) -> BakedEnvironment:
     """Create a billable GCE image from a temporary builder in cfg.project.
 
@@ -247,6 +249,10 @@ def bake_native_environment(
     pipefail. Use trusted scripts and never bake secrets into an image.
     Checks must exit zero to attest success. The output profile is independent
     of any preconditions configured for the base image.
+
+    A failed SSH stage includes a bounded tail of its combined output. Set
+    log_path to a new local file for the full output of every SSH stage.
+    Avoid printing credentials in setup or checks.
     """
     from runplz.backends.gcp_bake import bake
 
@@ -260,6 +266,7 @@ def bake_native_environment(
         profile,
         metadata_check,
         return_path_check,
+        log_path=log_path,
     )
 
 

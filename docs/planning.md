@@ -759,8 +759,16 @@ worker = replace(
 
 Setup runs as the SSH user with Bash error checking. Use noninteractive
 commands, `sudo` as needed, and install rsync, runplz and all declared modules.
-Script content goes over SSH stdin. The helper suppresses remote output
-and reports the failing stage. Python runs in isolated mode for validation.
+Script content goes over SSH stdin. Python runs in isolated mode for validation.
+
+If an SSH stage fails, the error reports its name, exit code or timeout and
+up to 60 lines from the last 16 KiB of combined stdout and stderr. To save
+the full output from all SSH stages as they run, pass
+`log_path=Path("worker-v3.log")`. Use a new file in an existing directory.
+The helper creates it locally with mode 0600 before launching the VM.
+Keep credentials out of output and shell tracing. Treat exception text and
+logs as sensitive. Successful stages stay quiet on the console.
+
 The output image belongs to the builder project. Keep it until all workers
 are retired. The helper never overwrites or deletes an image. After an
 interrupted capture, inspect the named image before trying again.

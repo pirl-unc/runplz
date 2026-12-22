@@ -6,8 +6,10 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -125,21 +127,76 @@ def cleanup(token):
     path.unlink(missing_ok=True)
 
 
-def _script(connection, script, timeout, label):
-    target, opts = connection
-    # Keep scripts off the command line, out of the image filesystem and out of logs.
-    cmd = ["ssh", *ssh_cmd_opts(opts), "-o", "BatchMode=yes", target, "bash -euo pipefail -s"]
+_TAIL_BYTES = 16 * 1024
+_TAIL_LINES = 60
+
+
+@contextmanager
+def _capture(tail, log):
+    """Drain output while subprocess.run sends stdin and enforces the timeout."""
+    io_error = None
+    stopped = threading.Event()
+
+    def drain(reader):
+        nonlocal io_error
+        try:
+            with reader:
+                # Bound bytes before lines. A progress line can be arbitrarily long.
+                while chunk := reader.read1(_TAIL_BYTES):
+                    if stopped.is_set():
+                        return
+                    tail.extend(chunk)
+                    del tail[:-_TAIL_BYTES]
+                    if log is not None:
+                        log.write(chunk)
+                        log.flush()
+        except OSError as exc:
+            io_error = exc
+
+    read, write = os.pipe()
+    stream = threading.Thread(target=drain, args=(os.fdopen(read, "rb"),), daemon=True)
     try:
-        subprocess.run(
-            cmd,
-            input=script.encode(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise ProvisioningError(f"Builder {label} failed or timed out") from None
+        with os.fdopen(write, "wb") as writer:
+            stream.start()
+            yield writer
+    finally:
+        # An orphaned SSH proxy can hold a copy of stderr after a timeout.
+        if stream.ident is not None:
+            stream.join(timeout=2)
+            stopped.set()
+    if stream.is_alive():
+        raise OSError("Builder output did not close")
+    if io_error:
+        raise io_error
+
+
+def _script(connection, script, timeout, label, log=None):
+    target, opts = connection
+    # Only the command's output is captured. Pass scripts over stdin as before.
+    cmd = ["ssh", *ssh_cmd_opts(opts), "-o", "BatchMode=yes", target, "bash -euo pipefail -s"]
+    tail = bytearray()
+    try:
+        with _capture(tail, log) as writer:
+            subprocess.run(
+                cmd,
+                input=script.encode(),
+                stdout=writer,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=timeout,
+            )
+        return
+    except subprocess.CalledProcessError as exc:
+        reason = f"failed with exit code {exc.returncode}"
+    except subprocess.TimeoutExpired:
+        reason = f"timed out after {timeout}s"
+    except OSError as exc:
+        reason = f"I/O failed ({exc})"
+    except subprocess.SubprocessError:
+        reason = "could not run SSH"
+    lines = tail.decode("utf-8", errors="replace").splitlines()[-_TAIL_LINES:]
+    detail = "\n" + "\n".join(lines) if lines else ""
+    raise ProvisioningError(f"Builder {label} {reason}{detail}") from None
 
 
 def _checks(profile, python, checks, execute):
@@ -169,7 +226,18 @@ PY
     return tuple(result)
 
 
-def bake(cfg, image, setup, python, imports, lifetime, profile, metadata_check, return_path_check):
+def bake(
+    cfg,
+    image,
+    setup,
+    python,
+    imports,
+    lifetime,
+    profile,
+    metadata_check,
+    return_path_check,
+    log_path=None,
+):
     if not isinstance(cfg, GcpConfig) or cfg.dry_run or cfg.detach or cfg.flex_start:
         raise ValueError("Baking requires a live, attached GCE configuration without Flex-start")
     if (
@@ -227,8 +295,19 @@ def bake(cfg, image, setup, python, imports, lifetime, profile, metadata_check, 
 
     # A stopped VM loses its provider termination timestamp. Retain the
     # ownership record until the VM and disk have both been observed absent.
-    atomic_write_json(_journal(token), meta)
-    try:
+    with ExitStack() as stack:
+        log = None
+        if log_path is not None:
+            # Never overwrite an existing log or follow a symlink to another file.
+            log = stack.enter_context(
+                open(
+                    Path(log_path).expanduser(),
+                    "xb",
+                    opener=lambda p, flags: os.open(p, flags, 0o600),
+                )
+            )
+        atomic_write_json(_journal(token), meta)
+        stack.callback(cleanup, token)
         gcp.run_cli(create, label="create image builder", timeout=min(900, remaining()))
         disk = _inspect(meta, _resource(meta, "instances", "describe"), expected="RUNNING")
         if (
@@ -241,7 +320,7 @@ def bake(cfg, image, setup, python, imports, lifetime, profile, metadata_check, 
         )
 
         def execute(script, label):
-            _script(connection, script, remaining(), label)
+            _script(connection, script, remaining(), label, log)
 
         execute(setup, "setup")
         execute(
@@ -287,5 +366,3 @@ def bake(cfg, image, setup, python, imports, lifetime, profile, metadata_check, 
             )
             receipt = readiness.Receipt(readiness.scope_key(target), stamp, verified)
         return readiness.BakedEnvironment(cfg.project, native, receipt)
-    finally:
-        cleanup(token)

@@ -643,3 +643,35 @@ no overlapping writes. No live cloud resources were used.
 
 The full run passed after isolating the SSH test in #346. Formatting and
 lint passed, with 2,540 tests passed, 6 skipped and 95.59% coverage.
+
+## GCE builder diagnostics (#348)
+
+### Specification
+
+Make the failing SSH stage actionable without persisting output by default
+or buffering an entire build in memory. Keep sending scripts over SSH stdin.
+The output of a trusted script may be sensitive. Never include its input,
+the log location or the output in the baked environment or recovery journal.
+
+- [x] Reproduce missing diagnostics and verify CLI isolation with a local
+  subprocess. Check exit code, stage, timeout, invalid bytes, mixed streams,
+  a long line and a large volume of output.
+- [x] Drain merged stdout and stderr as the subprocess runs. Keep at most
+  16 KiB and the last 60 lines for an error. Keep successful calls quiet.
+  Preserve the caller's budget, interrupted-build recovery and VM cleanup.
+- [x] Add optional log_path to readiness.bake_native_environment. Create it
+  privately before allocating a builder and refuse to overwrite a file.
+  Stream all SSH stages to that file. Test full output, failure and cleanup.
+- [x] Document privacy and usage, bump to 5.22.0, run format, lint and full
+  tests. Prepare a release PR with isolated wheel checks.
+
+Follow with #349 in its own release. Validate preemptible scratch quota and
+the GCE driver requirement across plans and launches, preserving image pins.
+
+### Review
+
+On 5.21.2 both a timeout and an exit with code 23 returned a generic
+message. Guarded local SSH subprocesses now preserve both diagnostics.
+All 28 builder tests passed, including mixed output, a 1 MiB line, file
+permissions, write failures and cleanup. Formatting and lint passed.
+The full offline run passed 2,547 tests with 6 skipped and 95.57% coverage.

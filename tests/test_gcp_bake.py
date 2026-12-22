@@ -311,3 +311,96 @@ def test_unverified_disk_is_never_deleted(builder):
     with pytest.raises(ProvisioningError):
         readiness.cleanup_native_builder(builder.token)
     assert not any(cmd[2:4] == ["disks", "delete"] for cmd in builder.calls)
+
+
+@pytest.fixture
+def local_ssh(sandbox_bin, monkeypatch, tmp_path):
+    """Run a local child under the normal billing guard, with fake GCE resources."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    b = Builder()
+    monkeypatch.setattr(gcp, "run_cli", b.cli)
+    proxy = sandbox_bin / "gcloud"
+    proxy.write_text("#!/bin/sh\nexit 1\n")
+    proxy.chmod(0o700)
+    ssh = sandbox_bin / "ssh"
+    ssh.write_text("#!/bin/sh\nexec /bin/bash -euo pipefail -s\n")
+    ssh.chmod(0o700)
+    return b
+
+
+def test_setup_failure_tail(local_ssh, capsys):
+    setup = (
+        "# private-setup\n"
+        "echo first\n"
+        "for i in {1..100}; do echo line-$i; done\n"
+        "echo last-stdout\n"
+        "printf 'bad-byte-\\377\\nlast-stderr\\n' >&2\nexit 23"
+    )
+    with pytest.raises(ProvisioningError) as err:
+        bake(setup=setup)
+    message = str(err.value)
+    assert "setup" in message and "exit code 23" in message
+    assert "first" not in message and "line-40\n" not in message
+    assert "line-100\nlast-stdout\nbad-byte-\ufffd\nlast-stderr" in message
+    assert len(message.splitlines()) <= 62
+    assert "private-setup" not in message
+    assert not local_ssh.vm and not local_ssh.disk and not local_ssh.image
+    assert "last-stdout" not in str(capsys.readouterr())
+
+
+def test_log_path_and_giant_line(local_ssh, tmp_path):
+    log = tmp_path / "builder.log"
+    setup = "# private-setup\nprintf 'start\\n%01048576d' 0\nprintf 'failure' >&2\nexit 7"
+    with pytest.raises(ProvisioningError) as err:
+        bake(setup=setup, log_path=log)
+    message = str(err.value)
+    assert "start" not in message and "failure" in message and len(message) < 17000
+    assert log.read_bytes() == b"start\n" + b"0" * 1048576 + b"failure"
+    assert log.stat().st_mode & 0o077 == 0
+    assert not local_ssh.vm
+
+
+def test_all_stages_logged_locally(local_ssh, tmp_path, capsys):
+    log = tmp_path / "build.log"
+    # Stand in for an installed rsync and worker interpreter on the builder.
+    fake = tmp_path / "sandbox-bin" / "rsync"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o700)
+    result = bake(setup="echo stage-one", python="/bin/echo", log_path=log)
+    text = log.read_text()
+    assert text.startswith("stage-one\n") and "import runplz" in text
+    assert "stage-one" not in str(capsys.readouterr()) + result.to_json()
+    assert str(log) not in result.to_json()
+
+
+def test_bad_log_path_precedes_allocation(builder, tmp_path):
+    path = tmp_path / "keep"
+    path.write_text("untouched")
+    with pytest.raises(FileExistsError):
+        bake(log_path=path)
+    assert path.read_text() == "untouched" and not builder.vm
+    assert not any("create" in cmd for cmd in builder.calls)
+
+
+def test_timeout_includes_partial_output(local_ssh):
+    with pytest.raises(ProvisioningError) as err:
+        gcp_bake._script(("test", None), "echo before-timeout >&2\nexec sleep 10", 1, "metadata")
+    assert "metadata timed out" in str(err.value) and "before-timeout" in str(err.value)
+
+
+def test_log_failure_is_reported(local_ssh):
+    def full(data):
+        raise OSError("disk full")
+
+    with pytest.raises(ProvisioningError, match="disk full"):
+        gcp_bake._script(("test", None), "echo ready", 5, "setup", SimpleNamespace(write=full))
+
+
+def test_check_failure_reports_only_its_stage(local_ssh, tmp_path):
+    log = tmp_path / "stages.log"
+    with pytest.raises(ProvisioningError) as err:
+        bake(setup="echo setup-success", python="/bin/false", log_path=log)
+    assert "interpreter and imports failed with exit code" in str(err.value)
+    assert "setup-success" not in str(err.value)
+    assert b"setup-success" in log.read_bytes()
+    assert not local_ssh.vm and not local_ssh.disk
