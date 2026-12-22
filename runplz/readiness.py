@@ -118,7 +118,7 @@ class Receipt:
             raise ValueError("Invalid readiness receipt")
 
 
-def scope_key(cfg, *, image_family=None):
+def scope_key(cfg, *, image_family=None, image_project=None):
     """Bind checks to placement and software without revealing private endpoint names."""
     native = cfg.native_environment
     data = [
@@ -129,7 +129,7 @@ def scope_key(cfg, *, image_family=None):
         cfg.no_address,
         cfg.service_account,
         cfg.scopes,
-        cfg.image_project,
+        image_project or cfg.image_project,
         cfg.use_docker,
         asdict(native) if native else image_family or cfg.image_family,
         asdict(cfg.readiness),
@@ -167,7 +167,9 @@ def probe_endpoint(endpoint: Endpoint, timeout: float = 5):
     return result
 
 
-def probe(cfg, *, image_family=None, metadata=None, return_path=None, timeout=5):
+def probe(
+    cfg, *, image_family=None, image_project=None, metadata=None, return_path=None, timeout=5
+):
     """Run explicitly on a representative worker. Optional callbacks return booleans."""
     if not cfg.readiness or not 0 < timeout <= 60:
         raise ValueError("Configure readiness and a bounded timeout")
@@ -181,10 +183,14 @@ def probe(cfg, *, image_family=None, metadata=None, return_path=None, timeout=5)
                 results[key] = check() is True
             except Exception:
                 results[key] = False
-    return Receipt(scope_key(cfg, image_family=image_family), stamp, tuple(results.items()))
+    return Receipt(
+        scope_key(cfg, image_family=image_family, image_project=image_project),
+        stamp,
+        tuple(results.items()),
+    )
 
 
-def assess(cfg, *, image_family=None, now=None):
+def assess(cfg, *, image_family=None, image_project=None, now=None):
     """Evaluate only the required checks. Unknowns and stale observations never pass."""
     spec = cfg.readiness
     if spec is None:
@@ -199,7 +205,7 @@ def assess(cfg, *, image_family=None, now=None):
     checks = dict(receipt.checks) if receipt else {}
     failed = [k for k in expected if checks.get(k) is False]
     missing = [k for k in expected if k not in checks]
-    scope = scope_key(cfg, image_family=image_family)
+    scope = scope_key(cfg, image_family=image_family, image_project=image_project)
     if receipt is None:
         status = "missing"
     elif receipt.scope != scope:

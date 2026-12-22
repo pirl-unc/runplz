@@ -357,12 +357,18 @@ class GcpConfig:
     native_environment: Optional[NativeEnvironment] = None
     readiness: Optional[Profile] = None
     readiness_receipt: Optional[Receipt] = None
+    # Optional NVIDIA driver branch floor for every GPU placement.
+    minimum_driver_major: Optional[int] = None
 
     @property
     def provisioning(self):
         return "flex_start" if self.flex_start else ("spot" if self.spot else "on_demand")
 
     def __post_init__(self):
+        if self.minimum_driver_major is not None and (
+            type(self.minimum_driver_major) is not int or self.minimum_driver_major <= 0
+        ):
+            raise ValueError("GcpConfig.minimum_driver_major must be a positive integer")
         if self.native_environment is not None and (
             not isinstance(self.native_environment, NativeEnvironment)
             or self.use_docker

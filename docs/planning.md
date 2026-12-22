@@ -164,6 +164,20 @@ from a trusted snapshot when absent from the regional API. Google documents
 [allocation and local SSD quotas](https://docs.cloud.google.com/compute/resource-usage)
 and [regional quota records](https://docs.cloud.google.com/compute/docs/reference/rest/v1/regions).
 
+For Spot and Flex-start with attached Local SSD, include the regional
+`PREEMPTIBLE_LOCAL_SSD_GB` limit and usage as well as the family entry.
+The request uses the rounded disk capacity. Pending claims in the same
+project and region count across machine families. Bundled disks skip both
+checks. Google documents [when separate preemptible quotas apply](https://docs.cloud.google.com/compute/resource-usage#preemptible_quota).
+If the preemptible metric is absent, runplz conservatively reports unknown
+headroom for that check.
+
+A successful Compute Engine regional lookup can omit G4 GPU, Hyperdisk
+Balanced or per-family Local SSD metrics. Their missing checks carry
+`source="cloud_quotas_unobserved"`. A failed regional read does not set
+this marker. Supply a fresh snapshot with measured limits and usage for
+strict admission. Missing observations never authorize a reservation.
+
 The application decides whether to queue or launch. The plan's `ok` describes
 configuration and transfer policy. Inspect quota separately for **each**
 candidate. To enforce a reservation, pin the chosen shape and zone or account
@@ -568,6 +582,32 @@ family. Check custom image compatibility yourself. Provisioned Hyperdisk
 IOPS and throughput beyond the baseline need separate pricing. Exclusions apply before launch and never introduce
 a different region or purchasing model.
 
+### Require an NVIDIA driver branch
+
+For a workload tested with NVIDIA driver branch 595, use
+`GcpConfig(project="example", zone="us-east1-b", minimum_driver_major=595)`.
+On the default GPU image configuration this selects
+`ubuntu-accelerator-2404-amd64-with-nvidia-595` from
+`ubuntu-os-accelerator-images` across GPU fallbacks. The plan includes
+the effective `image_project`, `image_family` and `minimum_driver_major`.
+CPU placements keep their image. For a CPU builder targeting that GPU
+environment, specify the image project and family explicitly.
+
+Automatic selection supports floors up to 580 on the R580 family and up
+to 595 on the R595 family. Higher requirements need a compatible custom or
+native image. G4 retains its 580 minimum. Explicit pins are preserved and
+known incompatible driver branches on provider images fail during planning.
+When a minimum is set, runplz checks every driver version reported by
+`nvidia-smi` after SSH connects, before warming or staging work. Missing
+or unreadable versions stop the launch. Without the option, existing
+defaults and launch probes are unchanged.
+
+Choose the minimum for the application and verify the image includes the
+runtime it uses, including NVIDIA Container Toolkit for Docker GPU jobs.
+The driver branch alone cannot guarantee CUDA feature compatibility.
+Consult [NVIDIA's CUDA 13.3.1 release notes](https://docs.nvidia.com/cuda/archive/13.3.1/cuda-toolkit-release-notes/)
+and [minor version compatibility guidance](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
+
 ## Sample an approved site
 
 ```python
@@ -707,7 +747,8 @@ print(readiness.assess(checked))
 Use the checked configuration on the app. A plan reports missing, failed,
 mismatched or stale evidence without a network call. Dispatch checks again
 before each placement. Only a ready receipt passes. For a different effective
-image family, pass the candidate's `image_family` to `probe`. Configuration
+image, pass the candidate's `image_project` and `image_family` to `probe`
+and to standalone `assess` calls. Configuration
 fingerprints bind the network, region, identity, image, checks and software
 version. They cannot authenticate who produced a receipt. Use trustworthy
 callbacks with their own timeouts and update the software version for changes

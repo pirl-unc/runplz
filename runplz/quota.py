@@ -83,6 +83,16 @@ def snapshot(candidate, *, scope=None, alternatives=()):
     return result
 
 
+def _cloud_quota_metric(metric):
+    # These dimensions can be absent even on a successful regional read.
+    return metric.startswith("LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY/") or metric in (
+        "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS",
+        "GPU_FAMILY:NVIDIA_RTX_PRO_6000",
+        "HDB_TOTAL_GB",
+        "HDB-TOTAL-GB",
+    )
+
+
 def _requirements(c, data):
     if c["provider"] == "aws":
         from runplz.planning import hardware
@@ -115,6 +125,9 @@ def _requirements(c, data):
             global_quotas["GPUS_ALL_REGIONS"] = c["gpu_count"]
     if c["local_ssd_gb"] and not c.get("bundled_ssd"):
         regional[f"LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY/{machine}"] = c["local_ssd_gb"]
+        if spot:
+            # One preemptible pool spans all machine families in the region.
+            regional["PREEMPTIBLE_LOCAL_SSD_GB"] = c["local_ssd_gb"]
     disk = {
         "hyperdisk-balanced": "HDB-TOTAL-GB"
         if "HDB-TOTAL-GB" in (data.get("regional_quotas") or {})
@@ -176,6 +189,14 @@ def assess(candidate, data, *, pending=(), max_age=300, now=None):
             headroom = None
             evidence = {}
             fresh = True
+            if (
+                candidate["provider"] == "gcp"
+                and scope == "regional_quotas"
+                and isinstance(rows, dict)
+                and metric not in rows
+                and _cloud_quota_metric(metric)
+            ):
+                evidence["source"] = "cloud_quotas_unobserved"
             if candidate["provider"] == "aws":
                 observed = entry.get("usage_observed_at")
                 fresh = observed is not None and _valid(observed) and 0 <= now - observed <= max_age
