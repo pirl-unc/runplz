@@ -130,7 +130,8 @@ share the lock. Runplz dry runs do not contact Google Cloud.
 | `machine_type`, `accelerator` | derived | Override shape table |
 | `capacity_wait_seconds` | `0` | Optional deadline in seconds for retrying confirmed stockouts |
 | `fallback_zones` | `()` | Additional distinct zones in the same region, in preference order |
-| `image_family`, `image_project` | Deep Learning VM | Ships NVIDIA drivers + Docker |
+| `image_family`, `image_project` | Deep Learning VM | May change with GPU and driver requirements |
+| `minimum_driver_major` | None | NVIDIA branch floor for all GPU placements. See [image selection](planning.md#require-an-nvidia-driver-branch). |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
 | `network`, `subnet` | default VPC | Pinned, never created |
 | `no_address` | `False` | Omit the external IP |

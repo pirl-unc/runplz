@@ -4320,6 +4320,7 @@ def run_on_provisioned_vm(
     ssh_ready_wait_seconds: int = 1800,
     refresh_callback: Optional[Callable[[], None]] = None,
     ssh_opts: Optional[SshOptions] = None,
+    verify_worker: Optional[Callable[[str, Optional[SshOptions]], None]] = None,
     classify_termination: Optional[Callable[[], Optional[str]]] = None,
     detach: bool = False,
     post_exit_hook: Optional[str | Callable[[], Optional[str]]] = None,
@@ -4366,6 +4367,8 @@ def run_on_provisioned_vm(
                 max_wait_s=ssh_ready_wait_seconds,
                 refresh_callback=refresh_callback,
             )
+            if verify_worker is not None:
+                verify_worker(target, ssh_opts)
             try:
                 dispatch_to_target(
                     app=app,

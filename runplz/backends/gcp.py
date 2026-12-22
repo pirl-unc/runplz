@@ -265,6 +265,60 @@ def _boot_disk(machine, requested):
     return requested
 
 
+def _boot_image(cfg, label):
+    """Resolve the effective image pair and GPU driver floor for one placement."""
+    project, family = cfg.image_project, cfg.image_family
+    requested = cfg.minimum_driver_major if label else None
+    floor = max(requested or 0, 580 if label == "G4" else 0) or None
+    if cfg.native_environment:
+        return project, None, floor
+    if not floor:
+        return project, family, None
+
+    if (project, family) == ("deeplearning-platform-release", "common-cu123-py310"):
+        if floor <= 580:
+            family = "common-cu129-ubuntu-2204-nvidia-580"
+        elif floor <= 595:
+            project = "ubuntu-os-accelerator-images"
+            family = "ubuntu-accelerator-2404-amd64-with-nvidia-595"
+        else:
+            raise ValueError(
+                f"No automatic GCE image for NVIDIA driver >= {floor}. "
+                "Supply a compatible image_project and image_family or native_environment."
+            )
+    elif requested and project in ("ubuntu-os-accelerator-images", "deeplearning-platform-release"):
+        pinned = re.search(r"-nvidia-(\d+)$", family)
+        if pinned and int(pinned[1]) < floor:
+            raise ValueError(f"{family} is below the required NVIDIA driver {floor}")
+    return project, family, floor
+
+
+def _verify_driver(target, opts, minimum, *, timeout_s):
+    """Check every reported GPU on the selected worker before staging a job."""
+    from runplz.backends.ssh_common import ssh_cmd_opts
+
+    cmd = [
+        "ssh",
+        *ssh_cmd_opts(opts),
+        "-o",
+        "BatchMode=yes",
+        target,
+        "nvidia-smi --query-gpu=driver_version --format=csv,noheader",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=timeout_s)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ProvisioningError(f"Cannot verify NVIDIA driver >= {minimum} on {target}") from exc
+    versions = [line.strip() for line in result.stdout.splitlines()]
+    if not versions or not all(re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]+)*", v) for v in versions):
+        raise ProvisioningError(f"No valid NVIDIA driver report on {target}, required >= {minimum}")
+    for version in versions:
+        if int(version.partition(".")[0]) < minimum:
+            raise ProvisioningError(
+                f"NVIDIA driver {version} on {target} is below required {minimum}"
+            )
+
+
 def placement_policy(cfg, machine, accelerator, scratch):
     """Validate a specific GCE choice and return its effective disk and network policy."""
     label = placement_gpu(machine, accelerator)
@@ -311,24 +365,19 @@ def placement_policy(cfg, machine, accelerator, scratch):
             raise ValueError(f"{machine} supports at most {count * 375} GiB of scratch")
     else:
         count = local_ssd_count_for(scratch) if scratch else 0
-    image_family = cfg.image_family
-    if (
-        label == "G4"
-        and image_family == "common-cu123-py310"
-        and cfg.image_project == "deeplearning-platform-release"
-    ):
-        image_family = "common-cu129-ubuntu-2204-nvidia-580"
+    image_project, image_family, driver = _boot_image(cfg, label)
     from runplz.readiness import assess
 
     return dict(
-        readiness=assess(cfg, image_family=image_family),
-        image_family=None if cfg.native_environment else image_family,
+        readiness=assess(cfg, image_family=image_family, image_project=image_project),
+        image_project=image_project,
+        image_family=image_family,
         native_image_id=cfg.native_environment.image_id if cfg.native_environment else None,
         boot_type=boot or "default",
         local_ssd_gb=count * 375,
         bundled_ssd=bundled,
         nic_type="GVNIC" if fixed_cpu or machine.startswith(("a3-", "g4-")) else None,
-        minimum_driver_major=580 if label == "G4" else None,
+        minimum_driver_major=driver,
         provisioning=cfg.provisioning,
         quota_class="preemptible" if cfg.spot or cfg.flex_start else "standard",
         request_valid_for_seconds=cfg.flex_start.request_valid_for_seconds
@@ -678,6 +727,8 @@ def _run(
                 cfg, cand_machine, cand_accel, function_local_nvme_gb(function)
             )
             local_ssd = bool(choice["local_ssd_gb"])
+            if cfg.minimum_driver_major is not None:
+                meta["minimum_driver_major"] = choice["minimum_driver_major"]
             meta.update(
                 zone=zone, machine_type=cand_machine, accelerator=cand_accel, local_ssd=local_ssd
             )
@@ -933,6 +984,11 @@ def _run(
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
 
+    def verify_worker(target, opts, timeout_s=60):
+        minimum = meta.get("minimum_driver_major")
+        if minimum is not None:
+            _verify_driver(target, opts, minimum, timeout_s=timeout_s)
+
     if warm_cancel is not None:
         from runplz.backends import ssh_common as ssh
 
@@ -953,6 +1009,8 @@ def _run(
                 max_wait_s=min(budget(), cfg.ssh_ready_wait_seconds),
                 refresh_callback=None if private_ssh else lambda: _config_ssh(cfg, quiet=True),
             )
+            if cfg.minimum_driver_major is not None:
+                verify_worker(target, opts, min(budget(), 60))
             if cfg.native_environment:
                 command = "command -v rsync >/dev/null && " + cfg.native_environment.check_command()
             else:
@@ -1031,6 +1089,7 @@ def _run(
         # only resolves once the instance has an external IP, which lags create.
         # IAP tunnels resolve by instance name directly and need no refresh.
         refresh_callback=None if private_ssh else (lambda: _config_ssh(cfg, quiet=True)),
+        verify_worker=verify_worker if cfg.minimum_driver_major is not None else None,
         classify_termination=classify_termination if cfg.spot else None,
         detach=detached,
         post_exit_hook=post_exit_hook,
@@ -1370,7 +1429,7 @@ def build_create_command(
             if cfg.native_environment
             else ["--image-family=" + policy["image_family"]]
         ),
-        f"--image-project={cfg.image_project}",
+        "--image-project=" + policy["image_project"],
         # runplz labels every box it makes so a leak is greppable in the
         # console and in billing exports.
         "--labels=runplz=1" + (f",runplz-launch={launch_id}" if launch_id else ""),

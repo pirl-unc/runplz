@@ -675,3 +675,45 @@ message. Guarded local SSH subprocesses now preserve both diagnostics.
 All 28 builder tests passed, including mixed output, a 1 MiB line, file
 permissions, write failures and cleanup. Formatting and lint passed.
 The full offline run passed 2,547 tests with 6 skipped and 95.57% coverage.
+
+## GCE scratch quota and NVIDIA driver requirements (#349, #350)
+
+### Specification
+
+Keep placement and dispatch consistent when GCE uses preemptible scratch
+quota and when a caller requires a newer NVIDIA driver. No implicit cloud
+queries or guesses from a container tag. The builder diagnostics release
+precedes this change.
+
+- [x] For attached Local SSD on Spot and Flex-start check regional
+  PREEMPTIBLE_LOCAL_SSD_GB in addition to the existing machine-family check.
+  Account for rounded capacity and outstanding claims across families in
+  the same region. Preserve on-demand, bundled storage and EC2 behavior.
+- [x] Mark unavailable Cloud Quotas metrics on a successful regional
+  inventory read as cloud_quotas_unobserved (#350). Missing measurements
+  remain unknown, zero quota is exhausted and failed reads stay distinct.
+  A quota value alone cannot establish current usage.
+- [x] Add GcpConfig.minimum_driver_major as an opt-in hard floor. Select
+  an appropriate image family and project for default GPU placements,
+  including Ubuntu 24.04 NVIDIA 595. Keep existing defaults without the
+  option and preserve native and custom pins. Reject a known conflict or
+  unsupported automatic choice before creating anything. Match readiness
+  receipts to the effective image and validate actual GPU driver versions
+  on SSH before dispatch and warm-up.
+- [x] Test offline plans, launch commands, probes, mixed placements, driver
+  failures and quota reservations. Document scope, bump to 5.23.0, run
+  format, lint and the full suite before a separate release PR.
+
+### Review
+
+G4-48 and G4-96 Spot and Flex-start requests incorrectly fit a zero
+preemptible SSD quota before this change. All 160 focused tests passed,
+including shared reservations, missing measurements, quota exhaustion,
+image selection, fallback, readiness and driver rejection before staging.
+Three G4-96 dry runs verified eight disks and the R595 image without
+starting subprocesses. Formatting and lint passed. The offline suite passed
+2,569 tests with 6 skipped and 95.59% coverage.
+
+The #350 marker lets callers identify unavailable dimensions. It does not
+fetch live Cloud Quotas usage. Local gcloud needs reauthentication, so
+live quota reads, GPU boots and application compatibility remain unverified.

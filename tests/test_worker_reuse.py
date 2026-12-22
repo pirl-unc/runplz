@@ -442,3 +442,20 @@ def test_warm_close(vm, monkeypatch):
     with pytest.raises(CancelledError):
         future.result(timeout=1)
     assert len(vm.deletes) == 1 and not vm.calls
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_gcp_driver_check_before_staging(vm, monkeypatch, warm):
+    vm.app.gcp_config = replace(vm.app.gcp_config, minimum_driver_major=595)
+    verify = Mock(side_effect=gcp.ProvisioningError("driver too old"))
+    monkeypatch.setattr(gcp, "_verify_driver", verify)
+    with pytest.raises(gcp.ProvisioningError, match="driver too old"):
+        if warm:
+            with vm.app.reuse_workers(**LIMITS) as pool:
+                pool.warm(vm.fn).result(timeout=5)
+        else:
+            vm.fn.remote()
+    assert len(vm.creates) == len(vm.deletes) == 1
+    assert not vm.calls and not ssh.rsync_up.called and not ssh.ensure_docker.called
+    assert verify.call_args.args[2] == 595 and 0 < verify.call_args.kwargs["timeout_s"] <= 60
+    assert "--image-project=ubuntu-os-accelerator-images" in vm.creates[0]
