@@ -202,3 +202,55 @@ def test_preconditions_probe_parses_a_real_machine(target, opts):
 
 def test_wait_until_ssh_reachable_succeeds_against_a_live_host(target, opts):
     sc.wait_until_ssh_reachable(target, ssh_opts=opts, max_wait_s=30)
+
+
+@pytest.mark.parametrize("transport", ["rsync", "sftp"])
+def test_ssh_storage_conditional_commit(target, opts, transport, tmp_path):
+    """Exercise real argument parsing, remote Python, hard links and directory locks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from runplz import storage
+
+    user, _, host = target.rpartition("@")
+    root = f"/tmp/runplz-conditional-{uuid.uuid4().hex}"
+    profile = storage.ssh_storage_profile(
+        "loopback",
+        host=host,
+        user=user or None,
+        port=opts.port,
+        known_hosts_file=opts.known_hosts_file,
+        identity_file=opts.identity_file,
+        transport=transport,
+        remote_root=root,
+        max_retries=1,
+    )
+    provider = storage.SshStorageProvider()
+    prefix = storage.ref(f"ssh://{host}/directory with spaces/", kind="prefix")
+    obj = prefix.join("file name")
+
+    def compete(data):
+        try:
+            return provider.put(obj, data, if_none_match=True, profile=profile)
+        except storage.StorageConflictError:
+            return None
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(compete, [b"first", b"other"]))
+        (winner,) = [item for item in results if item is not None]
+        assert winner.version and provider.stat(obj, profile=profile).version == winner.version
+        new = provider.put(obj, b"updated", if_match=winner.version, profile=profile)
+        assert new.version != winner.version
+        with pytest.raises(storage.StorageConflictError):
+            provider.put(obj, b"stale", if_match=winner.version, profile=profile)
+        (entry,) = provider.list(prefix, profile=profile).entries
+        assert entry.version == new.version and entry.ref.location == obj.location
+        with provider.open_read(entry.ref, profile=profile) as reader:
+            assert reader.read() == b"updated"
+        copy = tmp_path / "local copy"
+        provider.materialize(entry.ref, copy, profile=profile)
+        assert copy.read_bytes() == b"updated"
+        provider.sync_to_local(prefix, tmp_path / "tree", profile=profile)
+        assert (tmp_path / "tree" / "file name").read_bytes() == b"updated"
+    finally:
+        sc.ssh_capture(target, f"rm -rf {root}", ssh_opts=opts)

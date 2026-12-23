@@ -91,6 +91,7 @@ class LocalSshd:
             "UsePAM no\n"
             "PasswordAuthentication no\n"
             "PubkeyAuthentication yes\n"
+            "Subsystem sftp internal-sftp\n"
             "LogLevel QUIET\n"
         )
         subprocess.run(
@@ -186,7 +187,7 @@ class LocalSshd:
 DOCKERFILE = """\
 FROM debian:stable-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-server rsync procps \
+ && apt-get install -y --no-install-recommends openssh-server rsync procps python3-minimal \
  && apt-get clean \
  && mkdir -p /run/sshd /root/.ssh \
  && chmod 700 /root/.ssh

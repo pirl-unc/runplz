@@ -37,10 +37,13 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+import uuid
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, Optional, Sequence, Union
 
@@ -49,6 +52,8 @@ from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
+    StorageError,
+    StorageIntegrityError,
     StorageNotFoundError,
     StoragePermissionError,
     StorageTransientError,
@@ -725,6 +730,10 @@ def _rsync_transport_str(ssh_opts: SshOptions, *, strict_host_key: str = "accept
 
 
 def _classify_ssh_error(rc: int, stderr: str, *, context: str) -> Exception:
+    if rc == 73 and "runplz conflict:" in stderr:
+        return StorageConflictError(f"{context}: {stderr.strip()}")
+    if rc == 74 and "runplz integrity:" in stderr:
+        return StorageIntegrityError(f"{context}: {stderr.strip()}")
     low = (stderr or "").lower()
     if any(tok in low for tok in _PERMISSION_STDERR_TOKENS):
         return StoragePermissionError(f"{context} permission denied (rc={rc}): {stderr.strip()}")
@@ -733,6 +742,104 @@ def _classify_ssh_error(rc: int, stderr: str, *, context: str) -> Exception:
     if rc in _TRANSIENT_RSYNC_CODES or any(tok in low for tok in _TRANSIENT_STDERR_TOKENS):
         return StorageTransientError(f"{context} transient failure (rc={rc}): {stderr.strip()}")
     return StorageTransientError(f"{context} failed (rc={rc}): {stderr.strip()}")
+
+
+# These snippets run on a POSIX host with Python 3 but no runplz install.
+# Paths, versions and digests are always separate, shell-quoted arguments.
+_SSH_METADATA = """
+import json, os, stat, sys
+
+def version(st):
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+
+def metadata(st):
+    return dict(size=st.st_size, mtime=st.st_mtime, is_dir=stat.S_ISDIR(st.st_mode),
+                version=version(st))
+
+def conflict(message):
+    print("runplz conflict: " + message, file=sys.stderr)
+    sys.exit(73)
+"""
+
+_SSH_COMMIT = (
+    _SSH_METADATA
+    + """
+import fcntl, hashlib
+
+stage, path, mode, expected, digest = sys.argv[1:]
+with open(stage, "rb") as source:
+    h = hashlib.sha256()
+    for block in iter(lambda: source.read(65536), b""):
+        h.update(block)
+    if "sha256:" + h.hexdigest() != digest:
+        print("runplz integrity: staged content changed", file=sys.stderr)
+        sys.exit(74)
+
+    # The directory inode survives replacements. Hold the lock for all
+    # writers, but only during the comparison and atomic namespace change.
+    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        if mode == "create":
+            try:
+                os.link(stage, path)
+            except FileExistsError:
+                conflict("destination already exists")
+            os.unlink(stage)
+        else:
+            if mode == "update":
+                try:
+                    current = os.stat(path)
+                except FileNotFoundError:
+                    conflict("destination does not exist")
+                if version(current) != expected:
+                    conflict("version mismatch")
+            os.replace(stage, path)
+        result = metadata(os.fstat(source.fileno()))
+    finally:
+        os.close(directory)
+print(json.dumps(result))
+"""
+)
+
+_SSH_LIST = (
+    _SSH_METADATA
+    + """
+root = os.path.realpath(sys.argv[1])
+out = []
+for dp, _, names in os.walk(root):
+    for name in names:
+        path = os.path.join(dp, name)
+        if os.path.commonpath([root, os.path.realpath(path)]) != root:
+            continue
+        out.append(dict(rel=os.path.relpath(path, root), **metadata(os.stat(path))))
+print(json.dumps(sorted(out, key=lambda x: x['rel'])))
+"""
+)
+
+_SSH_READ = (
+    _SSH_METADATA
+    + """
+path, offset, length, expected = sys.argv[1:]
+with open(path, "rb") as source:
+    if expected and version(os.fstat(source.fileno())) != expected:
+        conflict("version mismatch")
+    source.seek(int(offset))
+    sys.stdout.buffer.write(source.read(int(length)))
+"""
+)
+
+
+def _ssh_info(ref: StorageRef, payload: dict, digest: Optional[str] = None) -> ObjectInfo:
+    version = payload["version"]
+    return ObjectInfo(
+        ref=replace(ref, version=version, digest=digest),
+        size=int(payload["size"]),
+        is_dir=bool(payload["is_dir"]),
+        modified_at=str(payload["mtime"]),
+        version=version,
+        digest=digest,
+    )
 
 
 class SshStorageProvider(StorageProvider):
@@ -774,6 +881,7 @@ class SshStorageProvider(StorageProvider):
         context: str,
         input_data: Optional[Union[str, bytes]] = None,
         text: bool = True,
+        remote_arg: Optional[int] = None,
     ) -> subprocess.CompletedProcess[Any]:
         last_err: Optional[Exception] = None
         for attempt in range(1, max_retries + 1):
@@ -788,6 +896,18 @@ class SshStorageProvider(StorageProvider):
                 if isinstance(res.stderr, str)
                 else (res.stderr or b"").decode("utf-8", errors="replace")
             )
+            # Apple openrsync rejects protected arguments before connecting.
+            # Quote only the remote path for the legacy remote shell parser.
+            if (
+                remote_arg is not None
+                and "-s" in cmd
+                and stderr_str.startswith("rsync: invalid option -- s\n")
+            ):
+                legacy = list(cmd)
+                legacy.remove("-s")
+                host, path = legacy[remote_arg].split(":", 1)
+                legacy[remote_arg] = f"{host}:{shlex.quote(path)}"
+                return self._run_with_retries(legacy, max_retries=max_retries, context=context)
             err = _classify_ssh_error(res.returncode, stderr_str, context=context)
             if not isinstance(err, StorageTransientError) or attempt == max_retries:
                 raise err
@@ -801,22 +921,14 @@ class SshStorageProvider(StorageProvider):
         target, remote_path, ssh_opts, shk, _transport, max_retries = _split_ssh_location(
             ref, profile
         )
-        py_probe = (
-            "import json, os, sys; p = sys.argv[1]; "
-            "st = os.stat(p); "
-            "print(json.dumps({'size': st.st_size, 'is_dir': os.path.isdir(p), "
-            "'mtime': st.st_mtime}))"
-        )
-        remote_cmd = f"python3 -c {shlex.quote(py_probe)} {shlex.quote(remote_path)}"
+        probe = _SSH_METADATA + "print(json.dumps(metadata(os.stat(sys.argv[1]))))"
+        remote_cmd = shlex.join(["python3", "-c", probe, remote_path])
         cmd = [*_ssh_base_argv(ssh_opts, strict_host_key=shk), target, remote_cmd]
         res = self._run_with_retries(cmd, max_retries=max_retries, context=f"ssh stat {ref.uri}")
-        payload = json.loads(res.stdout)
-        return ObjectInfo(
-            ref=ref,
-            size=int(payload["size"]),
-            is_dir=bool(payload["is_dir"]),
-            modified_at=str(payload["mtime"]),
-        )
+        info = _ssh_info(ref, json.loads(res.stdout))
+        if ref.version is not None and ref.version != info.version:
+            raise StorageConflictError(f"Version mismatch for {ref.uri}.")
+        return info
 
     def list(
         self,
@@ -829,41 +941,13 @@ class SshStorageProvider(StorageProvider):
         target, remote_path, ssh_opts, shk, _transport, max_retries = _split_ssh_location(
             ref, profile
         )
-        py_list = (
-            "import json, os, sys; root = os.path.realpath(sys.argv[1]); "
-            "out = []; "
-            "for dp, _dn, fns in os.walk(root): "
-            "  for fn in sorted(fns): "
-            "    fp = os.path.join(dp, fn); "
-            "    rp = os.path.realpath(fp); "
-            "    if not (rp == root or rp.startswith(root + os.sep)): continue; "
-            "    st = os.stat(rp); "
-            "    rel = os.path.relpath(fp, root).replace(os.sep, '/'); "
-            "    out.append({'rel': rel, 'size': st.st_size, 'mtime': st.st_mtime}); "
-            "print(json.dumps(sorted(out, key=lambda x: x['rel'])))"
-        )
-        remote_cmd = f"python3 -c {shlex.quote(py_list)} {shlex.quote(remote_path)}"
+        remote_cmd = shlex.join(["python3", "-c", _SSH_LIST, remote_path])
         cmd = [*_ssh_base_argv(ssh_opts, strict_host_key=shk), target, remote_cmd]
         res = self._run_with_retries(cmd, max_retries=max_retries, context=f"ssh list {ref.uri}")
         rows = json.loads(res.stdout)
         start = int(token) if token is not None else 0
         end = start + page_size if page_size is not None else len(rows)
-        base_loc = ref.location.rstrip("/")
-        entries = tuple(
-            ObjectInfo(
-                ref=StorageRef(
-                    scheme=ref.scheme,
-                    location=f"{base_loc}/{row['rel']}",
-                    provider=self.name,
-                    profile=ref.profile,
-                    kind="file",
-                ),
-                size=int(row["size"]),
-                is_dir=False,
-                modified_at=str(row["mtime"]),
-            )
-            for row in rows[start:end]
-        )
+        entries = tuple(_ssh_info(ref.join(row["rel"]), row) for row in rows[start:end])
         next_tok = str(end) if end < len(rows) else None
         return ListPage(entries=entries, next_token=next_tok)
 
@@ -882,15 +966,16 @@ class SshStorageProvider(StorageProvider):
         target, remote_path, ssh_opts, shk, _transport, max_retries = _split_ssh_location(
             ref, profile
         )
-        py_read = (
-            "import sys; p, off, ln = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); "
-            "f = open(p, 'rb'); f.seek(off); "
-            "data = f.read() if ln < 0 else f.read(ln); "
-            "sys.stdout.buffer.write(data)"
-        )
-        ln_arg = -1 if length is None else int(length)
-        remote_cmd = (
-            f"python3 -c {shlex.quote(py_read)} {shlex.quote(remote_path)} {int(offset)} {ln_arg}"
+        remote_cmd = shlex.join(
+            [
+                "python3",
+                "-c",
+                _SSH_READ,
+                remote_path,
+                str(offset),
+                str(length if length is not None else -1),
+                ref.version or "",
+            ]
         )
         cmd = [*_ssh_base_argv(ssh_opts, strict_host_key=shk), target, remote_cmd]
         res = self._run_with_retries(
@@ -916,6 +1001,8 @@ class SshStorageProvider(StorageProvider):
         target, remote_path, ssh_opts, shk, transport, max_retries = _split_ssh_location(
             ref, profile
         )
+        if ref.version is not None:
+            self.stat(ref, profile=profile)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = tempfile.NamedTemporaryFile(
             dir=str(dest_path.parent), prefix=".runplz-ssh-", delete=False
@@ -944,8 +1031,10 @@ class SshStorageProvider(StorageProvider):
                     str(tmp_path),
                 ]
                 self._run_with_retries(
-                    cmd, max_retries=max_retries, context=f"rsync download {ref.uri}"
+                    cmd, max_retries=max_retries, context=f"rsync download {ref.uri}", remote_arg=-2
                 )
+            if ref.version is not None:
+                self.stat(ref, profile=profile)
             digest = compute_sha256_file(tmp_path)
             if verify_digest and ref.digest is not None:
                 verify_digest_value(ref.digest, digest, label=ref.uri)
@@ -955,6 +1044,7 @@ class SshStorageProvider(StorageProvider):
                 ref=ref,
                 local_path=dest_path,
                 bytes_written=size,
+                version=ref.version,
                 digest=digest,
             )
         finally:
@@ -971,75 +1061,90 @@ class SshStorageProvider(StorageProvider):
         expected_digest: Optional[str] = None,
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
-        del if_match
+        create = not overwrite or if_none_match
+        if if_match is not None and create:
+            raise StorageConflictError("A create-only write cannot also require a version.")
+        mode = "create" if create else "update" if if_match is not None else "replace"
         target, remote_path, ssh_opts, shk, transport, max_retries = _split_ssh_location(
             ref, profile
         )
-        if not overwrite or if_none_match:
-            try:
-                self.stat(ref, profile=profile)
-            except StorageNotFoundError:
-                pass
+        ssh = [*_ssh_base_argv(ssh_opts, strict_host_key=shk), target]
+        parent = PurePosixPath(remote_path).parent
+        stage = str(parent / f".runplz-upload-{uuid.uuid4().hex}")
+        with ExitStack() as stack:
+            if isinstance(data, Path):
+                src_path = data.resolve()
             else:
-                raise StorageConflictError(
-                    f"Remote SSH path {ref.uri} already exists (overwrite=False)."
-                )
-
-        tmp_src: Optional[Path] = None
-        if isinstance(data, Path):
-            src_path = data
-        else:
-            raw = bytes(data) if isinstance(data, (bytes, bytearray)) else data.read()
-            tf = tempfile.NamedTemporaryFile(prefix=".runplz-ssh-put-", delete=False)
-            tmp_src = Path(tf.name)
-            with tf:
-                tf.write(raw)
-            src_path = tmp_src
-
-        try:
+                tmp = stack.enter_context(tempfile.NamedTemporaryFile(prefix=".runplz-ssh-put-"))
+                if isinstance(data, (bytes, bytearray)):
+                    tmp.write(data)
+                else:
+                    shutil.copyfileobj(data, tmp, length=65536)
+                tmp.flush()
+                src_path = Path(tmp.name)
             digest = compute_sha256_file(src_path)
             if expected_digest is not None:
                 verify_digest_value(expected_digest, digest, label=ref.uri)
-            size = src_path.stat().st_size
-            parent_dir = str(PurePosixPath(remote_path).parent)
-            remote_tmp = f"{remote_path}.runplz.tmp.{os.getpid()}"
-            mkdir_cmd = [
-                *_ssh_base_argv(ssh_opts, strict_host_key=shk),
-                target,
-                f"mkdir -p {shlex.quote(parent_dir)}",
-            ]
+
             self._run_with_retries(
-                mkdir_cmd, max_retries=max_retries, context=f"ssh mkdir {ref.uri}"
+                [*ssh, shlex.join(["mkdir", "-p", str(parent)])],
+                max_retries=max_retries,
+                context=f"ssh mkdir {ref.uri}",
             )
-            if transport == "sftp":
-                batch = f"put {shlex.quote(str(src_path))} {shlex.quote(remote_tmp)}\n"
-                cmd = [*_sftp_base_argv(ssh_opts, strict_host_key=shk), "-b", "-", target]
-                self._run_with_retries(
-                    cmd, max_retries=max_retries, context=f"sftp put {ref.uri}", input_data=batch
+            try:
+                if transport == "sftp":
+                    cmd = [*_sftp_base_argv(ssh_opts, strict_host_key=shk), "-b", "-", target]
+                    batch = shlex.join(["put", str(src_path), stage]) + "\n"
+                    self._run_with_retries(
+                        cmd,
+                        max_retries=max_retries,
+                        context=f"sftp put {ref.uri}",
+                        input_data=batch,
+                    )
+                else:
+                    cmd = [
+                        "rsync",
+                        "-az",
+                        "-s",
+                        "-e",
+                        _rsync_transport_str(ssh_opts, strict_host_key=shk),
+                        str(src_path),
+                        f"{target}:{stage}",
+                    ]
+                    self._run_with_retries(
+                        cmd,
+                        max_retries=max_retries,
+                        context=f"rsync upload {ref.uri}",
+                        remote_arg=-1,
+                    )
+                command = shlex.join(
+                    [
+                        "python3",
+                        "-c",
+                        _SSH_COMMIT,
+                        stage,
+                        remote_path,
+                        mode,
+                        if_match or "",
+                        digest,
+                    ]
                 )
-            else:
-                cmd = [
-                    "rsync",
-                    "-az",
-                    "-s",
-                    "-e",
-                    _rsync_transport_str(ssh_opts, strict_host_key=shk),
-                    str(src_path),
-                    f"{target}:{remote_tmp}",
-                ]
-                self._run_with_retries(
-                    cmd, max_retries=max_retries, context=f"rsync upload {ref.uri}"
+                # A lost reply can mean the rename already happened. Do not
+                # replay a mutation or infer success from the current target.
+                result = self._run_with_retries(
+                    [*ssh, command], max_retries=1, context=f"ssh commit {ref.uri}"
                 )
-            mv_cmd = [
-                *_ssh_base_argv(ssh_opts, strict_host_key=shk),
-                target,
-                f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_path)}",
-            ]
-            self._run_with_retries(mv_cmd, max_retries=max_retries, context=f"ssh mv {ref.uri}")
-            return ObjectInfo(ref=ref, size=size, is_dir=False, digest=digest)
-        finally:
-            if tmp_src is not None:
-                tmp_src.unlink(missing_ok=True)
+                return _ssh_info(ref, json.loads(result.stdout), digest)
+            except BaseException:
+                # Cleanup can fail independently if the endpoint is unreachable.
+                # Preserve the original error and never remove the final path.
+                with suppress(StorageError, OSError):
+                    self._run_with_retries(
+                        [*ssh, shlex.join(["rm", "-f", stage])],
+                        max_retries=max_retries,
+                        context=f"ssh cleanup {ref.uri}",
+                    )
+                raise
 
     def sync_to_local(
         self,
@@ -1102,7 +1207,7 @@ class SshStorageProvider(StorageProvider):
             f"{str(dest).rstrip('/')}/",
         ]
         self._run_with_retries(
-            cmd, max_retries=max_retries, context=f"rsync sync_to_local {ref.uri}"
+            cmd, max_retries=max_retries, context=f"rsync sync_to_local {ref.uri}", remote_arg=-2
         )
         copied_files = tuple(
             ObjectInfo(
@@ -1172,7 +1277,7 @@ class SshStorageProvider(StorageProvider):
             f"{target}:{remote_path.rstrip('/')}/",
         ]
         self._run_with_retries(
-            cmd, max_retries=max_retries, context=f"rsync sync_from_local {ref.uri}"
+            cmd, max_retries=max_retries, context=f"rsync sync_from_local {ref.uri}", remote_arg=-1
         )
         copied_files = tuple(
             ObjectInfo(

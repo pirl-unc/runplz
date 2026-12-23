@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import shutil
 import stat
 import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -247,51 +249,15 @@ class _FakeSshHost:
                 target = shlex.split(remote_cmd)[2]
                 self._map_remote(target).mkdir(parents=True, exist_ok=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if remote_cmd.startswith("mv -f "):
-                parts = shlex.split(remote_cmd)
-                src = self._map_remote(parts[2])
-                dst = self._map_remote(parts[3])
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src, dst)
+            if remote_cmd.startswith("rm -f "):
+                self._map_remote(shlex.split(remote_cmd)[-1]).unlink(missing_ok=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if remote_cmd.startswith("python3 -c "):
-                parts = shlex.split(remote_cmd)
-                code = parts[2]
-                args = parts[3:]
-                mapped_path = self._map_remote(args[0])
-                if not mapped_path.exists():
-                    err = f"No such file or directory: {args[0]}"
-                    return subprocess.CompletedProcess(
-                        cmd, 1, "" if text else b"", err if text else err.encode()
-                    )
-                if "os.walk" in code:
-                    rows = []
-                    for dp, _dn, fns in os.walk(mapped_path):
-                        for fn in sorted(fns):
-                            fp = Path(dp) / fn
-                            rp = fp.resolve()
-                            if not rp.is_relative_to(mapped_path):
-                                continue
-                            st = rp.stat()
-                            rows.append(
-                                {
-                                    "rel": fp.relative_to(mapped_path).as_posix(),
-                                    "size": st.st_size,
-                                    "mtime": st.st_mtime,
-                                }
-                            )
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
-                if "os.stat" in code:
-                    st = mapped_path.stat()
-                    out = json.dumps(
-                        {"size": st.st_size, "is_dir": mapped_path.is_dir(), "mtime": st.st_mtime}
-                    )
-                    return subprocess.CompletedProcess(cmd, 0, out, "")
-                # open_read
-                off, ln = int(args[1]), int(args[2])
-                data = mapped_path.read_bytes()
-                chunk = data[off:] if ln < 0 else data[off : off + ln]
-                return subprocess.CompletedProcess(cmd, 0, chunk, b"")
+                # Execute the real remote program. Only translate its absolute
+                # path arguments into the temporary host filesystem.
+                _, _, code, *args = shlex.split(remote_cmd)
+                mapped = [str(self._map_remote(a)) if a.startswith("/") else a for a in args]
+                return subprocess.run([sys.executable, "-c", code, *mapped], **kwargs)
             raise AssertionError(f"Unhandled fake ssh cmd: {remote_cmd}")
 
         if prog == "rsync":
@@ -663,3 +629,183 @@ def test_cluster_and_ssh_edge_cases(tmp_path):
 
     with pytest.raises(StorageConfigError, match="non-empty strings"):
         shared_filesystem_profile("bad-k", roots={"  ": "/tmp"})
+
+
+@pytest.fixture(params=["rsync", "sftp"])
+def remote_store(request, tmp_path):
+    host = _FakeSshHost(tmp_path / "server")
+    profile = ssh_storage_profile("test", host="box", transport=request.param, max_retries=2)
+    return host, profile, storage.ref("ssh://box/root dir/output file")
+
+
+def _upload(cmd, kwargs):
+    return cmd[0] == "rsync" or (cmd[0] == "sftp" and kwargs["input"].startswith("put "))
+
+
+@pytest.mark.parametrize("mode", ["create", "update"])
+def test_ssh_conditional_competition(remote_store, mode):
+    host, profile, ref = remote_store
+    barrier = threading.Barrier(4)
+    stages = []
+
+    def runner(cmd, **kwargs):
+        result = host.run(cmd, **kwargs)
+        if _upload(cmd, kwargs):
+            stages.append(cmd[-1] if cmd[0] == "rsync" else shlex.split(kwargs["input"])[-1])
+            barrier.wait(timeout=30)
+        return result
+
+    provider = SshStorageProvider(runner=runner, retry_sleep_s=0)
+    path = host._map_remote("/root dir/output file")
+    conditions = dict(if_none_match=True)
+    if mode == "update":
+        path.parent.mkdir()
+        path.write_bytes(b"initial")
+        original = provider.stat(ref, profile=profile)
+        assert original.version
+        conditions = dict(if_match=original.version)
+
+    def write(i):
+        payload = bytes([i]) * 100
+        try:
+            result = provider.put(ref, payload, profile=profile, **conditions)
+        except StorageConflictError:
+            return None
+        assert result.digest == compute_sha256_bytes(payload)
+        return result, payload
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(write, range(4)))
+    assert len(set(stages)) == 4
+    ((winner, payload),) = [r for r in results if r is not None]
+    assert path.read_bytes() == payload
+    assert winner.version and winner.version == provider.stat(ref, profile=profile).version
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("mode", ["create", "update", "overwrite_false"])
+def test_ssh_competitor_during_upload(remote_store, mode):
+    host, profile, ref = remote_store
+    path = host._map_remote("/root dir/output file")
+
+    def runner(cmd, **kwargs):
+        result = host.run(cmd, **kwargs)
+        if _upload(cmd, kwargs):
+            path.write_bytes(b"concurrent winner")
+        return result
+
+    provider = SshStorageProvider(runner=runner, retry_sleep_s=0)
+    conditions = {"if_none_match": True} if mode == "create" else {"overwrite": False}
+    if mode == "update":
+        path.parent.mkdir()
+        path.write_bytes(b"initial")
+        conditions = {"if_match": provider.stat(ref, profile=profile).version}
+    with pytest.raises(StorageConflictError):
+        provider.put(ref, b"loser", profile=profile, **conditions)
+    assert path.read_bytes() == b"concurrent winner"
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_ssh_version_pins_and_stale_updates(remote_store, tmp_path):
+    host, profile, ref = remote_store
+    provider = SshStorageProvider(runner=host.run, retry_sleep_s=0)
+    with pytest.raises(StorageConflictError):
+        provider.put(ref, b"missing", if_match="old", profile=profile)
+    old = provider.put(ref, b"first", profile=profile)
+    assert old.ref.version == old.version and old.version
+    assert provider.stat(old.ref, profile=profile).version == old.version
+    with provider.open_read(old.ref, profile=profile) as stream:
+        assert stream.read() == b"first"
+    new = provider.put(ref, b"newer", if_match=old.version, profile=profile)
+    assert new.version and old.version != new.version
+    with pytest.raises(StorageConflictError):
+        provider.put(ref, b"stale", if_match=old.version, profile=profile)
+    with pytest.raises(StorageConflictError):
+        provider.stat(old.ref, profile=profile)
+    with pytest.raises(StorageConflictError):
+        provider.open_read(old.ref, profile=profile)
+    with pytest.raises(StorageConflictError):
+        provider.materialize(old.ref, tmp_path / "old", profile=profile)
+    assert not (tmp_path / "old").exists()
+    assert provider.stat(ref, profile=profile).version == new.version
+    assert host._map_remote("/root dir/output file").read_bytes() == b"newer"
+
+
+@pytest.mark.parametrize("failure", ["upload", "commit", "corrupt"])
+def test_ssh_stage_cleanup(remote_store, failure):
+    host, profile, ref = remote_store
+    path = host._map_remote("/root dir/output file")
+    path.parent.mkdir()
+    path.write_bytes(b"unchanged")
+    unrelated = path.with_name("other.runplz.tmp")
+    unrelated.write_bytes(b"keep")
+    uploads = 0
+
+    def runner(cmd, **kwargs):
+        nonlocal uploads
+        if failure == "commit" and uploads and cmd[0] == "ssh" and not cmd[-1].startswith("rm "):
+            return subprocess.CompletedProcess(cmd, 255, "", "connection reset")
+        result = host.run(cmd, **kwargs)
+        if _upload(cmd, kwargs):
+            uploads += 1
+            if failure == "upload":
+                return subprocess.CompletedProcess(cmd, 255, "", "connection reset")
+            if failure == "corrupt":
+                (stage,) = set(path.parent.iterdir()) - {path, unrelated}
+                stage.write_bytes(b"bad")
+        return result
+
+    provider = SshStorageProvider(runner=runner, retry_sleep_s=0)
+    error = storage.StorageIntegrityError if failure == "corrupt" else StorageTransientError
+    with pytest.raises(error):
+        provider.put(ref, b"replacement", profile=profile)
+    assert uploads == (2 if failure == "upload" else 1)
+    assert path.read_bytes() == b"unchanged" and unrelated.read_bytes() == b"keep"
+    assert set(path.parent.iterdir()) == {path, unrelated}
+
+
+def test_ssh_lost_commit_reply_does_not_replay_or_delete_target(remote_store):
+    host, profile, ref = remote_store
+    commits = []
+
+    def lost_reply(cmd, **kwargs):
+        result = host.run(cmd, **kwargs)
+        if cmd[0] == "ssh" and cmd[-1].startswith("python3 -c "):
+            commits.append(result.returncode)
+            return subprocess.CompletedProcess(cmd, 255, "", "connection reset")
+        return result
+
+    provider = SshStorageProvider(runner=lost_reply, retry_sleep_s=0)
+    with pytest.raises(StorageTransientError):
+        provider.put(ref, b"committed", if_none_match=True, profile=profile)
+    path = host._map_remote("/root dir/output file")
+    assert commits == [0]
+    assert path.read_bytes() == b"committed"
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_ssh_legacy_rsync_quotes_only_remote_path(tmp_path):
+    host = _FakeSshHost(tmp_path / "remote")
+    fallback = []
+
+    def legacy(cmd, **kwargs):
+        if cmd[0] == "rsync":
+            if "-s" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "rsync: invalid option -- s\n")
+            cmd = list(cmd)
+            remote_arg = -1 if cmd[-1].startswith("box:") else -2
+            target, path = cmd[remote_arg].split(":", 1)
+            # Simulate the remote shell parsing the old client's argument.
+            (decoded,) = shlex.split(path)
+            assert path == shlex.quote(decoded)
+            fallback.append(remote_arg)
+            cmd[remote_arg] = f"{target}:{decoded}"
+        return host.run(cmd, **kwargs)
+
+    provider = SshStorageProvider(runner=legacy, retry_sleep_s=0)
+    ref = storage.ref("ssh://box/parent's folder/a file")
+    provider.put(ref, b"content")
+    dest = tmp_path / "local dir:" / "file"
+    provider.materialize(ref, dest)
+    assert dest.read_bytes() == b"content"
+    assert fallback == [-1, -2]

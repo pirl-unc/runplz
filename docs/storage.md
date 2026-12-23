@@ -67,6 +67,35 @@ that supports hard links and `flock`. External writers must coordinate
 separately. Treat version strings as opaque and use the value returned by
 `stat()` or `put()` for `if_match`.
 
+## Conditional SSH and SFTP writes
+
+With 5.24.3 or newer, the SSH storage provider stages each `put()` in a
+unique file beside the destination and verifies its SHA-256 on the remote
+host. Both rsync and SFTP use the same commit procedure. The storage host
+needs SSH command access, Python 3 and a POSIX filesystem supporting hard
+links, atomic rename and directory `flock`.
+
+```python
+from runplz import storage
+
+target = storage.ref("ssh://storage.example.org/results/state.json")
+created = target.put(b'{"step": 1}', if_none_match=True)
+updated = target.put(b'{"step": 2}', if_match=created.version)
+```
+
+`if_none_match=True` and `overwrite=False` require an absent destination.
+`if_match` requires the version returned by a previous `put()` or `stat()`.
+A competing create, missing update target or stale version raises
+`StorageConflictError`. Versions identify the current file. Pinning a
+version detects replacement but does not retain historical copies.
+The lock coordinates Runplz single-file writers. Other tools and bulk
+rsync operations need separate coordination.
+
+Runplz retries staging transfers. If the SSH connection drops during
+commit, the file may already be in place. Check the destination before
+retrying. Cleanup targets only this upload's staging file and can leave
+it behind if the host becomes unreachable.
+
 ## Verified GCS downloads
 
 Install runplz 5.9.0 or newer **on the worker** that reads the object.
