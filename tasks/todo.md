@@ -743,3 +743,45 @@ live quota reads, GPU boots and application compatibility remain unverified.
 - [x] Add verified `us-east1`/`us-central1` Linux on-demand list prices for
   `c2d-standard-112`, `n2-standard-128`, `n2d-standard-128`, and `n2d-standard-224`
   in `runplz/prices.py` with regression coverage in `tests/test_cpu_history.py`.
+
+## Verified publication recovery and local transfers (#362–#366, v5.24.2)
+
+### Specification
+
+- [x] Reproduce the five reports offline on 5.24.1. Cover missing members of
+  a pair, changed bytes, filtered and complete archives, destination changes,
+  conditional races, bounded reads and conflicting data and manifests.
+- [x] Stage local writes in the destination directory, hash in bounded blocks,
+  check source stability and pins before commit, clean up failures, and
+  return metadata for the staged inode. Use atomic create and synchronize
+  version comparisons with replacements across threads and processes.
+- [x] Snapshot selected relative paths, sizes and SHA-256 values before
+  transferring anything. Preserve the intended set on failed receipts.
+  Bind retries to the resolved attempt prefix, profile, volume, isolation
+  and selection. Reject ambiguous legacy retries and duplicate names.
+- [x] Share upload, verification and manifest-last commit logic across worker
+  and durable recovery. Choose sources by coverage, reuse verified targets,
+  reject missing or changed inputs, and require explicit overwrite for
+  collisions. Bound cross-provider downloads and verification reads, using
+  temporary disk for providers that require a seekable upload path.
+- [x] Document compatibility and storage tradeoffs, bump the patch version,
+  run format, lint, focused tests and the complete offline suite. Review
+  the diff and check both release distributions.
+
+Release via a linked PR after CI, then run deploy.sh from clean main,
+verify PyPI and the tag, and review the remaining issues.
+
+### Review
+
+On 5.24.1, all 11 original transfer regressions and 28 recovery cases
+failed. A 16 MiB local transfer allocated over 16 MiB. With 5.24.2,
+local materialize, put and copy each peaked below 150 KiB on both 16 and
+64 MiB files. Rebuilding from a memory provider to local storage used
+about 8.1 MiB in both cases. Measurements used tracemalloc.
+
+Formatting and lint passed. The first parallel suite exposed an unrelated
+builder timeout (#368). Its isolated rerun and the full offline rerun passed
+(2,648 passed, six live-cloud tests skipped, 95.66% coverage). Two additional
+source-pin tests bring focused coverage to 137 passing tests. Both release
+artifacts passed Twine checks and 57 tests passed against the isolated wheel.
+SSH remote conditional writes are tracked separately in #367.

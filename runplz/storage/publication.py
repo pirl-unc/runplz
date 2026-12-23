@@ -39,7 +39,6 @@ __all__ = [
 
 import concurrent.futures
 import contextvars
-import hashlib
 import json
 import os
 import tempfile
@@ -47,7 +46,7 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Union
 
 from runplz import telemetry
 from runplz.storage.collection import (
@@ -60,14 +59,16 @@ from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
     StorageError,
+    StorageIntegrityError,
     StorageNotFoundError,
 )
 from runplz.storage.registry import parse_ref, resolve_provider
 from runplz.storage.types import (
+    ObjectInfo,
     StorageRef,
     compute_sha256_bytes,
-    compute_sha256_file,
     redact_uri,
+    stream_object,
     verify_digest_value,
 )
 
@@ -130,9 +131,12 @@ class OutputDestination:
         )
 
     def attempt_root(self, run_id: str, attempt_id: str) -> StorageRef:
-        if not self.isolate_runs:
-            return self.target
-        return self.target.join("runs", run_id, "attempts", attempt_id, kind="prefix")
+        root = self.target
+        if self.isolate_runs:
+            root = root.join("runs", run_id, "attempts", attempt_id, kind="prefix")
+        if root.scheme in ("file", "local"):
+            root = replace(root, location=str(Path(root.location).expanduser().resolve()))
+        return root
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -207,6 +211,14 @@ class PublishedFile:
         )
 
 
+class _InventoryFile(NamedTuple):
+    """Expected content, independent of transfer progress or location."""
+
+    path: str
+    size: int
+    sha256: str
+
+
 @dataclass(frozen=True)
 class DestinationStatus:
     """Independent publication status for one declared :class:`OutputDestination`."""
@@ -229,6 +241,10 @@ class DestinationStatus:
     manifest_version: Optional[str] = None
     manifest_sha256: Optional[str] = None
     exclusive: bool = False
+    isolate_runs: Optional[bool] = None
+    selection: Optional[CollectionFilter] = None
+    # None means the original inventory is unknown, distinct from empty output.
+    inventory: Optional[tuple[_InventoryFile, ...]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,6 +266,11 @@ class DestinationStatus:
             "manifest_version": self.manifest_version,
             "manifest_sha256": self.manifest_sha256,
             "exclusive": self.exclusive,
+            "isolate_runs": self.isolate_runs,
+            "selection": self.selection.to_dict() if self.selection is not None else None,
+            "inventory": (
+                [item._asdict() for item in self.inventory] if self.inventory is not None else None
+            ),
         }
 
     @classmethod
@@ -273,6 +294,17 @@ class DestinationStatus:
             manifest_version=data.get("manifest_version"),
             manifest_sha256=data.get("manifest_sha256"),
             exclusive=data.get("exclusive") is True,
+            isolate_runs=data.get("isolate_runs"),
+            selection=(
+                CollectionFilter.from_dict(data["selection"])
+                if data.get("selection") is not None
+                else None
+            ),
+            inventory=(
+                tuple(_InventoryFile(**item) for item in data["inventory"])
+                if data.get("inventory") is not None
+                else None
+            ),
         )
 
 
@@ -333,7 +365,7 @@ class PublicationReceipt:
         return doc
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2)
+        return json.dumps(self.to_dict(), separators=(",", ":"))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PublicationReceipt":
@@ -408,144 +440,137 @@ def _scan_output_tree(out_dir: Path) -> list[tuple[str, Path]]:
 
 def _verify_remote_object(
     ref: StorageRef,
-    expected_sha256: str,
-    *,
-    info_digest: Optional[str],
+    expected: _InventoryFile,
+    info: ObjectInfo,
     provider: Any,
     profile: Any,
+    *,
+    existing: bool = False,
 ) -> None:
-    if info_digest is not None:
-        verify_digest_value(expected_sha256, info_digest, label=redact_uri(ref.uri))
+    if info.is_dir or (info.size is not None and info.size != expected.size):
+        raise StorageIntegrityError(f"Wrong size for {expected.path!r}.")
+    composite = (
+        existing and ref.scheme == "gs" and os.environ.get("RUNPLZ_GCS_COMPOSITE_PARTS", "0") != "0"
+    )
+    if composite and (not info.version or info.size is None):
+        raise StorageIntegrityError(f"Cannot verify generation for {expected.path!r}.")
+    if info.digest is not None and not composite:
+        verify_digest_value(expected.sha256, info.digest, label=expected.path)
         return
-    # Re-read remote bytes when provider does not return a strong SHA-256 digest on put()
-    with provider.open_read(ref, profile=profile) as reader:
-        actual = compute_sha256_bytes(reader.read())
-    verify_digest_value(expected_sha256, actual, label=redact_uri(ref.uri))
+    pinned = replace(ref, version=info.version, digest=expected.sha256)
+    stream_object(pinned, provider, profile, size=expected.size)
 
 
-def _check_existing_verified(
-    ref: StorageRef, expected_sha256: str, provider: Any, profile: Any
-) -> Optional[tuple[Optional[str], Optional[str]]]:
-    try:
-        info = provider.stat(ref, profile=profile)
-    except StorageNotFoundError:
-        return None
-    if ref.scheme == "gs" and os.environ.get("RUNPLZ_GCS_COMPOSITE_PARTS", "0") != "0":
-        # Caller metadata alone cannot prove a previously published generation.
-        from runplz.storage.ranges import worker_budget
-
-        if not info.version or info.size is None:
-            return None
-        pinned = replace(ref, version=info.version)
-        budget = worker_budget()
-        size = min(8 * 1024**2, budget.max_bytes)
-        digest = hashlib.sha256()
-        with telemetry.timed("verification"):
-            for pos in range(0, info.size, size):
-                length = min(size, info.size - pos)
-                with (
-                    budget.stream(length, None),
-                    provider.open_read(
-                        pinned, profile=profile, offset=pos, length=length
-                    ) as stream,
-                ):
-                    chunk = stream.read(length)
-                    if len(chunk) != length:
-                        return None
-                    digest.update(chunk)
-                    del chunk
-        return (
-            (info.version, info.etag) if "sha256:" + digest.hexdigest() == expected_sha256 else None
+def _transfer_file(
+    ref: StorageRef,
+    expected: _InventoryFile,
+    source: Union[Path, PublishedFile, None],
+    provider: Any,
+    profile: Any,
+    overwrite: bool,
+) -> ObjectInfo:
+    if source is None:
+        raise StorageNotFoundError(f"No verified source for required file {expected.path!r}.")
+    if isinstance(source, Path):
+        return provider.put(
+            ref,
+            source,
+            overwrite=overwrite,
+            if_none_match=not overwrite,
+            expected_digest=expected.sha256,
+            profile=profile,
         )
-    if info.digest is not None:
-        if info.digest == expected_sha256:
-            return info.version, info.etag
-        return None
-    try:
-        with provider.open_read(ref, profile=profile) as reader:
-            actual = compute_sha256_bytes(reader.read())
-        if actual == expected_sha256:
-            return info.version, info.etag
-    except StorageError:
-        return None
-    return None
+
+    src = parse_ref(
+        source.uri, profile=source.profile, digest=expected.sha256, version=source.version
+    )
+    return src.copy_to(ref, overwrite=overwrite, if_none_match=not overwrite)
 
 
 def _publish_single_file(
-    rel: str,
-    local_path: Path,
+    expected: _InventoryFile,
+    source: Union[Path, PublishedFile, None],
     *,
     dest: OutputDestination,
     dest_root: StorageRef,
     provider: Any,
     profile: Any,
+    resuming: bool,
 ) -> tuple[PublishedFile, int, int]:
-    """Upload or skip-verify one file, returning ``(PublishedFile, uploaded, skipped)``."""
-    with telemetry.timed("digest"):
-        expected_digest = compute_sha256_file(local_path)
-    size = local_path.stat().st_size
-    obj_ref = dest_root.join(rel)
-
-    if dest.conflict_policy == "skip_verified":
-        existing = _check_existing_verified(obj_ref, expected_digest, provider, profile)
-        if existing is not None:
-            return (
-                PublishedFile(
-                    path=rel,
-                    size=size,
-                    sha256=expected_digest,
-                    uri=redact_uri(obj_ref.uri),
-                    profile=obj_ref.profile,
-                    version=existing[0],
-                    etag=existing[1],
-                    verified=True,
-                ),
-                0,
-                size,
-            )
-
+    ref = dest_root.join(expected.path)
     overwrite = dest.conflict_policy == "overwrite"
-    with telemetry.timed("upload"):
-        info = provider.put(
-            obj_ref,
-            local_path,
-            overwrite=overwrite,
-            if_none_match=not overwrite,
-            expected_digest=expected_digest,
-            profile=profile,
-        )
-    with telemetry.timed("verification"):
-        _verify_remote_object(
-            obj_ref,
-            expected_digest,
-            info_digest=info.digest,
-            provider=provider,
-            profile=profile,
-        )
+    info = None
+    if resuming or dest.conflict_policy == "skip_verified":
+        try:
+            existing = provider.stat(ref, profile=profile)
+        except StorageNotFoundError:
+            # A competing create after stat must still be detected.
+            overwrite = False
+        else:
+            try:
+                with telemetry.timed("verification"):
+                    _verify_remote_object(ref, expected, existing, provider, profile, existing=True)
+            except StorageIntegrityError as exc:
+                if not overwrite:
+                    raise StorageConflictError(
+                        f"Conflicting object at {redact_uri(ref.uri)}."
+                    ) from exc
+            else:
+                info = existing
+
+    skipped = info is not None
+    if info is None:
+        with telemetry.timed("upload"):
+            info = _transfer_file(ref, expected, source, provider, profile, overwrite)
+        with telemetry.timed("verification"):
+            _verify_remote_object(ref, expected, info, provider, profile)
+
     return (
         PublishedFile(
-            path=rel,
-            size=size,
-            sha256=expected_digest,
-            uri=redact_uri(obj_ref.uri),
-            profile=obj_ref.profile,
+            path=expected.path,
+            size=expected.size,
+            sha256=expected.sha256,
+            uri=redact_uri(ref.uri),
+            profile=ref.profile,
             version=info.version,
             etag=info.etag,
-            verified=True,
         ),
-        size,
-        0,
+        0 if skipped else expected.size,
+        expected.size if skipped else 0,
     )
 
 
-def _commit_manifest(dest, payload, ref, provider, profile):
-    # A verified preexisting object may belong to somebody else. A resumed
-    # or reconstructed publication never grants new deletion authority.
-    owned = (
-        dest.grace_seconds is not None
-        and dest.conflict_policy == "fail"
-        and "rebuilt_from" not in payload
-    )
+def _matching_manifest(ref, provider, profile, payload, limit, *, shared_retry):
+    """A lost commit response may leave a matching manifest. Never replace it."""
+    info = provider.stat(ref, profile=profile)
+    if info.size is None or info.size > limit:
+        raise StorageConflictError(f"Conflicting manifest at {redact_uri(ref.uri)}.")
+    with provider.open_read(replace(ref, version=info.version), profile=profile) as reader:
+        data = bytearray()
+        while chunk := reader.read(min(65536, limit + 1 - len(data))):
+            data.extend(chunk)
+            if len(data) > limit:
+                raise StorageConflictError(f"Conflicting manifest at {redact_uri(ref.uri)}.")
+    try:
+        current = json.loads(data)
+    except ValueError:
+        current = None
+    if not isinstance(current, dict) or len(data) != info.size:
+        raise StorageConflictError(f"Conflicting manifest at {redact_uri(ref.uri)}.")
+    # An idempotent publication to a shared prefix can span attempts of one run.
+    ignore = {"published_at", "rebuilt_from"}
+    if shared_retry and current.get("attempt_id"):
+        ignore.add("attempt_id")
+    if {k: v for k, v in current.items() if k not in ignore} != {
+        k: v for k, v in payload.items() if k not in ignore
+    }:
+        raise StorageConflictError(f"Conflicting manifest at {redact_uri(ref.uri)}.")
+    return info, bytes(data)
+
+
+def _commit_manifest(dest, payload, ref, provider, profile, resuming):
+    # A resumed publication never acquires deletion authority.
+    owned = dest.grace_seconds is not None and dest.conflict_policy == "fail" and not resuming
     if dest.retention_profile:
         payload.update(
             exclusive=owned,
@@ -555,10 +580,24 @@ def _commit_manifest(dest, payload, ref, provider, profile):
             isolated=dest.isolate_runs,
         )
     data = json.dumps(payload, indent=2).encode("utf-8")
-    exclusive = dest.grace_seconds is not None
-    info = provider.put(
-        ref, data, overwrite=not exclusive, if_none_match=exclusive, profile=profile
-    )
+    overwrite = dest.conflict_policy == "overwrite"
+    try:
+        info = provider.put(
+            ref, data, overwrite=overwrite, if_none_match=not overwrite, profile=profile
+        )
+    except StorageConflictError:
+        if dest.grace_seconds is not None or not (
+            resuming or dest.conflict_policy == "skip_verified"
+        ):
+            raise
+        info, data = _matching_manifest(
+            ref,
+            provider,
+            profile,
+            payload,
+            len(data) + 4096,
+            shared_retry=not resuming and not dest.isolate_runs,
+        )
     return dict(
         exclusive=owned,
         manifest_version=info.version,
@@ -570,96 +609,71 @@ def _commit_manifest(dest, payload, ref, provider, profile):
 
 def _publish_one_destination(
     dest: OutputDestination,
-    files: Sequence[tuple[str, Path]],
+    status: DestinationStatus,
+    sources: Optional[Mapping[str, Union[Path, PublishedFile]]],
     *,
     run_id: str,
     attempt_id: str,
     compute_status: str,
-    ephemeral_worker: bool,
-    volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]] = None,
-    max_workers: int = 4,
+    max_workers: int,
+    resuming: bool = False,
+    rebuilt_from: Union[str, list[str], None] = None,
 ) -> DestinationStatus:
     if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
         raise StorageConfigError(f"max_workers must be a positive int; got {max_workers!r}.")
-    dest_root = dest.attempt_root(run_id, attempt_id)
-    provider, profile = resolve_provider(dest_root)
+    inventory = status.inventory
+    if inventory is None:
+        raise StorageConfigError(f"No original inventory for {dest.name!r}.")
+    root = dest.attempt_root(run_id, attempt_id)
+    if redact_uri(root.uri) != status.target_uri:
+        raise StorageConflictError(f"Destination changed before transfer for {dest.name!r}.")
+    provider, profile = resolve_provider(root)
+    results: dict[str, tuple[PublishedFile, int, int]] = {}
 
-    if dest.volume_id is not None and volume_id_resolver is not None:
-        live_vol_id = volume_id_resolver(dest_root)
-        if live_vol_id != dest.volume_id:
-            return DestinationStatus(
-                name=dest.name,
-                status="failed",
-                required=dest.required,
-                retention=dest.retention,
-                target_uri=redact_uri(dest_root.uri),
-                target_profile=dest_root.profile,
-                volume_id=dest.volume_id,
-                error=(
-                    f"Destination volume identity changed: expected {dest.volume_id!r}, "
-                    f"got {live_vol_id!r} (refusing to publish into recreated volume)."
-                ),
-                retry_requires_original_worker=ephemeral_worker,
-            )
+    def publish(item: _InventoryFile) -> tuple[PublishedFile, int, int]:
+        return _publish_single_file(
+            item,
+            sources.get(item.path) if sources is not None else None,
+            dest=dest,
+            dest_root=root,
+            provider=provider,
+            profile=profile,
+            resuming=resuming,
+        )
 
-    filt = dest.selection_filter
-    selected = [(rel, p) for rel, p in files if filt.matches(rel)]
-    published_files: list[PublishedFile] = []
-    bytes_uploaded = 0
-    bytes_skipped = 0
+    def progress() -> dict[str, Any]:
+        return dict(
+            files=tuple(results[item.path][0] for item in inventory if item.path in results),
+            bytes_uploaded=sum(up for _, up, _ in results.values()),
+            bytes_skipped=sum(skip for _, _, skip in results.values()),
+        )
 
     try:
-        if max_workers == 1 or len(selected) <= 1:
-            for rel, local_path in selected:
-                pf, up_b, sk_b = _publish_single_file(
-                    rel,
-                    local_path,
-                    dest=dest,
-                    dest_root=dest_root,
-                    provider=provider,
-                    profile=profile,
-                )
-                bytes_uploaded += up_b
-                bytes_skipped += sk_b
-                published_files.append(pf)
+        if max_workers == 1 or len(inventory) <= 1:
+            for item in inventory:
+                results[item.path] = publish(item)
         else:
-            results_by_idx: dict[int, tuple[PublishedFile, int, int]] = {}
-            first_error: Optional[BaseException] = None
+            first_error = None
             with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(max_workers, len(selected))
+                max_workers=min(max_workers, len(inventory))
             ) as pool:
-                future_to_idx = {
-                    pool.submit(
-                        contextvars.copy_context().run,
-                        _publish_single_file,
-                        rel,
-                        local_path,
-                        dest=dest,
-                        dest_root=dest_root,
-                        provider=provider,
-                        profile=profile,
-                    ): idx
-                    for idx, (rel, local_path) in enumerate(selected)
+                futures = {
+                    pool.submit(contextvars.copy_context().run, publish, item): item.path
+                    for item in inventory
                 }
-                for fut in concurrent.futures.as_completed(future_to_idx):
-                    idx = future_to_idx[fut]
+                for fut in concurrent.futures.as_completed(futures):
                     try:
-                        results_by_idx[idx] = fut.result()
-                    except BaseException as exc:
+                        results[futures[fut]] = fut.result()
+                    except (StorageError, OSError) as exc:
                         if first_error is None:
                             first_error = exc
-            # Preserve deterministic order for both succeeded and partial statuses
-            for idx in sorted(results_by_idx):
-                pf, up_b, sk_b = results_by_idx[idx]
-                bytes_uploaded += up_b
-                bytes_skipped += sk_b
-                published_files.append(pf)
             if first_error is not None:
                 raise first_error
 
-        # Publish completion manifest LAST so interrupted uploads never look complete!
-        manifest_ref = dest_root.join(MANIFEST_FILENAME)
-        manifest_payload = {
+        # Every inventory entry has a verified result before the commit.
+        completed = progress()
+        manifest_ref = root.join(MANIFEST_FILENAME)
+        payload: dict[str, Any] = {
             "schema_version": 1,
             "run_id": run_id,
             "attempt_id": attempt_id,
@@ -668,44 +682,96 @@ def _publish_one_destination(
             "compute_status": compute_status,
             "volume_id": dest.volume_id,
             "published_at": datetime.now(timezone.utc).isoformat(),
-            "total_bytes": sum(f.size for f in published_files),
-            "files": [f.to_dict() for f in published_files],
+            "total_bytes": sum(item.size for item in inventory),
+            "files": [f.to_dict() for f in completed["files"]],
         }
+        if rebuilt_from is not None:
+            payload["rebuilt_from"] = rebuilt_from
         with telemetry.timed("manifest"):
-            commit = _commit_manifest(dest, manifest_payload, manifest_ref, provider, profile)
-        return DestinationStatus(
+            commit = _commit_manifest(dest, payload, manifest_ref, provider, profile, resuming)
+        return replace(
+            status,
+            **completed,
             **commit,
-            name=dest.name,
             status="published",
-            required=dest.required,
-            retention=dest.retention,
-            target_uri=redact_uri(dest_root.uri),
-            target_profile=dest_root.profile,
-            manifest_uri=redact_uri(manifest_ref.uri),
-            volume_id=dest.volume_id,
-            files=tuple(published_files),
-            bytes_uploaded=bytes_uploaded,
-            bytes_skipped=bytes_skipped,
             error=None,
+            manifest_uri=redact_uri(manifest_ref.uri),
             retry_requires_original_worker=False,
         )
     except (StorageError, OSError) as exc:
-        partial_status = "partial" if published_files else "failed"
-        return DestinationStatus(
-            name=dest.name,
-            status=partial_status,
-            required=dest.required,
-            retention=dest.retention,
-            target_uri=redact_uri(dest_root.uri),
-            target_profile=dest_root.profile,
-            manifest_uri=None,  # manifest deliberately NOT written on failure!
-            volume_id=dest.volume_id,
-            files=tuple(published_files),
-            bytes_uploaded=bytes_uploaded,
-            bytes_skipped=bytes_skipped,
+        if sources is None and isinstance(exc, StorageNotFoundError):
+            raise StorageNotFoundError(
+                f"Cannot resume {dest.name!r} without the original worker or a retained source."
+            ) from exc
+        return replace(
+            status,
+            **progress(),
+            status="partial" if results else "failed",
             error=f"{type(exc).__name__}: {exc}",
-            retry_requires_original_worker=ephemeral_worker,
         )
+
+
+def _plan_destinations(
+    files: Mapping[str, Path],
+    destinations: Sequence[OutputDestination],
+    rid: str,
+    aid: str,
+    ephemeral_worker: bool,
+) -> list[DestinationStatus]:
+    # Snapshot each selected file once, before any destination can change it.
+    snapshots: dict[str, Union[_InventoryFile, Exception]] = {}
+    plans = []
+    for dest in destinations:
+        selection = dest.selection_filter
+        root = dest.attempt_root(rid, aid)
+        inventory = []
+        error = None
+        for rel, path in files.items():
+            if not selection.matches(rel):
+                continue
+            if rel not in snapshots:
+                try:
+                    with telemetry.timed("digest"):
+                        info = parse_ref(path).stat()
+                    if info.size is None or not info.digest:
+                        raise StorageIntegrityError(f"Cannot snapshot {rel!r}.")
+                    snapshots[rel] = _InventoryFile(rel, info.size, info.digest)
+                except (StorageError, OSError) as exc:
+                    snapshots[rel] = exc
+            snapshot = snapshots[rel]
+            if isinstance(snapshot, Exception):
+                error = f"{type(snapshot).__name__}: {snapshot}"
+                break
+            inventory.append(snapshot)
+        plans.append(
+            DestinationStatus(
+                name=dest.name,
+                status="failed" if error else "pending",
+                error=error,
+                required=dest.required,
+                retention=dest.retention,
+                retention_profile=dest.retention_profile,
+                grace_seconds=dest.grace_seconds,
+                target_uri=redact_uri(root.uri),
+                target_profile=root.profile,
+                volume_id=dest.volume_id,
+                isolate_runs=dest.isolate_runs,
+                selection=selection,
+                inventory=None if error else tuple(inventory),
+                retry_requires_original_worker=ephemeral_worker,
+            )
+        )
+    return plans
+
+
+def _available_files(status: DestinationStatus) -> dict[_InventoryFile, PublishedFile]:
+    return {_InventoryFile(f.path, f.size, f.sha256): f for f in status.files if f.verified}
+
+
+def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationStatus]]) -> None:
+    names = [d.name for d in destinations]
+    if len(names) != len(set(names)):
+        raise StorageConfigError("OutputDestination names must be unique.")
 
 
 def publish_outputs(
@@ -726,45 +792,59 @@ def publish_outputs(
     Returns a compact, redacted :class:`PublicationReceipt` with independent
     compute and per-destination statuses. Never deletes local or retained data.
     """
-    names = [d.name for d in destinations]
-    if len(names) != len(set(names)):
-        raise StorageConfigError("OutputDestination names must be unique.")
-
+    _validate_names(destinations)
     rid = run_id or uuid.uuid4().hex
     aid = attempt_id or f"attempt-{uuid.uuid4().hex[:8]}"
-    files = _scan_output_tree(Path(out_dir))
-    overlaps = detect_destination_overlaps([rel for rel, _ in files], destinations)
+    files = dict(_scan_output_tree(Path(out_dir)))
+    overlaps = detect_destination_overlaps(list(files), destinations)
 
     with telemetry.measure() as stats:
+        plans = _plan_destinations(files, destinations, rid, aid, ephemeral_worker)
         statuses: list[DestinationStatus] = []
-        for dest in destinations:
+        for dest, plan in zip(destinations, plans):
+            if plan.error is not None:
+                statuses.append(plan)
+                continue
+            if dest.volume_id is not None and volume_id_resolver is not None:
+                live_id = volume_id_resolver(dest.attempt_root(rid, aid))
+                if live_id != dest.volume_id:
+                    statuses.append(
+                        replace(
+                            plan,
+                            status="failed",
+                            error=(
+                                f"Volume identity changed: expected {dest.volume_id!r}, "
+                                f"got {live_id!r} (refusing to publish into recreated volume)."
+                            ),
+                        )
+                    )
+                    continue
             statuses.append(
                 _publish_one_destination(
                     dest,
+                    plan,
                     files,
                     run_id=rid,
                     attempt_id=aid,
                     compute_status=compute_status,
-                    ephemeral_worker=ephemeral_worker,
-                    volume_id_resolver=volume_id_resolver,
                     max_workers=max_workers,
                 )
             )
 
-    # If at least one durable retained destination succeeded with all files, retry
-    # of other destinations does NOT require the original ephemeral worker!
-    all_rel_paths = {rel for rel, _ in files}
-    durable_complete_exists = any(
-        s.status == "published"
-        and s.retention == "retain"
-        and all_rel_paths.issubset({f.path for f in s.files})
-        for s in statuses
-    )
-    if durable_complete_exists:
-        statuses = [
-            replace(s, retry_requires_original_worker=False) if s.status != "published" else s
+    retained = set().union(
+        *(
+            _available_files(s)
             for s in statuses
-        ]
+            if s.status == "published" and s.retention == "retain"
+        )
+    )
+    for idx, status in enumerate(statuses):
+        if (
+            status.retry_requires_original_worker
+            and status.inventory is not None
+            and set(status.inventory) <= retained.union(_available_files(status))
+        ):
+            statuses[idx] = replace(status, retry_requires_original_worker=False)
 
     return PublicationReceipt(
         run_id=rid,
@@ -781,6 +861,51 @@ def publish_outputs(
     )
 
 
+def _validate_retry(
+    receipt: PublicationReceipt,
+    destinations: Sequence[OutputDestination],
+    volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]],
+) -> None:
+    _validate_names(destinations)
+    _validate_names(receipt.destinations)
+    statuses = {s.name: s for s in receipt.destinations}
+    for dest in destinations:
+        old = statuses.get(dest.name)
+        if old is None:
+            raise StorageConfigError(f"Unknown publication destination {dest.name!r}.")
+        root = dest.attempt_root(receipt.run_id, receipt.attempt_id)
+        if old.inventory is None or old.selection is None or old.isolate_runs is None:
+            raise StorageConfigError(
+                f"Cannot resume {dest.name!r} without its original inventory and selection."
+            )
+        if (
+            old.target_uri != redact_uri(root.uri)
+            or old.target_profile != root.profile
+            or old.volume_id != dest.volume_id
+            or old.isolate_runs != dest.isolate_runs
+            or old.selection != dest.selection_filter
+            or old.required != dest.required
+            or old.retention != dest.retention
+            or old.retention_profile != dest.retention_profile
+            or old.grace_seconds != dest.grace_seconds
+        ):
+            raise StorageConflictError(
+                f"Destination identity or selection changed for {dest.name!r}."
+            )
+        if dest.volume_id is not None and volume_id_resolver is not None:
+            live_id = volume_id_resolver(root)
+            if live_id != dest.volume_id:
+                raise StorageConflictError(
+                    f"Volume identity changed for {dest.name!r}: "
+                    f"expected {dest.volume_id!r}, got {live_id!r}."
+                )
+        paths = {item.path for item in old.inventory}
+        if len(paths) != len(old.inventory) or (
+            old.status == "published" and set(old.inventory) != _available_files(old).keys()
+        ):
+            raise StorageConflictError(f"Invalid publication inventory for {dest.name!r}.")
+
+
 def resume_publication(
     receipt: PublicationReceipt,
     destinations: Sequence[OutputDestination],
@@ -790,233 +915,85 @@ def resume_publication(
     volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]] = None,
     max_workers: int = 4,
 ) -> PublicationReceipt:
-    """Safely resume incomplete destination uploads without rerunning user code.
+    """Resume only the original inventory, reusing verified destination files.
 
-    Skips already-verified objects on each target. When the original worker is
-    gone (``out_dir is None``), rebuilds incomplete destinations from a retained
-    durable destination (e.g. the full remote archive). Raises clearly when no
-    durable source exists because the original source was ephemeral.
+    Validate all requested destinations before writing. Prefer a retained
+    archive covering the entire selection, even if a smaller one came first.
     """
-    dest_by_name = {d.name: d for d in destinations}
-    status_by_name = {s.name: s for s in receipt.destinations}
-
-    # Find durable source destination if worker local directory is unavailable
-    source_dest_status: Optional[DestinationStatus] = None
-    if out_dir is None:
-        if durable_source_destination is not None:
-            cand = status_by_name.get(durable_source_destination)
-            if cand is None or cand.status != "published":
-                raise StorageNotFoundError(
-                    f"Durable source destination {durable_source_destination!r} is not published."
-                )
-            source_dest_status = cand
-        else:
-            for cand in receipt.destinations:
-                if cand.status == "published" and cand.retention == "retain" and cand.files:
-                    source_dest_status = cand
-                    break
+    _validate_retry(receipt, destinations, volume_id_resolver)
+    specs = {d.name: d for d in destinations}
+    retained = {
+        s.name: _available_files(s)
+        for s in receipt.destinations
+        if s.status == "published" and s.retention == "retain"
+    }
+    if out_dir is None and durable_source_destination is not None:
+        if durable_source_destination not in retained:
+            raise StorageNotFoundError(
+                f"Durable source destination {durable_source_destination!r} "
+                "is not published or retained."
+            )
+        retained = {durable_source_destination: retained[durable_source_destination]}
 
     updated: list[DestinationStatus] = []
-    for old_status in receipt.destinations:
-        if old_status.status == "published":
-            # Verify destination volume identity hasn't changed if resolver provided
-            dest_spec = dest_by_name.get(old_status.name)
-            if (
-                dest_spec is not None
-                and dest_spec.volume_id is not None
-                and volume_id_resolver is not None
-            ):
-                live_id = volume_id_resolver(
-                    dest_spec.attempt_root(receipt.run_id, receipt.attempt_id)
-                )
-                if live_id != dest_spec.volume_id:
-                    raise StorageConflictError(
-                        f"Volume identity changed for {old_status.name!r}: "
-                        f"expected {dest_spec.volume_id!r}, got {live_id!r}."
-                    )
-            updated.append(old_status)
+    for old in receipt.destinations:
+        dest = specs.get(old.name)
+        if dest is None or old.status == "published":
+            updated.append(old)
             continue
-
-        dest_spec = dest_by_name.get(old_status.name)
-        if dest_spec is None:
-            updated.append(old_status)
-            continue
-
+        assert old.inventory is not None  # checked by _validate_retry
+        sources: dict[str, Union[Path, PublishedFile]] = {}
+        rebuilt_from = None
         if out_dir is not None:
-            resumed_spec = replace(dest_spec, conflict_policy="skip_verified")
-            files = _scan_output_tree(Path(out_dir))
-            updated.append(
-                _publish_one_destination(
-                    resumed_spec,
-                    files,
-                    run_id=receipt.run_id,
-                    attempt_id=receipt.attempt_id,
-                    compute_status=receipt.compute_status,
-                    ephemeral_worker=False,
-                    volume_id_resolver=volume_id_resolver,
-                    max_workers=max_workers,
-                )
+            selection = dest.selection_filter
+            sources.update(
+                (rel, path)
+                for rel, path in _scan_output_tree(Path(out_dir))
+                if selection.matches(rel)
             )
-            continue
-
-        if source_dest_status is None:
-            raise StorageNotFoundError(
-                f"Cannot resume destination {old_status.name!r}: original worker source was "
-                "ephemeral and no published durable source destination is available "
-                "(retry requires original worker or rerunning the job)."
+            extra = sources.keys() - {item.path for item in old.inventory}
+            if extra:
+                updated.append(replace(old, error=f"Unexpected output file {min(extra)!r}."))
+                continue
+        else:
+            # Prefer one complete source. Otherwise fill gaps from filtered
+            # archives and require verified existing objects for any missing paths.
+            selected = next(
+                (
+                    name
+                    for name, available in retained.items()
+                    if all(item in available for item in old.inventory)
+                ),
+                None,
             )
+            contributors = []
+            for name, available in retained.items():
+                if selected is not None and name != selected:
+                    continue
+                missing = [
+                    item for item in old.inventory if item.path not in sources and item in available
+                ]
+                if missing:
+                    contributors.append(name)
+                    sources.update((item.path, available[item]) for item in missing)
+            if contributors:
+                rebuilt_from = contributors[0] if len(contributors) == 1 else contributors
 
         updated.append(
-            _rebuild_destination_from_durable(
-                dest_spec,
-                source_dest_status,
-                receipt=receipt,
-                volume_id_resolver=volume_id_resolver,
+            _publish_one_destination(
+                dest,
+                old,
+                sources if out_dir is not None or retained else None,
+                run_id=receipt.run_id,
+                attempt_id=receipt.attempt_id,
+                compute_status=receipt.compute_status,
+                max_workers=max_workers,
+                resuming=True,
+                rebuilt_from=rebuilt_from,
             )
         )
 
     return replace(receipt, destinations=tuple(updated))
-
-
-def _rebuild_destination_from_durable(
-    dest: OutputDestination,
-    source_status: DestinationStatus,
-    *,
-    receipt: PublicationReceipt,
-    volume_id_resolver: Optional[Callable[[StorageRef], Optional[str]]],
-) -> DestinationStatus:
-    dest_root = dest.attempt_root(receipt.run_id, receipt.attempt_id)
-    dst_provider, dst_profile = resolve_provider(dest_root)
-
-    if dest.volume_id is not None and volume_id_resolver is not None:
-        live_id = volume_id_resolver(dest_root)
-        if live_id != dest.volume_id:
-            raise StorageConflictError(
-                f"Volume identity changed for {dest.name!r}: "
-                f"expected {dest.volume_id!r}, got {live_id!r}."
-            )
-
-    filt = dest.selection_filter
-    matching = [f for f in source_status.files if filt.matches(f.path)]
-    published: list[PublishedFile] = []
-    bytes_uploaded = 0
-    bytes_skipped = 0
-
-    try:
-        for src_file in matching:
-            obj_ref = dest_root.join(src_file.path)
-            existing = _check_existing_verified(obj_ref, src_file.sha256, dst_provider, dst_profile)
-            if existing is not None:
-                bytes_skipped += src_file.size
-                published.append(
-                    PublishedFile(
-                        path=src_file.path,
-                        size=src_file.size,
-                        sha256=src_file.sha256,
-                        uri=redact_uri(obj_ref.uri),
-                        profile=obj_ref.profile,
-                        version=existing[0],
-                        etag=existing[1],
-                        verified=True,
-                    )
-                )
-                continue
-
-            src_ref = parse_ref(
-                src_file.uri,
-                profile=src_file.profile,
-                digest=src_file.sha256,
-                version=src_file.version,
-            )
-            src_provider, src_profile = resolve_provider(src_ref)
-            same_prov = src_provider.name == dst_provider.name and src_ref.scheme == obj_ref.scheme
-            if same_prov and dst_provider.capabilities(dst_profile).remote_copy:
-                info = dst_provider.copy(
-                    src_ref,
-                    obj_ref,
-                    overwrite=True,
-                    src_profile=src_profile,
-                    dst_profile=dst_profile,
-                )
-            else:
-                with src_provider.open_read(src_ref, profile=src_profile) as reader:
-                    raw = reader.read()
-                verify_digest_value(src_file.sha256, compute_sha256_bytes(raw), label=src_file.path)
-                info = dst_provider.put(
-                    obj_ref,
-                    raw,
-                    overwrite=True,
-                    expected_digest=src_file.sha256,
-                    profile=dst_profile,
-                )
-            _verify_remote_object(
-                obj_ref,
-                src_file.sha256,
-                info_digest=info.digest,
-                provider=dst_provider,
-                profile=dst_profile,
-            )
-            bytes_uploaded += src_file.size
-            published.append(
-                PublishedFile(
-                    path=src_file.path,
-                    size=src_file.size,
-                    sha256=src_file.sha256,
-                    uri=redact_uri(obj_ref.uri),
-                    profile=obj_ref.profile,
-                    version=info.version,
-                    etag=info.etag,
-                    verified=True,
-                )
-            )
-
-        manifest_ref = dest_root.join(MANIFEST_FILENAME)
-        manifest_payload = {
-            "schema_version": 1,
-            "run_id": receipt.run_id,
-            "attempt_id": receipt.attempt_id,
-            "destination": dest.name,
-            "complete": True,
-            "compute_status": receipt.compute_status,
-            "rebuilt_from": source_status.name,
-            "volume_id": dest.volume_id,
-            "published_at": datetime.now(timezone.utc).isoformat(),
-            "total_bytes": sum(f.size for f in published),
-            "files": [f.to_dict() for f in published],
-        }
-        commit = _commit_manifest(dest, manifest_payload, manifest_ref, dst_provider, dst_profile)
-        return DestinationStatus(
-            **commit,
-            name=dest.name,
-            status="published",
-            required=dest.required,
-            retention=dest.retention,
-            target_uri=redact_uri(dest_root.uri),
-            target_profile=dest_root.profile,
-            manifest_uri=redact_uri(manifest_ref.uri),
-            volume_id=dest.volume_id,
-            files=tuple(published),
-            bytes_uploaded=bytes_uploaded,
-            bytes_skipped=bytes_skipped,
-            error=None,
-            retry_requires_original_worker=False,
-        )
-    except (StorageError, OSError) as exc:
-        return DestinationStatus(
-            name=dest.name,
-            status="partial" if published else "failed",
-            required=dest.required,
-            retention=dest.retention,
-            target_uri=redact_uri(dest_root.uri),
-            target_profile=dest_root.profile,
-            manifest_uri=None,
-            volume_id=dest.volume_id,
-            files=tuple(published),
-            bytes_uploaded=bytes_uploaded,
-            bytes_skipped=bytes_skipped,
-            error=f"{type(exc).__name__}: {exc}",
-            retry_requires_original_worker=False,
-        )
 
 
 def resolve_published_artifact(

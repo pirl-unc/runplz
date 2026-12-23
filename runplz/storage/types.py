@@ -24,6 +24,7 @@ __all__ = [
     "parse_digest",
     "compute_sha256_bytes",
     "compute_sha256_file",
+    "stream_object",
     "verify_digest_value",
     "redact_uri",
     "reject_secrets_in_uri",
@@ -33,10 +34,12 @@ __all__ = [
 import hashlib
 import io
 import re
+import tempfile
 import threading
 import urllib.parse
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Iterator, Optional, Union
 
@@ -583,7 +586,12 @@ class StorageRef:
         dst_caps = dst_prov.capabilities(dst_prof)
         if if_match is not None or if_none_match:
             dst_caps.require("conditional_write", provider_name=dst_prov.name)
-        if src_prov is dst_prov and src_caps.remote_copy:
+        if (
+            src_prov is dst_prov
+            and src_caps.remote_copy
+            and self.profile == dest.profile
+            and self.scheme == dest.scheme
+        ):
             return src_prov.copy(
                 self,
                 dest,
@@ -596,17 +604,29 @@ class StorageRef:
         # Fallback streaming copy across providers.
         src_caps.require("read", provider_name=src_prov.name)
         dst_caps.require("write", provider_name=dst_prov.name)
-        with self.open("rb") as reader:
-            payload = reader.read()
-        if self.digest is not None:
-            verify_digest_value(self.digest, compute_sha256_bytes(payload), label=self.uri)
-        return dest.put(
-            payload,
-            overwrite=overwrite,
-            if_match=if_match,
-            if_none_match=if_none_match,
-            expected_digest=self.digest,
-        )
+        source = self
+        size = None
+        if src_caps.stat and src_caps.range_read and self.scheme not in ("file", "local"):
+            info = src_prov.stat(self, profile=src_prof)
+            source = replace(
+                self, version=self.version or info.version, digest=self.digest or info.digest
+            )
+            size = info.size
+        # Upload engines may buffer non-seekable streams. Give them a verified
+        # path and clean it up even if a read, verification or upload fails.
+        with tempfile.TemporaryDirectory(prefix="runplz-copy-") as directory:
+            staged = Path(directory) / "payload"
+            with staged.open("wb") as out:
+                digest = stream_object(source, src_prov, src_prof, size=size, output=out)
+            return dst_prov.put(
+                dest,
+                staged,
+                overwrite=overwrite,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                expected_digest=digest,
+                profile=dst_prof,
+            )
 
     def sync_to(
         self,
@@ -827,6 +847,56 @@ class StorageProvider(ABC):
         raise StorageUnsupportedError(
             f"Storage provider {self.name!r} does not implement native remote_copy."
         )
+
+
+def stream_object(
+    ref: StorageRef,
+    provider: StorageProvider,
+    profile: Optional[StorageProfile],
+    *,
+    size: Optional[int],
+    output: Optional[BinaryIO] = None,
+) -> str:
+    """Hash, verify and optionally stage an object in bounded blocks."""
+    digest = hashlib.sha256()
+    total = 0
+
+    def drain(reader: BinaryIO) -> None:
+        nonlocal total
+        while chunk := reader.read(65536):
+            total += len(chunk)
+            if size is not None and total > size:
+                raise StorageIntegrityError(f"Excess data for {redact_uri(ref.uri)}.")
+            digest.update(chunk)
+            if output is not None:
+                output.write(chunk)
+
+    # Some providers buffer an entire request before returning a reader.
+    if size and provider.capabilities(profile).range_read and ref.scheme not in ("file", "local"):
+        from runplz.storage.ranges import worker_budget
+
+        budget = worker_budget() if ref.scheme == "gs" else None
+        block = 8 * 1024**2
+        if budget is not None:
+            block = min(block, budget.max_bytes)
+        for pos in range(0, size, block):
+            length = min(block, size - pos)
+            with (
+                budget.stream(length, None) if budget else nullcontext(),
+                provider.open_read(ref, profile=profile, offset=pos, length=length) as reader,
+            ):
+                drain(reader)
+                if total != pos + length:
+                    raise StorageIntegrityError(f"Wrong range size for {redact_uri(ref.uri)}.")
+    else:
+        with provider.open_read(ref, profile=profile) as reader:
+            drain(reader)
+    if size is not None and total != size:
+        raise StorageIntegrityError(f"Wrong size for {redact_uri(ref.uri)}.")
+    actual = "sha256:" + digest.hexdigest()
+    if ref.digest is not None:
+        verify_digest_value(ref.digest, actual, label=redact_uri(ref.uri))
+    return actual
 
 
 def read_payload_bytes(data: Union[bytes, bytearray, Path, BinaryIO]) -> bytes:
