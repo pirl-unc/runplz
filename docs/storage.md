@@ -48,6 +48,11 @@ Runplz. Republishing a directory skips both and writes a new manifest last.
 Nested files with the same name are ordinary artifacts. Filenames containing
 `#`, `?` or literal percent escapes survive a receipt round trip.
 
+Each destination needs a distinct manifest path, even when its filters
+select disjoint files. Runplz rejects duplicate attempt prefixes before
+publication and checks all recorded destinations on retry. New manifests
+retain the compute exit code for recovery after the worker exits.
+
 Use the original destination specifications. You can retry a subset by
 name. Runplz checks the resolved attempt prefix, named storage profile,
 volume identity, run isolation, filters, required flag and retention settings
@@ -89,8 +94,29 @@ writer raises `StorageConflictError` and removes its own staging file.
 Use a local filesystem supporting hard links for these downloads.
 HTTPS `materialize()` streams into a sibling staging file in 64 KiB blocks,
 checks the advertised length and any requested digest, then commits.
+For HTTP and HTTPS, use the exact version from `stat()` to pin a read.
+The final response must include the matching ETag or, when the server
+provides no ETag, the matching Last-Modified value. Whole-object S3
+downloads also reject partial responses and mismatched declared lengths.
+
 An SFTP directory sync fails if its source is missing or unreadable.
 An accessible empty directory is a valid zero-file transfer.
+
+## Input cache
+
+`runplz.storage.https.InputCache` binds a single input to its resolved
+local path or named storage configuration. Rotating credentials preserves
+the key. Changing a mount mapping, endpoint or relative path's working
+directory can select a different entry. **Refill single-input caches once
+online after upgrading to 5.25.2** before depending on offline reuse.
+Earlier entries cannot prove that their ranges came from one version.
+
+A partial download resumes only when its version, total size and saved
+byte count still match. Each range must match the selected version and
+cover the requested bytes for a known-length file. An HTTPS response with
+no declared length streams directly into the cache staging area on a
+fresh, unbudgeted fetch. To detect changes beyond the guarantees of a
+server's validators, supply a SHA-256 digest.
 
 ## Conditional SSH and SFTP writes
 

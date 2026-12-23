@@ -14,6 +14,7 @@ __all__ = [
     "prepare_run",
     "record_launch",
     "read_receipt",
+    "poll_status",
     "status",
     "tail",
     "kill",
@@ -36,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
+from runplz.backends.status import BackendStatus
 from runplz.storage import (
     StorageConfigError,
     StoragePermissionError,
@@ -218,6 +220,19 @@ def _decode_log_chunk(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _probe_status(receipt: dict) -> BackendStatus:
+    try:
+        payload = _worker_json_request(receipt, "GET", f"/runs/{receipt['run_id']}/logs?offset=0")
+    except RuntimeError as exc:
+        return BackendStatus("unconfirmed", detail=str(exc))
+    return BackendStatus(str(payload.get("status") or "unknown"), payload.get("exitCode"))
+
+
+def poll_status(outputs_dir: Path) -> BackendStatus:
+    """Read the worker's process state and exit code."""
+    return _probe_status(read_receipt(outputs_dir))
+
+
 def status(outputs_dir: Path) -> int:
     """Print status for a detached Cloudflare run and return an exit code."""
     receipt = read_receipt(outputs_dir)
@@ -228,36 +243,23 @@ def status(outputs_dir: Path) -> int:
     print(f"bucket: r2://{receipt['bucket_name']}{receipt['remote_path']}")
     print(f"launch_state: {receipt.get('launch_state', 'unknown')}")
 
-    try:
-        payload = _worker_json_request(receipt, "GET", f"/runs/{run_id}/logs?offset=0")
-    except RuntimeError as exc:
-        print(f"state: unconfirmed ({exc})")
+    result = _probe_status(receipt)
+    if result.state == "unconfirmed":
+        print(f"state: unconfirmed ({result.detail})")
         return 2
+    state, code = result.outcome()
+    if result.state == "exited":
+        label = state if code is not None else "exited"
+        print(f"state: {label} (exit_code={code if code is not None else 'unknown'})")
+    else:
+        print(f"state: {result.state}")
 
-    raw_status = str(payload.get("status") or "unknown")
-    exit_code = payload.get("exitCode")
     from runplz.metrics import format_metrics_summary, read_receipt_metrics
 
     summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
-    if raw_status == "exited":
-        if exit_code == 0:
-            print("state: succeeded (exit_code=0)")
-            if summary:
-                print(f"metrics: {summary}")
-            return 0
-        if exit_code is not None:
-            print(f"state: failed (exit_code={exit_code})")
-            if summary:
-                print(f"metrics: {summary}")
-            return 1
-        print("state: exited (exit_code=unknown)")
-        if summary:
-            print(f"metrics: {summary}")
-        return 0
-    print(f"state: {raw_status}")
     if summary:
         print(f"metrics: {summary}")
-    return 0
+    return int(result.state == "exited" and state == "failed")
 
 
 def tail(outputs_dir: Path, *, lines: int = 120, follow: bool = False) -> int:

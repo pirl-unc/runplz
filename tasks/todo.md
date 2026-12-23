@@ -869,3 +869,40 @@ now create valid inputs. Format, lint, 464 backend tests and the targeted
 62-test fanout and recovery run passed. Twine checked both distributions,
 all 65 packaged modules matched the checkout, and 104 tests passed using
 the wheel. The PR and release logs record full-suite and CI results.
+
+## 5.25.2 — Verified transfers and structured run outcomes
+
+- [x] Reproduce #386–393 on 5.25.1 with offline HTTP bodies, changing
+  validators and cache roots, aliased output directories, actual launch
+  records and controlled provider probes. Keep the cloud guard in place.
+- [x] Make whole-object HTTP response checks shared by full S3 reads and
+  streamed downloads. Check status and declared size before commit. Apply
+  the same HTTPS version rule to HEAD, full GET and ranged GET. Preserve
+  redirects, byte caps, HTTP error handling and temporary-file cleanup.
+- [x] Bind each cache fill and partial to one source, validator and length.
+  Invalidate incomplete or changed transfers before cache promotion. Reuse
+  bounded streaming for lengthless HTTPS. Preserve resume budgets, offline
+  hits and digest checks. Share non-secret location identity with publication
+  and reject overlapping manifest targets before writing, including retries.
+- [x] Replace stdout parsing with structured backend probes used by the CLI
+  and reattach. Keep exact exit codes and keep paths and diagnostics out of
+  classification. Use one GCP publication recovery decision for status and
+  polling, requiring evidence for required outputs and surfacing optional
+  failures separately. Check missing evidence and unsuccessful compute.
+- [x] Preserve compute exit codes in new and rebuilt manifests (#394).
+  Accept older matching manifests that lack the field. Check failed jobs
+  through the original receipt, recovered receipt and detached wait.
+- [x] Document the cache migration and recovery contract, bump to 5.25.2,
+  review the diff and run format, lint, type and wheel checks.
+- [ ] Gate merge on the full offline suite and PR checks. Deploy from
+  clean main and verify PyPI, the tag, CI and linked issues.
+
+### Review
+
+The eight initial reproductions gave 32 failures and 10 passing controls
+on 5.25.1. Recovery also lost exit code 137 in a separate local round trip.
+The fixed round trip returned 137. Real stdlib HTTP truncation preserved
+the old file. A generated 32 MiB lengthless cache fill peaked at 146 KiB
+of traced allocations, down from 64.1 MiB. Twine and pip checks passed.
+All 66 modules matched the wheel and 222 tests passed from that wheel.
+The PR and deployment logs record the full-suite and release checks.

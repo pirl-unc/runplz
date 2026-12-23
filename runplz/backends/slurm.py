@@ -13,6 +13,7 @@ __all__ = [
     "run",
     "prepare_fanout",
     "list_jobs",
+    "poll_status",
     "status",
     "tail",
     "kill",
@@ -56,6 +57,7 @@ from runplz.backends.ssh_common import (
     rsync_transport_flags,
     ssh_cmd_opts,
 )
+from runplz.backends.status import BackendStatus
 from runplz.config import (
     SlurmConfig,
     apply_backend_config_overrides,
@@ -1168,19 +1170,31 @@ def list_jobs(
     return parse_squeue_rows(r.stdout or "", host=slurm_host)
 
 
-def status(outputs_dir: Path) -> int:
-    """Print status for a detached or completed Slurm run."""
-    receipt = _read_receipt(outputs_dir)
+def _probe_status(receipt: dict) -> tuple[BackendStatus, Optional[SlurmAccountingResult]]:
     job_id = str(receipt["slurm_job_id"])
     host = receipt.get("host")
     ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
     qstate = _query_squeue_state(job_id, host=host, ssh_opts=ssh_opts)
     if qstate is not None:
-        print(f"slurm job {job_id} ({receipt.get('run_id')}): {qstate}")
-        return 0
+        return BackendStatus(qstate), None
     acct = _query_sacct_accounting(job_id, host=host, ssh_opts=ssh_opts)
-    final_state, exit_code = acct.state, acct.exit_code
-    print(f"slurm job {job_id} ({receipt.get('run_id')}): {final_state} (exit={exit_code})")
+    return BackendStatus(acct.state, acct.exit_code), acct
+
+
+def poll_status(outputs_dir: Path) -> BackendStatus:
+    """Read the scheduler state, falling back to accounting after queue exit."""
+    return _probe_status(_read_receipt(outputs_dir))[0]
+
+
+def status(outputs_dir: Path) -> int:
+    """Print status for a detached or completed Slurm run."""
+    receipt = _read_receipt(outputs_dir)
+    result, acct = _probe_status(receipt)
+    label = f"slurm job {receipt['slurm_job_id']} ({receipt.get('run_id')}): {result.state}"
+    if acct is None:
+        print(label)
+        return 0
+    print(f"{label} (exit={result.exit_code})")
     existing_metrics = (
         receipt.get("metrics") if isinstance(receipt.get("metrics"), Mapping) else None
     )

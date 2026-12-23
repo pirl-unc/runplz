@@ -28,8 +28,9 @@ from runplz import (
 from runplz.backends import gcp, ssh_common
 from runplz.backends.provisioning import CloudCliError
 from runplz.backends.ssh_common import SshOptions
+from runplz.backends.status import BackendStatus
 from runplz.errors import classify_failure
-from runplz.runs import ManifestNotFound, _classify_event_state, _poll_detached_backend_text
+from runplz.runs import ManifestNotFound, _classify_event_state
 
 
 def test_disk_full_error_classification_and_exports():
@@ -372,7 +373,7 @@ def test_reattach_gcp_detached_states_and_wait(tmp_path, monkeypatch):
     monkeypatch.setattr(
         gcp,
         "recover_publication",
-        lambda _l, _n: SimpleNamespace(compute_status="succeeded"),
+        lambda _l, _n: SimpleNamespace(compute_status="succeeded", compute_exit_code=0),
     )
     monkeypatch.setattr("runplz.runs.time.sleep", lambda _s: None)
 
@@ -409,7 +410,7 @@ def test_reattach_gcp_detached_states_and_wait(tmp_path, monkeypatch):
     monkeypatch.setattr(
         gcp,
         "recover_publication",
-        lambda _l, _n: SimpleNamespace(compute_status="failed"),
+        lambda _l, _n: SimpleNamespace(compute_status="failed", compute_exit_code=1),
     )
     assert handle.poll()["state"] == "failed"
 
@@ -458,18 +459,17 @@ def test_reattach_ssh_and_other_backends_and_helpers(tmp_path, monkeypatch):
         "other",
     )
 
-    # Non-SSH backend text normalization coverage.
-    for text, expected_state in [
-        ("state: COMPLETED\n", "succeeded"),
-        ("job PREEMPTED\n", "preempted"),
-        ("state: TIMEOUT\n", "timed_out"),
-        ("state: FAILED\n", "failed"),
-        ("state: CANCELLED\n", "stopped"),
-        ("state: RUNNING\n", "running"),
-        ("mystery\n", "unknown"),
+    # Only the structured state can decide the outcome.
+    for raw, expected in [
+        ("COMPLETED", "succeeded"),
+        ("PREEMPTED", "preempted"),
+        ("TIMEOUT", "timed_out"),
+        ("FAILED", "failed"),
+        ("CANCELLED", "stopped"),
+        ("RUNNING", "running"),
+        ("not completed", "unknown"),
     ]:
-        mod = SimpleNamespace(status=lambda _p, t=text: print(t))
-        assert _poll_detached_backend_text(mod, tmp_path)[0] == expected_state
+        assert BackendStatus(raw, detail="completed").outcome()[0] == expected
 
     # SSH reattach with run_id_override + timeout fallback to local snapshot + timed_out error.
     out = tmp_path / "ssh_run"
@@ -520,6 +520,151 @@ def test_reattach_ssh_and_other_backends_and_helpers(tmp_path, monkeypatch):
     _write_manifest(slurm_dir, {"backend": "slurm", "run_id": "slurm-1"})
     monkeypatch.setattr(
         "runplz.runs._detached_backend_module",
-        lambda _b: SimpleNamespace(status=lambda _p: print("status: COMPLETED")),
+        lambda _b: SimpleNamespace(poll_status=lambda _p: BackendStatus("COMPLETED")),
     )
     assert reattach(slurm_dir).poll()["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("directory", ["completed", "error-free", "preempted", "normal"])
+@pytest.mark.parametrize("pending", [True, False])
+def test_reattach_uses_backend_state_and_exit_code(
+    tmp_path, directory, pending, monkeypatch, capsys
+):
+    from runplz.backends import modal_runs
+
+    out = tmp_path / directory
+    path, data = modal_runs.prepare_run(out, "demo", "job", "outputs")
+    data.update(
+        app_id="ap-app",
+        function_id="fu-function",
+        call_id="fc-call",
+        volume_id="vo-v",
+        environment="dev",
+        launch_state="submitted",
+    )
+    modal_runs._write(path, data)
+    result = {"state": "pending"} if pending else {"state": "failed", "exit_code": 137}
+    monkeypatch.setattr(modal_runs, "_bounded_worker", lambda *a, **kw: result)
+    handle = reattach(out)
+    info = handle.poll()
+    assert info["state"] == ("running" if pending else "failed")
+    assert info["exit_code"] == (None if pending else 137)
+    with pytest.raises(TimeoutError if pending else OutOfMemoryError):
+        handle.wait(timeout_s=0)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "required,compute,expected",
+    [
+        (False, "succeeded", "succeeded"),
+        (True, "succeeded", "deleted"),
+        (False, "failed", "failed"),
+    ],
+)
+def test_gcp_after_teardown_uses_required_outputs(
+    tmp_path, monkeypatch, required, compute, expected, capsys
+):
+    from runplz import storage
+    from runplz.storage.publication import publish_outputs
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    out = tmp_path / "controller"
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "data").write_bytes(b"ok")
+    primary = storage.output(tmp_path / "primary", name="primary")
+    other = storage.output(tmp_path / "other", name="other", required=required)
+    specs = [primary, other]
+    launch = dict(
+        backend="gcp",
+        run_id="test",
+        detached=True,
+        target="fake",
+        remote_paths={},
+        gcp=dict(instance="vm", project="p", zone="z", on_finish="delete"),
+    )
+    gcp._save_launch(out, launch, None, specs)
+    other.attempt_root("test", "detached").join("data").put(b"conflict")
+    code = 137 if compute == "failed" else 0
+    rc = publish_outputs(
+        src,
+        specs,
+        run_id="test",
+        attempt_id="detached",
+        compute_status=compute,
+        compute_exit_code=code,
+    )
+    assert rc.delivery_ok == (not required)
+    monkeypatch.setattr(gcp, "instance_state", lambda _: "DELETED")
+    status = reattach(out).wait(timeout_s=0, raise_on_error=False)
+    assert status["state"] == expected
+    assert "other" in status["detail"]
+    if not required:
+        assert status["exit_code"] == code
+        if code == 137:
+            with pytest.raises(OutOfMemoryError):
+                reattach(out).wait(timeout_s=0)
+    observed = []
+    monkeypatch.setattr(gcp.monitor, "observe", lambda path, state, **kw: observed.append(state))
+    assert gcp.status(out) == 0
+    assert "publication other: unavailable" in capsys.readouterr().out
+    assert observed[-1] == ("unknown" if required else expected)
+
+
+def test_reattach_slurm_uses_accounting_even_with_misleading_run_id(tmp_path, monkeypatch):
+    from runplz.backends import slurm
+
+    _write_manifest(
+        tmp_path, {"backend": "slurm", "run_id": "completed-preempted", "slurm_job_id": "9"}
+    )
+    monkeypatch.setattr(slurm, "_query_squeue_state", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        slurm,
+        "_query_sacct_accounting",
+        lambda *a, **kw: slurm.SlurmAccountingResult(state="FAILED", exit_code=7),
+    )
+    handle = reattach(tmp_path)
+    assert handle.poll()["exit_code"] == 7
+    with pytest.raises(RuntimeError) as err:
+        handle.wait(timeout_s=0)
+    assert type(err.value) is RuntimeError
+    monkeypatch.setattr(
+        slurm,
+        "_query_sacct_accounting",
+        lambda *a, **kw: slurm.SlurmAccountingResult(state="OUT_OF_MEMORY"),
+    )
+    with pytest.raises(OutOfMemoryError):
+        handle.wait(timeout_s=0)
+
+
+def test_reattach_cloudflare_preserves_exit_code(tmp_path, monkeypatch):
+    from runplz.backends import cloudflare_runs
+
+    cloudflare_runs.prepare_run(
+        tmp_path,
+        app_name="test",
+        function_name="job",
+        bucket_name="completed",
+        worker_name="preempted",
+        worker_url="https://example.org",
+        token_path=tmp_path / "token",
+    )
+    monkeypatch.setattr(
+        cloudflare_runs, "_worker_json_request", lambda *a: {"status": "exited", "exitCode": 124}
+    )
+    with pytest.raises(JobTimeoutError) as err:
+        reattach(tmp_path).wait(timeout_s=0)
+    assert err.value.exit_code == 124
+
+
+def test_reattach_colab_requires_worker_result(tmp_path, monkeypatch):
+    from runplz.backends import colab
+
+    _write_manifest(tmp_path, {"backend": "colab", "run_id": "job", "session": "completed"})
+    state = {"done": True}
+    monkeypatch.setattr(colab, "_probe_remote_state", lambda *a: state)
+    handle = reattach(tmp_path)
+    assert handle.poll()["state"] == "unknown"
+    state["receipt"] = {"exit_code": 7}
+    assert handle.wait(timeout_s=0, raise_on_error=False)["exit_code"] == 7

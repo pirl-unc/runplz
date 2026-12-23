@@ -399,3 +399,46 @@ def test_profile_binding_survives_worker_and_credential_changes(pair, tmp_path, 
             resume_publication(storage.PublicationReceipt.from_dict(legacy), [spec])
     finally:
         storage.unregister_profile(profile.name)
+
+
+@pytest.mark.parametrize("isolate", [True, False])
+def test_conflicting_markers_rejected_before_transfer(tmp_path, pair, isolate):
+    root = tmp_path / "dest"
+    root.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(root, target_is_directory=True)
+    specs = [
+        storage.OutputDestination(
+            name,
+            storage.ref(path, kind="prefix"),
+            include=(pattern,),
+            conflict_policy="overwrite",
+            isolate_runs=isolate,
+        )
+        for name, path, pattern in (("left", root, "payload"), ("right", link, "*.idx"))
+    ]
+    with pytest.raises(storage.StorageConfigError, match="manifest"):
+        publish_outputs(pair, specs)
+    assert not list(root.iterdir())
+
+
+def test_resume_checks_omitted_manifest_and_legacy_exit_code(pair, tmp_path):
+    target = destination("one", tmp_path / "one")
+    target.target.join("payload").put(pair / "payload")
+    receipt = publish_outputs(pair, [target], compute_status="failed", compute_exit_code=7)
+    assert not receipt.delivery_ok
+    first = receipt.destinations[0]
+    ambiguous = replace(receipt, destinations=(first, replace(first, name="another")))
+    with pytest.raises(storage.StorageConfigError, match="manifest"):
+        resume_publication(ambiguous, [target], out_dir=pair)
+    marker = tmp_path / "one" / MANIFEST_FILENAME
+    assert not marker.exists()
+    assert resume_publication(receipt, [target], out_dir=pair).delivery_ok
+    data = json.loads(marker.read_text())
+    assert data.pop("compute_exit_code") == 7
+    assert not resume_publication(
+        replace(receipt, compute_exit_code=8), [target], out_dir=pair
+    ).delivery_ok
+    marker.write_text(json.dumps(data))
+    assert resume_publication(receipt, [target], out_dir=pair).delivery_ok
+    assert "compute_exit_code" not in json.loads(marker.read_text())

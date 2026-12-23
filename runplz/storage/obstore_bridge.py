@@ -306,6 +306,7 @@ class ObstoreAdapter:
                 dest,
                 overwrite=overwrite,
                 expected_digest=expected_digest or ref.digest,
+                expected_size=meta.get("size"),
                 label=ref.uri,
             )
         except StorageError:

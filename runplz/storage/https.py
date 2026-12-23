@@ -39,7 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Generator, Optional, Union
 
@@ -53,7 +53,7 @@ from runplz.storage.errors import (
     StorageUnsupportedError,
 )
 from runplz.storage.local import commit_staged_file, write_stream_atomic
-from runplz.storage.registry import resolve_provider
+from runplz.storage.registry import get_profile, resolve_provider
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -64,6 +64,7 @@ from runplz.storage.types import (
     StorageRef,
     compute_sha256_file,
     parse_digest,
+    profile_identity,
     redact_uri,
     verify_digest_value,
 )
@@ -90,6 +91,10 @@ class HttpStreamResponse:
             if k.lower() == low:
                 return v
         return default
+
+    @property
+    def version(self) -> Optional[str]:
+        return self.header("ETag") or self.header("Last-Modified")
 
     def read(self, size: int = -1) -> bytes:
         chunk = self.body.read(size)
@@ -282,21 +287,23 @@ class HttpsStorageProvider(StorageProvider):
         scheme = opts.get("auth_scheme", "Bearer")
         return {"Authorization": f"{scheme} {secret}" if scheme else secret}
 
-    def _request_with_redirects(
+    @contextmanager
+    def _response(
         self,
         method: str,
-        url: str,
-        headers: dict[str, str],
-        *,
+        ref: StorageRef,
         profile: Optional[StorageProfile],
-    ) -> tuple[HttpStreamResponse, str]:
+        headers: Optional[dict[str, str]] = None,
+    ) -> Generator[tuple[HttpStreamResponse, str], None, None]:
+        """Follow redirects and validate the final response before exposing its body."""
+        url = self._validate_url(ref, profile)
         opts = self._opts(profile)
         allow_http = self._allow_http or opts.get("allow_http") == "true"
         max_redir = int(opts.get("max_redirects", str(self._max_redirects)))
         timeout = float(opts.get("timeout_s", str(self._timeout_s)))
 
         cur_url = url
-        cur_headers = dict(headers)
+        cur_headers = {**self._auth_headers(profile), **(headers or {})}
         orig_origin = _origin(cur_url)
 
         for hop in range(max_redir + 1):
@@ -328,14 +335,20 @@ class HttpsStorageProvider(StorageProvider):
                         f"Exceeded max_redirects={max_redir} fetching {redact_uri(url)}."
                     )
                 continue
-            return resp, cur_url
+            try:
+                if ref.version is not None and 200 <= resp.status < 300:
+                    if ref.version != resp.version:
+                        raise StorageConflictError(
+                            f"Missing or changed HTTP version for {redact_uri(cur_url)}."
+                        )
+                yield resp, cur_url
+                return
+            finally:
+                resp.close()
         raise StorageTransientError(f"Redirect loop for {redact_uri(url)}.")  # pragma: no cover
 
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
-        url = self._validate_url(ref, profile)
-        headers = self._auth_headers(profile)
-        resp, final_url = self._request_with_redirects("HEAD", url, headers, profile=profile)
-        try:
+        with self._response("HEAD", ref, profile) as (resp, final_url):
             if resp.status != 200:
                 _raise_for_http_status(resp.status, final_url)
             raw_len = resp.header("Content-Length")
@@ -350,14 +363,12 @@ class HttpsStorageProvider(StorageProvider):
                 ref=ref,
                 size=size,
                 is_dir=False,
-                version=etag or last_mod,
+                version=resp.version,
                 etag=etag,
                 modified_at=last_mod,
                 content_type=resp.header("Content-Type"),
                 metadata=tuple(meta),
             )
-        finally:
-            resp.close()
 
     def list(
         self,
@@ -390,14 +401,13 @@ class HttpsStorageProvider(StorageProvider):
         if length == 0:
             return io.BytesIO(b"")
 
-        url = self._validate_url(ref, profile)
         opts = self._opts(profile)
         fallback_ok = (
             allow_full_fallback
             if allow_full_fallback is not None
             else (opts.get("allow_full_fallback") == "true")
         )
-        headers = self._auth_headers(profile)
+        headers: dict[str, str] = {}
         ranged = offset > 0 or length is not None
         if ranged:
             if length is not None:
@@ -407,12 +417,15 @@ class HttpsStorageProvider(StorageProvider):
             if if_range:
                 headers["If-Range"] = if_range
 
-        resp, final_url = self._request_with_redirects("GET", url, headers, profile=profile)
-        try:
+        with self._response("GET", ref, profile, headers) as (resp, final_url):
             if resp.status == 416:
                 cr = resp.header("Content-Range") or ""
                 m = _CONTENT_RANGE_UNSAT_RE.match(cr.strip())
-                if m and offset >= int(m.group(1)):
+                if ranged and m and offset >= int(m.group(1)):
+                    if ref.version and (ref.version != resp.version or offset > int(m.group(1))):
+                        raise StorageConflictError(
+                            f"Unverified HTTP EOF for {redact_uri(final_url)}."
+                        )
                     return io.BytesIO(b"")
                 raise StorageIntegrityError(
                     f"HTTP 416 Range Not Satisfiable ({cr!r}) for {redact_uri(final_url)}."
@@ -463,8 +476,6 @@ class HttpsStorageProvider(StorageProvider):
                 resp, expected_len=expected_cl, max_bytes=max_bytes, url=final_url
             )
             return io.BytesIO(data)
-        finally:
-            resp.close()
 
     def _read_bounded(
         self,
@@ -522,11 +533,7 @@ class HttpsStorageProvider(StorageProvider):
             raise StorageConflictError(
                 f"Destination {dest_path} already exists (pass overwrite=True to replace)."
             )
-        url = self._validate_url(ref, profile)
-        resp, final_url = self._request_with_redirects(
-            "GET", url, self._auth_headers(profile), profile=profile
-        )
-        try:
+        with self._response("GET", ref, profile) as (resp, final_url):
             if resp.status != 200:
                 _raise_for_http_status(resp.status, final_url)
             raw = resp.header("Content-Length")
@@ -542,8 +549,6 @@ class HttpsStorageProvider(StorageProvider):
             return MaterializeResult(
                 ref=ref, local_path=dest_path, bytes_written=staged.st_size, digest=digest
             )
-        finally:
-            resp.close()
 
     def put(
         self,
@@ -751,11 +756,100 @@ class CacheResult:
     attempts: tuple[MirrorAttempt, ...] = field(default_factory=tuple)
 
 
+class _CacheEntry:
+    """One key's lock, verified file, and resumable staging area."""
+
+    def __init__(self, root: Path, key: str):
+        directory = root / key[:2]
+        directory.mkdir(parents=True, exist_ok=True)
+        self.key = key
+        self.path = directory / f"{key}.blob"
+        self.meta = directory / f"{key}.meta.json"
+        self.part = directory / f"{key}.part"
+        self.checkpoint = directory / f"{key}.part.meta.json"
+
+    @contextmanager
+    def locked(self) -> Generator[None, None, None]:
+        with self.path.with_suffix(".lock").open("a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def verified_hit(self, expected_digest: Optional[str]) -> Optional[CacheResult]:
+        if not self.path.is_file() or not self.meta.is_file():
+            return None
+        try:
+            meta = json.loads(self.meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        size = self.path.stat().st_size
+        if not isinstance(meta, dict) or meta.get("size") != size:
+            return None
+        actual = compute_sha256_file(self.path)
+        if actual != meta.get("digest") or (
+            expected_digest is not None and actual != expected_digest
+        ):
+            return None
+        return CacheResult(
+            path=self.path,
+            cache_key=self.key,
+            digest=actual,
+            size=size,
+            from_cache=True,
+            bytes_transferred=0,
+            source_uri=str(meta.get("source_uri") or ""),
+        )
+
+    def discard_partial(self) -> None:
+        self.part.unlink(missing_ok=True)
+        self.checkpoint.unlink(missing_ok=True)
+
+    def resume_offset(self, version: Optional[str], size: Optional[int]) -> int:
+        if version and self.part.is_file() and self.checkpoint.is_file():
+            try:
+                offset = self.part.stat().st_size
+                saved = json.loads(self.checkpoint.read_text(encoding="utf-8"))
+                if (size is None or offset <= size) and saved == {
+                    "version": version,
+                    "size": size,
+                    "bytes": offset,
+                }:
+                    return offset
+            except (OSError, ValueError):
+                pass
+        self.discard_partial()
+        return 0
+
+    def commit(self, result: CacheResult) -> CacheResult:
+        tmp = self.meta.with_suffix(".tmp")
+        try:
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "digest": result.digest,
+                        "size": result.size,
+                        "source_uri": result.source_uri,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(self.part, self.path)
+            os.replace(tmp, self.meta)
+            self.checkpoint.unlink(missing_ok=True)
+            return result
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 class InputCache:
     """Explicit-root, profile-isolated, version-aware, resumable local cache."""
 
     def __init__(self, root: Union[str, Path], *, chunk_size: int = 65536) -> None:
         self.root = Path(root).resolve()
+        if chunk_size <= 0:
+            raise StorageConfigError("Cache chunk_size must be positive.")
         self.chunk_size = chunk_size
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -767,7 +861,7 @@ class InputCache:
     ) -> str:
         """Compute an access-isolated, version-aware cache key."""
         if isinstance(target, MirrorSet):
-            primary = target.locations[0]
+            primary = target.locations[0].resolved()
             scope = profile_scope or primary.profile or "__anonymous__"
             payload = {
                 "kind": "mirror",
@@ -776,59 +870,27 @@ class InputCache:
                 "primary": redact_uri(primary.uri),
             }
         else:
-            scope = profile_scope or target.profile or "__anonymous__"
-            payload = {
-                "kind": "ref",
-                "scope": scope,
-                "scheme": target.scheme,
-                "location": target.location,
-                "version": target.version,
-                "digest": target.digest,
-            }
+            profile = get_profile(target.profile) if target.profile else None
+            return self._ref_key(target.resolved(), profile_scope, profile)
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def _entry_paths(self, key: str) -> tuple[Path, Path, Path, Path, Path]:
-        bucket_dir = self.root / key[:2]
-        bucket_dir.mkdir(parents=True, exist_ok=True)
-        final_path = bucket_dir / f"{key}.blob"
-        meta_path = bucket_dir / f"{key}.meta.json"
-        part_path = bucket_dir / f"{key}.part"
-        part_meta_path = bucket_dir / f"{key}.part.meta.json"
-        lock_path = bucket_dir / f"{key}.lock"
-        return final_path, meta_path, part_path, part_meta_path, lock_path
-
-    @contextmanager
-    def _key_lock(self, lock_path: Path) -> Generator[None, None, None]:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a+") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-    def _read_verified_hit(
-        self,
-        final_path: Path,
-        meta_path: Path,
-        expected_digest: Optional[str],
-    ) -> Optional[tuple[str, int, str]]:
-        if not (final_path.is_file() and meta_path.is_file()):
-            return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        recorded = meta.get("digest")
-        if not isinstance(recorded, str):
-            return None
-        actual = compute_sha256_file(final_path)
-        if actual != recorded:
-            return None
-        if expected_digest is not None and actual != expected_digest:
-            return None
-        return actual, final_path.stat().st_size, str(meta.get("source_uri") or "")
+    @staticmethod
+    def _ref_key(
+        target: StorageRef, profile_scope: Optional[str], profile: Optional[StorageProfile]
+    ) -> str:
+        # Do not reuse entries from before range/version verification.
+        payload = {
+            "kind": "ref",
+            "scope": profile_scope or target.profile or "__anonymous__",
+            "profile": profile_identity(profile),
+            "scheme": target.scheme,
+            "location": target.location,
+            "version": target.version,
+            "digest": target.digest,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     def fetch(
         self,
@@ -844,198 +906,125 @@ class InputCache:
         call (useful for bounded transfers or testing mid-download interruption
         followed by resume).
         """
-        key = self.cache_key_for(target, profile_scope=profile_scope)
-        final_path, meta_path, part_path, part_meta_path, lock_path = self._entry_paths(key)
-        expected_digest = target.digest if isinstance(target, MirrorSet) else target.digest
-
-        with self._key_lock(lock_path):
-            hit = self._read_verified_hit(final_path, meta_path, expected_digest)
+        if isinstance(target, MirrorSet):
+            key = self.cache_key_for(target, profile_scope=profile_scope)
+        else:
+            target = target.resolved()
+            provider, profile = resolve_provider(target)
+            key = self._ref_key(target, profile_scope, profile)
+        entry = _CacheEntry(self.root, key)
+        with entry.locked():
+            hit = entry.verified_hit(target.digest)
             if hit is not None:
-                digest, size, src_uri = hit
-                return CacheResult(
-                    path=final_path,
-                    cache_key=key,
-                    digest=digest,
-                    size=size,
-                    from_cache=True,
-                    bytes_transferred=0,
-                    resumed_from_bytes=0,
-                    source_uri=src_uri,
-                )
-
+                return hit
             if offline:
-                label = (
-                    redact_uri(target.locations[0].uri)
-                    if isinstance(target, MirrorSet)
-                    else redact_uri(target.uri)
-                )
+                primary = target.locations[0] if isinstance(target, MirrorSet) else target
                 raise StorageNotFoundError(
-                    f"Cold cache miss in offline mode for {label} (key={key[:12]}): "
-                    "no network requests attempted."
+                    f"Cold cache miss in offline mode for {redact_uri(primary.uri)} "
+                    f"(key={key[:12]}): no network requests attempted."
                 )
 
-            if isinstance(target, MirrorSet):
-                tmp_final = final_path.with_suffix(".tmp")
-                try:
-                    res = target.materialize(tmp_final, overwrite=True)
-                    assert res.digest is not None
-                    size = tmp_final.stat().st_size
-                    self._commit_cache_entry(
-                        tmp_final, final_path, meta_path, res.digest, size, res.source_uri
-                    )
-                    return CacheResult(
-                        path=final_path,
+            try:
+                if isinstance(target, MirrorSet):
+                    res = target.materialize(entry.part, overwrite=True)
+                    result = CacheResult(
+                        path=entry.path,
                         cache_key=key,
-                        digest=res.digest,
-                        size=size,
+                        digest=target.digest,
+                        size=entry.part.stat().st_size,
                         from_cache=False,
                         bytes_transferred=res.bytes_transferred,
-                        resumed_from_bytes=0,
-                        source_uri=res.source_uri,
+                        source_uri=redact_uri(res.source_uri),
                         attempts=res.attempts,
                     )
-                finally:
-                    tmp_final.unlink(missing_ok=True)
-
-            # Single StorageRef with validator-checked resumable download
-            return self._fetch_resumable_ref(
-                target,
-                key=key,
-                final_path=final_path,
-                meta_path=meta_path,
-                part_path=part_path,
-                part_meta_path=part_meta_path,
-                max_bytes_this_attempt=max_bytes_this_attempt,
-            )
-
-    def _commit_cache_entry(
-        self,
-        src_tmp: Path,
-        final_path: Path,
-        meta_path: Path,
-        digest: str,
-        size: int,
-        source_uri: str,
-    ) -> None:
-        meta_tmp = meta_path.with_suffix(".meta.tmp")
-        try:
-            meta_tmp.write_text(
-                json.dumps(
-                    {
-                        "digest": digest,
-                        "size": size,
-                        "source_uri": redact_uri(source_uri),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            os.replace(src_tmp, final_path)
-            os.replace(meta_tmp, meta_path)
-        finally:
-            meta_tmp.unlink(missing_ok=True)
-
-    def _fetch_resumable_ref(
-        self,
-        ref: StorageRef,
-        *,
-        key: str,
-        final_path: Path,
-        meta_path: Path,
-        part_path: Path,
-        part_meta_path: Path,
-        max_bytes_this_attempt: Optional[int],
-    ) -> CacheResult:
-        provider, profile = resolve_provider(ref)
-        info = provider.stat(ref, profile=profile)
-        validator = info.etag or info.version or info.modified_at or ""
-        total_size = info.size
-
-        resumed_from = 0
-        if part_path.is_file() and part_meta_path.is_file():
-            try:
-                pmeta = json.loads(part_meta_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                pmeta = {}
-            prev_validator = pmeta.get("validator")
-            if validator and prev_validator == validator:
-                resumed_from = part_path.stat().st_size
-                if total_size is not None and resumed_from > total_size:
-                    resumed_from = 0
-                    part_path.unlink(missing_ok=True)
-            else:
-                # Source validator changed -> invalidate stale partial file!
-                part_path.unlink(missing_ok=True)
-                part_meta_path.unlink(missing_ok=True)
-
-        bytes_transferred = 0
-        mode = "r+b" if resumed_from > 0 and part_path.is_file() else "wb"
-        with part_path.open(mode) as out_f:
-            if resumed_from > 0:
-                out_f.seek(resumed_from)
-            offset = resumed_from
-            while True:
-                if total_size is not None and offset >= total_size:
-                    break
-                step = self.chunk_size
-                if total_size is not None:
-                    step = min(step, total_size - offset)
-                if max_bytes_this_attempt is not None:
-                    rem_budget = max_bytes_this_attempt - bytes_transferred
-                    if rem_budget <= 0:
-                        out_f.flush()
-                        part_meta_path.write_text(
-                            json.dumps({"validator": validator, "bytes": offset}),
-                            encoding="utf-8",
-                        )
-                        raise StorageTransientError(
-                            f"Download interrupted after {bytes_transferred} bytes "
-                            f"(partial saved at {offset} bytes for resume)."
-                        )
-                    step = min(step, rem_budget)
-                if offset == 0 and total_size is None and max_bytes_this_attempt is None:
-                    with provider.open_read(ref, profile=profile) as reader:
-                        chunk = reader.read()
-                    if chunk:
-                        out_f.write(chunk)
-                        offset += len(chunk)
-                        bytes_transferred += len(chunk)
-                    break
-                with provider.open_read(ref, offset=offset, length=step, profile=profile) as reader:
-                    chunk = reader.read()
-                if not chunk:
-                    break
-                out_f.write(chunk)
-                out_f.flush()
-                offset += len(chunk)
-                bytes_transferred += len(chunk)
-                part_meta_path.write_text(
-                    json.dumps({"validator": validator, "bytes": offset}),
-                    encoding="utf-8",
-                )
-
-        actual_digest = compute_sha256_file(part_path)
-        if ref.digest is not None:
-            try:
-                verify_digest_value(ref.digest, actual_digest, label=redact_uri(ref.uri))
-            except StorageIntegrityError:
-                part_path.unlink(missing_ok=True)
-                part_meta_path.unlink(missing_ok=True)
+                else:
+                    result = self._fetch_ref(
+                        entry, target, provider, profile, max_bytes_this_attempt
+                    )
+                return entry.commit(result)
+            except StorageTransientError:
+                # Only a checkpointed range can be used on the next attempt.
+                if not entry.checkpoint.is_file():
+                    entry.discard_partial()
+                raise
+            except Exception:
+                entry.discard_partial()
                 raise
 
-        size = part_path.stat().st_size
-        self._commit_cache_entry(part_path, final_path, meta_path, actual_digest, size, ref.uri)
-        part_meta_path.unlink(missing_ok=True)
+    def _fetch_ref(
+        self,
+        entry: _CacheEntry,
+        ref: StorageRef,
+        provider: StorageProvider,
+        profile: Optional[StorageProfile],
+        budget: Optional[int],
+    ) -> CacheResult:
+        info = provider.stat(ref, profile=profile)
+        source = replace(ref, version=ref.version or info.version, digest=ref.digest or info.digest)
+        resumed = entry.resume_offset(source.version, info.size)
+        # A single streaming request also avoids stitching together ranges
+        # when the provider cannot bind reads to an immutable version.
+        if budget is None and (not source.version or (info.size is None and not resumed)):
+            transfer = provider.materialize(source, entry.part, overwrite=True, profile=profile)
+            digest = transfer.digest or compute_sha256_file(entry.part)
+        else:
+            self._download_ranges(entry, source, provider, profile, info.size, resumed, budget)
+            digest = compute_sha256_file(entry.part)
+        size = entry.part.stat().st_size
+        if info.size is not None and size != info.size:
+            raise StorageIntegrityError(f"Wrong size for {redact_uri(ref.uri)}.")
+        if source.digest is not None:
+            verify_digest_value(source.digest, digest, label=redact_uri(ref.uri))
         return CacheResult(
-            path=final_path,
-            cache_key=key,
-            digest=actual_digest,
+            path=entry.path,
+            cache_key=entry.key,
+            digest=digest,
             size=size,
             from_cache=False,
-            bytes_transferred=bytes_transferred,
-            resumed_from_bytes=resumed_from,
+            bytes_transferred=size - resumed,
+            resumed_from_bytes=resumed,
             source_uri=redact_uri(ref.uri),
         )
+
+    def _download_ranges(
+        self,
+        entry: _CacheEntry,
+        source: StorageRef,
+        provider: StorageProvider,
+        profile: Optional[StorageProfile],
+        size: Optional[int],
+        start: int,
+        budget: Optional[int],
+    ) -> None:
+        offset = start
+        with entry.part.open("ab") as out:
+            while size is None or offset < size:
+                step = self.chunk_size if size is None else min(self.chunk_size, size - offset)
+                if budget is not None:
+                    remaining = budget - (offset - start)
+                    if remaining <= 0:
+                        raise StorageTransientError(
+                            f"Download interrupted after {offset - start} bytes."
+                        )
+                    step = min(step, remaining)
+                if offset and not source.version and not source.digest:
+                    raise StorageUnsupportedError("Multiple ranges need a version or digest.")
+                with provider.open_read(
+                    source, offset=offset, length=step, profile=profile
+                ) as reader:
+                    chunk = reader.read(step + 1)
+                if len(chunk) > step or (size is not None and len(chunk) != step):
+                    raise StorageIntegrityError(f"Wrong range size for {redact_uri(source.uri)}.")
+                if not chunk:
+                    break
+                out.write(chunk)
+                offset += len(chunk)
+                if source.version:
+                    out.flush()
+                    entry.checkpoint.write_text(
+                        json.dumps({"version": source.version, "size": size, "bytes": offset}),
+                        encoding="utf-8",
+                    )
 
     def copy_to(
         self,

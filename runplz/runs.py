@@ -29,10 +29,8 @@ __all__ = [
 ]
 
 
-import contextlib
 import dataclasses
 import importlib
-import io
 import json
 import re
 import shlex
@@ -1093,28 +1091,6 @@ def _probe_ssh_sections(
     return sections, error
 
 
-def _poll_detached_backend_text(mod: Any, outputs_dir: Path) -> tuple[str, Optional[int], str]:
-    """Normalize status output from non-SSH detached backends (slurm/modal/colab/cloudflare)."""
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        mod.status(outputs_dir)
-    text = buf.getvalue()
-    low = text.lower()
-    if any(tok in low for tok in ("succeeded", "completed", "state: done")):
-        return "succeeded", 0, text.strip()
-    if any(tok in low for tok in ("preempted", "node_fail")):
-        return "preempted", None, text.strip()
-    if any(tok in low for tok in ("timeout", "timed_out", "deadline")):
-        return "timed_out", 124, text.strip()
-    if any(tok in low for tok in ("failed", "error", "oom")):
-        return "failed", 1, text.strip()
-    if any(tok in low for tok in ("cancelled", "canceled", "stopped")):
-        return "stopped", None, text.strip()
-    if any(tok in low for tok in ("running", "pending", "queued", "provisioning")):
-        return "running", None, text.strip()
-    return "unknown", None, text.strip()
-
-
 class DetachedRun:
     """Programmatic handle for polling, waiting on, collecting, or killing a run (#374)."""
 
@@ -1158,6 +1134,7 @@ class DetachedRun:
         exit_code: Optional[int] = None
         detail = ""
         vm_state: Optional[str] = None
+        backend_state: Optional[str] = None
 
         if backend == "local" and not self.host_override and not self.run_id_override:
             rc = (run_metrics or {}).get("exit_code")
@@ -1191,28 +1168,23 @@ class DetachedRun:
             elif vm_state in ("PROVISIONING", "STAGING"):
                 state = "running"
             else:
-                delivered = []
-                for out in launch["outputs"]:
-                    try:
-                        delivered.append(gcp.recover_publication(launch, out["name"]))
-                    except (OSError, RuntimeError, ValueError):
-                        pass
-                if launch["outputs"] and len(delivered) == len(launch["outputs"]):
-                    all_ok = all(r.compute_status == "succeeded" for r in delivered)
-                    state = "succeeded" if all_ok else "failed"
-                    exit_code = 0 if all_ok else 1
-                elif vm_state in ("TERMINATED", "STOPPED", "STOPPING"):
-                    state = "preempted" if meta.get("provisioning") == "spot" else "stopped"
-                elif vm_state == "DELETED":
-                    state = "deleted"
+                result, _ = gcp.publication_status(launch)
+                state, exit_code, detail = result.state, result.exit_code, result.detail
+                if state == "unknown":
+                    if vm_state in ("TERMINATED", "STOPPED", "STOPPING"):
+                        state = "preempted" if meta.get("provisioning") == "spot" else "stopped"
+                    elif vm_state == "DELETED":
+                        state = "deleted"
         elif (
             not self.host_override
             and not self.run_id_override
             and not self.ssh_overrides
-            and _detached_backend_module(backend) is not None
+            and (mod := _detached_backend_module(backend)) is not None
         ):
-            mod = _detached_backend_module(backend)
-            state, exit_code, detail = _poll_detached_backend_text(mod, self.outputs_dir)
+            result = mod.poll_status(self.outputs_dir)
+            state, exit_code = result.outcome()
+            backend_state = result.state
+            detail = result.detail or result.state
         else:
             sections, err = _probe_ssh_sections(
                 self.outputs_dir,
@@ -1231,6 +1203,7 @@ class DetachedRun:
             "backend": backend,
             "run_id": run_id,
             "vm_state": vm_state,
+            "backend_state": backend_state,
             "detail": detail,
             "outputs_dir": str(self.outputs_dir),
             "manifest": manifest,
@@ -1273,7 +1246,9 @@ class DetachedRun:
                         msg,
                         exit_code=info["exit_code"],
                         backend=info["backend"],
-                        backend_state=state_map.get(info["state"]),
+                        backend_state=info.get("backend_state") or state_map.get(info["state"]),
+                        infer_from_text=info.get("backend_state") is None
+                        and not info.get("vm_state"),
                         stderr=info["detail"],
                     )
                 return info
