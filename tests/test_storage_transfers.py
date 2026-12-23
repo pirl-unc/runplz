@@ -16,7 +16,7 @@ from runplz.storage.https import HttpsStorageProvider, HttpStreamResponse
 from runplz.storage.object_store import GCSProvider, S3CompatibleProvider
 
 
-@pytest.mark.parametrize("transport", ["rsync", "sftp", "https", "s3", "gs"])
+@pytest.mark.parametrize("transport", ["rsync", "sftp", "https", "s3", "gs", "obstore"])
 def test_concurrent_downloads_commit_only_once(tmp_path, transport, monkeypatch):
     barrier = threading.Barrier(2)
     dest = tmp_path / "out"
@@ -36,6 +36,18 @@ def test_concurrent_downloads_commit_only_once(tmp_path, transport, monkeypatch)
         scheme = "ssh"
         provider = storage.SshStorageProvider(runner=ssh)
         profile = storage.ssh_storage_profile("test", host="box", transport=transport)
+    elif transport == "obstore":
+        from types import SimpleNamespace
+
+        from runplz.storage.obstore_bridge import ObstoreAdapter
+
+        scheme = "s3"
+        provider = S3CompatibleProvider()
+        store = SimpleNamespace(get=lambda key: SimpleNamespace(stream=lambda **kw: [payload()]))
+        adapter = ObstoreAdapter(
+            store, scheme=scheme, provider_name="s3", bucket="box", profile_name=None
+        )
+        monkeypatch.setattr(provider, "_maybe_obstore", lambda *_: adapter)
     elif transport == "https":
         provider = HttpsStorageProvider(
             transport=lambda *_: HttpStreamResponse(200, {}, io.BytesIO(payload()))

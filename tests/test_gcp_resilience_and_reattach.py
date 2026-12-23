@@ -263,6 +263,7 @@ def test_preempted_final_retry_switches_gcp_spot_to_on_demand(tmp_path, monkeypa
     def work(x):
         return x
 
+    (tmp_path / "job.py").touch()
     work.module_file = str(tmp_path / "job.py")
     app.bind("gcp")
 

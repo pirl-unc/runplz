@@ -373,3 +373,29 @@ def test_special_names_round_trip_through_receipt(pair, tmp_path):
     collect_from_receipt(receipt, "archive", tmp_path / "copy")
     for name in names:
         assert (tmp_path / "copy" / name).read_text() == name
+
+
+def test_profile_binding_survives_worker_and_credential_changes(pair, tmp_path, monkeypatch):
+    root = tmp_path / "mounted"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    profile = storage.shared_filesystem_profile(
+        "mapped", roots={"publisher": str(root), "reader": str(alias)}
+    )
+    storage.register_profile(profile)
+    try:
+        target = storage.ref("shared://files/results/", profile=profile.name, kind="prefix")
+        spec = destination("mirror", target)
+        monkeypatch.setenv("RUNPLZ_WORKER_ID", "publisher")
+        receipt = reload_receipt(publish_outputs(pair, [spec]))
+        assert receipt.delivery_ok
+        monkeypatch.setenv("RUNPLZ_WORKER_ID", "reader")
+        storage.register_profile(replace(profile, credentials_env_prefix="ROTATED"), replace=True)
+        assert resume_publication(receipt, [spec]) == receipt
+        legacy = receipt.to_dict()
+        legacy["destinations"][0].pop("profile_identity")
+        with pytest.raises(storage.StorageConflictError):
+            resume_publication(storage.PublicationReceipt.from_dict(legacy), [spec])
+    finally:
+        storage.unregister_profile(profile.name)

@@ -24,8 +24,7 @@ def _make_script(tmp_path: Path) -> Path:
     repo.mkdir()
     script = repo / "job.py"
     script.write_text("# job\n", encoding="utf-8")
-    (repo / ".git").mkdir()
-    (repo / ".git" / "config").write_text("ignored\n", encoding="utf-8")
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
     (repo / "data.txt").write_text("ok\n", encoding="utf-8")
     return script
 

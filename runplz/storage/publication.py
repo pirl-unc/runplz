@@ -45,7 +45,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Union
 
 from runplz import telemetry
@@ -432,34 +432,24 @@ def _profile_identity(profile: Optional[StorageProfile]) -> Optional[str]:
     if profile is None:
         return None
     # Include the declared mapping, not the active worker's local mount path.
-    identity = {
-        "provider": profile.provider,
-        "scheme": profile.scheme,
-        "endpoint": profile.endpoint,
-        "account": profile.account_id,
-        "project": profile.project,
-        "region": profile.region,
-        "zone": profile.zone,
-        "addressing_style": profile.addressing_style,
-        "options": {
-            k: v
-            for k, v in profile.options
-            if k
-            in {
-                "roots_json",
-                "default_root",
-                "host",
-                "port",
-                "user",
-                "remote_root",
-            }
-        },
-    }
+    fields = (
+        "provider",
+        "scheme",
+        "endpoint",
+        "account_id",
+        "project",
+        "region",
+        "zone",
+        "addressing_style",
+    )
+    locations = {"roots_json", "default_root", "host", "port", "user", "remote_root"}
+    identity = {key: getattr(profile, key) for key in fields}
+    identity["options"] = {k: v for k, v in profile.options if k in locations}
     return compute_sha256_bytes(json.dumps(identity, sort_keys=True).encode())
 
 
 def _reserved_output(rel: str) -> bool:
-    return PurePosixPath(rel).parts[0].casefold() in (".runplz", MANIFEST_FILENAME)
+    return rel.partition("/")[0].casefold() in (".runplz", MANIFEST_FILENAME)
 
 
 def _scan_output_tree(out_dir: Path) -> list[tuple[str, Path]]:
@@ -481,7 +471,7 @@ def _scan_output_tree(out_dir: Path) -> list[tuple[str, Path]]:
 
 def _verify_remote_object(
     ref: StorageRef,
-    expected: _InventoryFile,
+    expected: Union[_InventoryFile, PublishedFile],
     info: ObjectInfo,
     provider: Any,
     profile: Any,
@@ -910,35 +900,28 @@ def _verify_published(root: StorageRef, status: DestinationStatus) -> None:
     """Check the live head, not a historic version that may still be readable."""
     provider, profile = resolve_provider(root)
 
-    def check(
-        path: str,
-        uri: Optional[str],
-        version: Optional[str],
-        digest: Optional[str],
-        size: Optional[int] = None,
-    ) -> None:
+    def current(
+        path: str, uri: Optional[str], version: Optional[str]
+    ) -> tuple[StorageRef, ObjectInfo]:
         ref = root.join(path)
-        if not digest or redact_uri(ref.uri) != uri:
+        if redact_uri(ref.uri) != uri:
             raise StorageConflictError(f"Invalid receipt for {path!r}.")
         info = provider.stat(ref, profile=profile)
         if info.is_dir or (version is not None and info.version != version):
             raise StorageConflictError(f"Version changed for {path!r}.")
-        if size is not None and info.size is not None and size != info.size:
-            raise StorageIntegrityError(f"Wrong size for {path!r}.")
-        if info.digest is not None:
-            verify_digest_value(digest, info.digest, label=path)
-        else:
-            pinned = replace(ref, version=info.version, digest=digest)
-            stream_object(pinned, provider, profile, size=size if size is not None else info.size)
+        return ref, info
 
     try:
-        check(
-            MANIFEST_FILENAME, status.manifest_uri, status.manifest_version, status.manifest_sha256
-        )
+        marker, info = current(MANIFEST_FILENAME, status.manifest_uri, status.manifest_version)
+        if not status.manifest_sha256:
+            raise StorageConflictError("Missing manifest digest.")
+        pinned = replace(marker, version=info.version, digest=status.manifest_sha256)
+        stream_object(pinned, provider, profile, size=info.size)
         for item in status.files:
             if item.profile != root.profile:
                 raise StorageConflictError(f"Profile changed for {item.path!r}.")
-            check(item.path, item.uri, item.version, item.sha256, item.size)
+            ref, info = current(item.path, item.uri, item.version)
+            _verify_remote_object(ref, item, info, provider, profile, existing=True)
     except (StorageNotFoundError, StorageConflictError, StorageIntegrityError) as exc:
         raise StorageConflictError(
             f"Cannot verify published destination {status.name!r}: {exc}"

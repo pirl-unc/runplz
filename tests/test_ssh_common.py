@@ -544,9 +544,24 @@ def test_source_preflight_before_gcp_allocation(tmp_path, relative):
         with pytest.raises(ValueError, match="script"):
             job.remote()
         run.assert_not_called()
-        script = repo / "valid" / "job.py"
-        script.parent.mkdir()
-        script.touch()
-        job.module_file = str(script)
-        app.bind("gcp", repo_root=script.parent)
-        app._validate_dispatch_target(job)
+        with pytest.raises(ValueError, match="script"):
+            job.spawn()
+        run.assert_not_called()
+
+
+def test_staging_uses_the_validated_snapshot_and_rejects_empty_selection(tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text("build/\n")
+    root = repo / "build" / "code"
+    root.mkdir(parents=True)
+    script = root / "job.py"
+    script.touch()
+    with mock.patch.object(ssh_common, "run_local") as transfer:
+        with pytest.raises(ValueError, match="Empty Git"):
+            ssh_common.rsync_up(root, "box")
+        transfer.assert_not_called()
+        _git(repo, "add", "--force", "build/code/job.py")
+        assert ssh_common.select_job_sources(root, script, None) == ("job.py",)
+        ssh_common.rsync_up(root, "box", script=script)
+        assert transfer.call_args.kwargs["stdin"] == b"job.py\0"
