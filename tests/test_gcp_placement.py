@@ -437,6 +437,30 @@ def test_dns_fallback_script_real_shell_and_udp_roundtrip(tmp_path):
     assert "DNS_UNREACHABLE=unreachable.invalid" in r_dead.stdout
     assert dead_conf.read_text() == "nameserver 169.254.169.254\n"
 
+    # 4. Minimal Linux image without python3 still passes via POSIX getent fast-path.
+    min_bin = tmp_path / "min_bin"
+    min_bin.mkdir()
+    getent_stub = min_bin / "getent"
+    getent_stub.write_text("#!/bin/sh\nexit 0\n")
+    getent_stub.chmod(0o755)
+    r_min = sp.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("storage.googleapis.com",),
+                fallback_nameservers=("8.8.8.8",),
+                resolv_conf=str(healthy_conf),
+            ),
+        ],
+        env={"PATH": str(min_bin)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert r_min.returncode == 0 and r_min.stdout.strip() == "DNS_OK"
+
 
 @pytest.mark.parametrize(
     "stdout, exit_code, expected, error",

@@ -423,7 +423,17 @@ def dns_fallback_script(
     )
     sudo_prefix = "sudo " if resolv_conf == "/etc/resolv.conf" else ""
     q_resolv = shlex.quote(resolv_conf)
+    q_hosts_loop = " ".join(shlex.quote(h) for h in probe_hosts)
     return (
+        "if command -v getent >/dev/null 2>&1; then "
+        f"ok=1; for h in {q_hosts_loop}; do "
+        'getent ahosts "$h" >/dev/null 2>&1 || { ok=0; break; }; '
+        "done; "
+        'if [ "$ok" -eq 1 ]; then echo DNS_OK; exit 0; fi; '
+        "fi; "
+        "if ! command -v python3 >/dev/null 2>&1; then "
+        f"echo DNS_UNREACHABLE={shlex.quote(probe_hosts[0])}; exit 2; "
+        "fi; "
         f"out=$(python3 -c {shlex.quote(probe_py)} "
         f"{shlex.quote(hosts_str)} {shlex.quote(fallback_str)} {q_resolv} {int(probe_port)}); "
         "rc=$?; "
