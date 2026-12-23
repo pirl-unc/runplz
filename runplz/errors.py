@@ -5,6 +5,7 @@ catching ``RuntimeError`` remain 100% backwards compatible, while retry and
 resource-escalation logic can distinguish:
 
 - :class:`OutOfMemoryError` — escalate ``min_memory`` (clamped to ``max_memory``)
+- :class:`DiskFullError` — escalate ``min_disk`` / ``local_nvme_gb`` (clamped to ``max_disk``)
 - :class:`JobTimeoutError` — escalate ``timeout`` (and ``max_runtime_seconds``)
 - :class:`PreemptedError` — retry with identical resources (no inflation)
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 __all__ = [
     "JobFailureError",
     "OutOfMemoryError",
+    "DiskFullError",
     "JobTimeoutError",
     "PreemptedError",
     "classify_failure",
@@ -22,6 +24,7 @@ __all__ = [
 from typing import Optional
 
 _OOM_STATES = frozenset({"OUT_OF_MEMORY", "OOM", "OOMKILLED", "OOM_KILL"})
+_DISK_FULL_STATES = frozenset({"DISK_FULL", "ENOSPC", "NO_SPACE"})
 _TIMEOUT_STATES = frozenset({"TIMEOUT", "DEADLINE", "TIMED_OUT", "RUNTIME_CAP_REACHED"})
 _PREEMPTED_STATES = frozenset(
     {"PREEMPTED", "NODE_FAIL", "SPOT_PREEMPTED", "SPOT_TERMINATED", "DISCONNECTED"}
@@ -35,6 +38,13 @@ _OOM_MARKERS = (
     "oomkilled",
     "memory limit exceeded",
     "cannot allocate memory",
+)
+_DISK_FULL_MARKERS = (
+    "no space left on device",
+    "enospc",
+    "disk quota exceeded",
+    "not enough space",
+    "insufficient disk space",
 )
 _TIMEOUT_MARKERS = (
     "functiontimeouterror",
@@ -70,6 +80,10 @@ class JobFailureError(RuntimeError):
 
 class OutOfMemoryError(JobFailureError):
     """Raised when a remote/container job was terminated for exceeding memory."""
+
+
+class DiskFullError(JobFailureError):
+    """Raised when a remote/container job failed due to disk space exhaustion (ENOSPC)."""
 
 
 class JobTimeoutError(JobFailureError):
@@ -128,6 +142,14 @@ def classify_failure(
             exit_code=exit_code,
             backend=backend,
             backend_state=backend_state or "PREEMPTED",
+        )
+
+    if state_norm in _DISK_FULL_STATES or any(marker in haystack for marker in _DISK_FULL_MARKERS):
+        return DiskFullError(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state or "DISK_FULL",
         )
 
     return RuntimeError(message)

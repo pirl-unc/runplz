@@ -60,7 +60,7 @@ from runplz.config import (
     resolve_backend_config,
     validate_backend_config_overrides,
 )
-from runplz.errors import JobTimeoutError, OutOfMemoryError, PreemptedError
+from runplz.errors import DiskFullError, JobTimeoutError, OutOfMemoryError, PreemptedError
 from runplz.image import Image
 
 _DEFAULT_MAP_MAX_CONCURRENCY = 32
@@ -86,6 +86,8 @@ class Retries:
     on: Optional[tuple[type[BaseException], ...]] = None
     memory_multiplier: float = 2.0
     max_memory: Optional[float] = None
+    disk_multiplier: float = 2.0
+    max_disk: Optional[float] = None
     timeout_multiplier: float = 1.5
     checkpoint_uri: Optional[Any] = None
     checkpoint_interval: float = 300.0
@@ -138,6 +140,23 @@ class Retries:
             raise ValueError(
                 f"Retries(max_memory=...) must be a positive number (GB) or None; "
                 f"got {self.max_memory!r}."
+            )
+        if (
+            isinstance(self.disk_multiplier, bool)
+            or not isinstance(self.disk_multiplier, (int, float))
+            or self.disk_multiplier < 1.0
+        ):
+            raise ValueError(
+                f"Retries(disk_multiplier=...) must be >= 1.0; got {self.disk_multiplier!r}."
+            )
+        if self.max_disk is not None and (
+            isinstance(self.max_disk, bool)
+            or not isinstance(self.max_disk, (int, float))
+            or self.max_disk <= 0
+        ):
+            raise ValueError(
+                f"Retries(max_disk=...) must be a positive number (GB) or None; "
+                f"got {self.max_disk!r}."
             )
         if self.on is not None and (
             not isinstance(self.on, tuple)
@@ -202,6 +221,8 @@ def _failure_kind(exc: BaseException) -> str:
         return "preempted"
     if isinstance(exc, OutOfMemoryError):
         return "oom"
+    if isinstance(exc, DiskFullError):
+        return "disk_full"
     if isinstance(exc, JobTimeoutError):
         return "timeout"
     return "error"
@@ -646,6 +667,7 @@ class Function:
         exc: BaseException,
         *,
         policy: Retries,
+        attempt: Optional[int] = None,
     ) -> "Function":
         """Return a thread-safe Function clone with resources escalated for ``exc`` (#257)."""
         if isinstance(exc, OutOfMemoryError):
@@ -668,6 +690,37 @@ class Function:
                 return current_fn
             return current_fn.with_options(min_memory=next_mem)
 
+        if isinstance(exc, DiskFullError):
+            if policy.disk_multiplier <= 1.0:
+                return current_fn
+            if current_fn.min_disk is None and current_fn.local_nvme_gb is None:
+                print(
+                    f"[runplz] {current_fn.name}: DiskFullError retry cannot scale disk "
+                    "because min_disk and local_nvme_gb are unset; set min_disk=... or "
+                    "local_nvme_gb=... on @app.function(...) to enable automatic escalation.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return current_fn
+            disk_opts: dict[str, Any] = {}
+            if current_fn.min_disk is not None:
+                next_disk = math.ceil(float(current_fn.min_disk) * float(policy.disk_multiplier))
+                if policy.max_disk is not None:
+                    next_disk = min(next_disk, math.floor(float(policy.max_disk)))
+                if next_disk > current_fn.min_disk:
+                    disk_opts["min_disk"] = next_disk
+            if current_fn.local_nvme_gb is not None:
+                next_nvme = math.ceil(
+                    float(current_fn.local_nvme_gb) * float(policy.disk_multiplier)
+                )
+                if policy.max_disk is not None:
+                    next_nvme = min(next_nvme, math.floor(float(policy.max_disk)))
+                if next_nvme > current_fn.local_nvme_gb:
+                    disk_opts["local_nvme_gb"] = next_nvme
+            if not disk_opts:
+                return current_fn
+            return current_fn.with_options(**disk_opts)
+
         if isinstance(exc, JobTimeoutError):
             if policy.timeout_multiplier <= 1.0:
                 return current_fn
@@ -685,7 +738,18 @@ class Function:
                     extra_opts["backend_config"] = {backend: {"max_runtime_seconds": next_cap}}
             return current_fn.with_options(**extra_opts)
 
-        # PreemptedError and ordinary retriable failures retry without inflating resources.
+        if (
+            isinstance(exc, PreemptedError)
+            and self.app._backend == "gcp"
+            and (attempt is None or attempt >= policy.max_retries)
+        ):
+            cfg = resolve_backend_config(self.app, "gcp", current_fn)
+            if getattr(cfg, "spot", False) and getattr(cfg, "spot_fallback_to_on_demand", False):
+                return current_fn.with_options(
+                    backend_config={"gcp": {"spot": False, "spot_fallback_to_on_demand": False}}
+                )
+
+        # PreemptedError (without fallback) and ordinary retriable failures retry as-is.
         return current_fn
 
     def _with_attempt_env(
@@ -770,14 +834,34 @@ class Function:
                 ):
                     invocation.retry(attempt + 1)
                     prev_failure = _failure_kind(exc)
-                    next_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
+                    next_fn = self._escalate_for_retry(
+                        attempt_fn, exc, policy=policy, attempt=attempt
+                    )
                     resource_note = ""
                     if next_fn.min_memory != attempt_fn.min_memory:
                         resource_note = (
                             f" (min_memory {attempt_fn.min_memory} -> {next_fn.min_memory} GB)"
                         )
+                    elif (
+                        next_fn.min_disk != attempt_fn.min_disk
+                        or next_fn.local_nvme_gb != attempt_fn.local_nvme_gb
+                    ):
+                        parts = []
+                        if next_fn.min_disk != attempt_fn.min_disk:
+                            parts.append(f"min_disk {attempt_fn.min_disk} -> {next_fn.min_disk} GB")
+                        if next_fn.local_nvme_gb != attempt_fn.local_nvme_gb:
+                            parts.append(
+                                f"local_nvme_gb {attempt_fn.local_nvme_gb} -> "
+                                f"{next_fn.local_nvme_gb} GB"
+                            )
+                        resource_note = f" ({', '.join(parts)})"
                     elif next_fn.timeout != attempt_fn.timeout:
                         resource_note = f" (timeout {attempt_fn.timeout} -> {next_fn.timeout}s)"
+                    elif (
+                        isinstance(exc, PreemptedError)
+                        and next_fn.backend_config.get("gcp", {}).get("spot") is False
+                    ):
+                        resource_note = " (Spot -> on-demand)"
                     total_attempts = policy.max_retries + 1
                     print(
                         f"[runplz] retrying {self.name} (attempt {attempt + 1}/{total_attempts}) "
@@ -1140,7 +1224,9 @@ class Function:
                         and not invocations[idx].protected_launch
                     ):
                         invocations[idx].retry(attempt + 1)
-                        attempt_fn = self._escalate_for_retry(attempt_fn, exc, policy=policy)
+                        attempt_fn = self._escalate_for_retry(
+                            attempt_fn, exc, policy=policy, attempt=attempt
+                        )
                         continue
                     return ShardResult(
                         index=idx,

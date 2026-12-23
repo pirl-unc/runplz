@@ -16,6 +16,9 @@ __all__ = [
     "status",
     "kill",
     "collect",
+    # programmatic detached-run handle and re-attachment
+    "DetachedRun",
+    "reattach",
     # reading the run manifest rsync_down leaves in the local outputs dir
     "find_local_manifest",
     "read_manifest",
@@ -26,16 +29,19 @@ __all__ = [
 ]
 
 
+import contextlib
 import dataclasses
 import importlib
+import io
 import json
 import re
 import shlex
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from runplz.backends.ssh_common import (
     DEFAULT_KILL_TIMEOUT_S,
@@ -257,7 +263,7 @@ def status(
     # happens after the run ends; treating its audit event as the run's state
     # hid every real outcome behind `rsync_down_start` (issue #163).
     remote_cmd = _status_probe_command(meta)
-    ssh_opts = _effective_ssh_opts(outputs_dir, ssh_overrides)
+    ssh_opts = SshOptions.coerce(_effective_ssh_opts(outputs_dir, ssh_overrides))
     cmd = [
         "ssh",
         *ssh_cmd_opts(ssh_opts),
@@ -860,7 +866,7 @@ def _collect_ssh(
     if not remote_out:
         suffix = f"/{REMOTE_META_DIRNAME}"
         remote_out = meta[: -len(suffix)] if meta.endswith(suffix) else meta
-    ssh_opts = _effective_ssh_opts(outputs_dir, ssh_overrides)
+    ssh_opts = SshOptions.coerce(_effective_ssh_opts(outputs_dir, ssh_overrides))
     entries = _list_remote_out_entries(target, remote_out, ssh_opts=ssh_opts, timeout=timeout)
     filt = build_collection_filter(include=include, exclude=exclude, profile=profile)
     preflight = preflight_collection(
@@ -1020,3 +1026,328 @@ def collect(
     if dry_run:
         collect_kwargs["dry_run"] = True
     return mod.collect(out_dir, **collect_kwargs)
+
+
+_TERMINAL_STATES = frozenset(
+    {"succeeded", "failed", "preempted", "timed_out", "stopped", "deleted"}
+)
+
+
+def _classify_event_state(sections: dict[str, str]) -> tuple[str, Optional[int], str]:
+    """Map parsed SSH status sections to ``(state, exit_code, detail)``."""
+    raw = sections.get("LAST_EVENT") or ""
+    if not raw:
+        return ("running", None, "") if sections.get("LAST_HEARTBEAT") else ("unknown", None, "")
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return "unknown", None, raw
+    if not isinstance(ev, dict):
+        return "unknown", None, str(ev)
+    name = str(ev.get("event") or "")
+    rc = ev.get("exit_code")
+    if name == "remote_command_exit" and type(rc) is int:
+        return ("succeeded" if rc == 0 else "failed"), rc, str(ev.get("detail") or "")
+    if name == "publication_unconfirmed":
+        return "failed", None, "publication_unconfirmed"
+    if name in {"killed_by_runtime_cap", "runtime_cap_reached"}:
+        return "timed_out", 124, name
+    if name in {"killed_by_user", "orchestrator_signalled"} or (
+        name == "remote_command_stalled" and ev.get("action") == "terminate"
+    ):
+        return "stopped", None, name
+    if name in {"remote_command_start", "bootstrap_start"}:
+        return "running", None, name
+    return "unknown", None, name
+
+
+def _probe_ssh_sections(
+    outputs_dir: Path,
+    *,
+    host_override: Optional[str],
+    run_id_override: Optional[str],
+    ssh_overrides: Optional[dict],
+) -> tuple[dict[str, str], str]:
+    """Probe remote events via SSH, falling back to local snapshot when unreachable."""
+    target, meta, _manifest = resolve_target_and_meta(
+        outputs_dir=outputs_dir,
+        host_override=host_override,
+        run_id_override=run_id_override,
+    )
+    ssh_opts = SshOptions.coerce(_effective_ssh_opts(outputs_dir, ssh_overrides))
+    cmd = ["ssh", *ssh_cmd_opts(ssh_opts), target, _status_probe_command(meta)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_STATUS_TIMEOUT_S)
+        rc, error = r.returncode, (r.stderr or "").strip()
+        sections = parse_probe_sections(r.stdout) if rc == 0 else {}
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        rc, error, sections = 2, str(exc), {}
+    if rc != 0:
+        snapshot = _local_status_snapshot(
+            outputs_dir, target, meta, run_id_override, ssh_port=ssh_opts.port
+        )
+        if snapshot is not None:
+            sections = snapshot[1]
+    if "EVENTS" in sections:
+        sections.update(_status_event_sections(sections["EVENTS"]))
+    return sections, error
+
+
+def _poll_detached_backend_text(mod: Any, outputs_dir: Path) -> tuple[str, Optional[int], str]:
+    """Normalize status output from non-SSH detached backends (slurm/modal/colab/cloudflare)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mod.status(outputs_dir)
+    text = buf.getvalue()
+    low = text.lower()
+    if any(tok in low for tok in ("succeeded", "completed", "state: done")):
+        return "succeeded", 0, text.strip()
+    if any(tok in low for tok in ("preempted", "node_fail")):
+        return "preempted", None, text.strip()
+    if any(tok in low for tok in ("timeout", "timed_out", "deadline")):
+        return "timed_out", 124, text.strip()
+    if any(tok in low for tok in ("failed", "error", "oom")):
+        return "failed", 1, text.strip()
+    if any(tok in low for tok in ("cancelled", "canceled", "stopped")):
+        return "stopped", None, text.strip()
+    if any(tok in low for tok in ("running", "pending", "queued", "provisioning")):
+        return "running", None, text.strip()
+    return "unknown", None, text.strip()
+
+
+class DetachedRun:
+    """Programmatic handle for polling, waiting on, collecting, or killing a run (#374)."""
+
+    def __init__(
+        self,
+        outputs_dir: Union[str, Path],
+        *,
+        host_override: Optional[str] = None,
+        run_id_override: Optional[str] = None,
+        ssh_overrides: Optional[dict] = None,
+    ) -> None:
+        self.outputs_dir = Path(outputs_dir).resolve()
+        self.host_override = host_override
+        self.run_id_override = run_id_override
+        self.ssh_overrides = dict(ssh_overrides) if ssh_overrides else None
+        # Validate manifest presence up front when no explicit host/run_id override is given.
+        if not self.run_id_override:
+            find_local_manifest(self.outputs_dir)
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        return read_manifest(self.outputs_dir)
+
+    @property
+    def backend(self) -> Optional[str]:
+        return _manifest_backend(self.outputs_dir)
+
+    @property
+    def run_id(self) -> Optional[str]:
+        if self.run_id_override:
+            return self.run_id_override
+        return self.manifest.get("run_id")
+
+    def poll(self) -> dict[str, Any]:
+        """Inspect live or persisted run state and return a structured status dict."""
+        manifest = read_manifest(self.outputs_dir) if not self.run_id_override else {}
+        backend = manifest.get("backend")
+        run_id = self.run_id_override or manifest.get("run_id")
+        run_metrics = read_receipt_metrics(self.outputs_dir)
+        state = "unknown"
+        exit_code: Optional[int] = None
+        detail = ""
+        vm_state: Optional[str] = None
+
+        if backend == "local" and not self.host_override and not self.run_id_override:
+            rc = (run_metrics or {}).get("exit_code")
+            if type(rc) is int:
+                state, exit_code = ("succeeded" if rc == 0 else "failed"), rc
+            else:
+                state = "succeeded"
+        elif (
+            backend == "gcp"
+            and manifest.get("detached")
+            and not self.host_override
+            and not self.run_id_override
+            and not self.ssh_overrides
+        ):
+            from runplz.backends import gcp
+
+            launch = gcp.load_launch(self.outputs_dir)
+            meta = launch["gcp"]
+            vm_state = gcp.instance_state(meta)
+            if vm_state == "RUNNING":
+                sections, err = _probe_ssh_sections(
+                    self.outputs_dir,
+                    host_override=launch["target"],
+                    run_id_override=None,
+                    ssh_overrides=None,
+                )
+                state, exit_code, detail = _classify_event_state(sections)
+                if state == "unknown":
+                    state = "running"
+                    detail = detail or err
+            elif vm_state in ("PROVISIONING", "STAGING"):
+                state = "running"
+            else:
+                delivered = []
+                for out in launch["outputs"]:
+                    try:
+                        delivered.append(gcp.recover_publication(launch, out["name"]))
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                if launch["outputs"] and len(delivered) == len(launch["outputs"]):
+                    all_ok = all(r.compute_status == "succeeded" for r in delivered)
+                    state = "succeeded" if all_ok else "failed"
+                    exit_code = 0 if all_ok else 1
+                elif vm_state in ("TERMINATED", "STOPPED", "STOPPING"):
+                    state = "preempted" if meta.get("provisioning") == "spot" else "stopped"
+                elif vm_state == "DELETED":
+                    state = "deleted"
+        elif (
+            not self.host_override
+            and not self.run_id_override
+            and not self.ssh_overrides
+            and _detached_backend_module(backend) is not None
+        ):
+            mod = _detached_backend_module(backend)
+            state, exit_code, detail = _poll_detached_backend_text(mod, self.outputs_dir)
+        else:
+            sections, err = _probe_ssh_sections(
+                self.outputs_dir,
+                host_override=self.host_override,
+                run_id_override=self.run_id_override,
+                ssh_overrides=self.ssh_overrides,
+            )
+            state, exit_code, detail = _classify_event_state(sections)
+            if not detail and err:
+                detail = err
+
+        return {
+            "state": state,
+            "terminal": state in _TERMINAL_STATES,
+            "exit_code": exit_code,
+            "backend": backend,
+            "run_id": run_id,
+            "vm_state": vm_state,
+            "detail": detail,
+            "outputs_dir": str(self.outputs_dir),
+            "manifest": manifest,
+            "metrics": run_metrics,
+        }
+
+    def wait(
+        self,
+        *,
+        poll_interval_s: float = 15.0,
+        timeout_s: Optional[float] = None,
+        raise_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Poll until the run reaches a terminal state, optionally raising classified errors."""
+        if poll_interval_s < 0:
+            raise ValueError("poll_interval_s must be non-negative")
+        if timeout_s is not None and timeout_s < 0:
+            raise ValueError("timeout_s must be non-negative or None")
+        deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+        while True:
+            info = self.poll()
+            if info["terminal"]:
+                if raise_on_error and info["state"] != "succeeded":
+                    from runplz.errors import classify_failure
+
+                    msg = (
+                        f"Detached run {info['run_id'] or self.outputs_dir.name} ended in "
+                        f"state={info['state']!r}"
+                    )
+                    if info["detail"]:
+                        msg += f": {info['detail']}"
+                    state_map = {
+                        "preempted": "PREEMPTED",
+                        "timed_out": "TIMEOUT",
+                        "failed": "FAILED",
+                        "stopped": "STOPPED",
+                        "deleted": "DELETED",
+                    }
+                    raise classify_failure(
+                        msg,
+                        exit_code=info["exit_code"],
+                        backend=info["backend"],
+                        backend_state=state_map.get(info["state"]),
+                        stderr=info["detail"],
+                    )
+                return info
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s}s waiting for run "
+                        f"{info['run_id'] or self.outputs_dir.name} (state={info['state']!r})"
+                    )
+                time.sleep(min(poll_interval_s, remaining))
+            else:
+                time.sleep(poll_interval_s)
+
+    def collect(
+        self,
+        *,
+        timeout: int = 600,
+        include: Optional[tuple[str, ...]] = None,
+        exclude: Optional[tuple[str, ...]] = None,
+        profile: Optional[str] = None,
+        min_free_bytes: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        dry_run: bool = False,
+        destination: Optional[str] = None,
+        vm_local: bool = False,
+    ) -> int:
+        """Collect outputs for this run via :func:`runplz.runs.collect`."""
+        return collect(
+            self.outputs_dir,
+            timeout=timeout,
+            include=include,
+            exclude=exclude,
+            profile=profile,
+            min_free_bytes=min_free_bytes,
+            max_bytes=max_bytes,
+            dry_run=dry_run,
+            destination=destination,
+            host_override=self.host_override,
+            run_id_override=self.run_id_override,
+            ssh_overrides=self.ssh_overrides,
+            vm_local=vm_local,
+        )
+
+    def kill(
+        self,
+        *,
+        timeout_s: int = DEFAULT_KILL_TIMEOUT_S,
+        escalate: bool = True,
+        first_signal: str = "TERM",
+    ) -> int:
+        """Terminate this run via :func:`runplz.runs.kill`."""
+        return kill(
+            outputs_dir=self.outputs_dir,
+            host_override=self.host_override,
+            run_id_override=self.run_id_override,
+            timeout_s=timeout_s,
+            escalate=escalate,
+            first_signal=first_signal,
+            ssh_overrides=self.ssh_overrides,
+        )
+
+
+def reattach(
+    outputs_dir: Union[str, Path],
+    *,
+    host_override: Optional[str] = None,
+    run_id_override: Optional[str] = None,
+    ssh_overrides: Optional[dict] = None,
+) -> DetachedRun:
+    """Re-attach to an existing run manifest under ``outputs_dir`` (#374)."""
+    return DetachedRun(
+        outputs_dir,
+        host_override=host_override,
+        run_id_override=run_id_override,
+        ssh_overrides=ssh_overrides,
+    )
