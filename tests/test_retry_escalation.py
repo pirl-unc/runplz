@@ -424,6 +424,7 @@ def test_cross_backend_failure_classification_gcp_aws_local_modal_ssh(tmp_path):
     with (
         mock.patch.object(gcp, "run_cli", side_effect=_owned_gcp()),
         mock.patch.object(gcp, "_config_ssh"),
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(gcp, "apply_on_finish"),
         mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
         mock.patch.object(
@@ -572,6 +573,7 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
         with (
             mock.patch.object(gcp, "run_cli", side_effect=_owned_gcp()),
             mock.patch.object(gcp, "_config_ssh"),
+            mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
             mock.patch.object(gcp, "apply_on_finish"),
             mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
             mock.patch.object(

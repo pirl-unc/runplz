@@ -170,6 +170,7 @@ def test_recovered_capacity_dispatches_exactly_once(job, clock, worker_failure):
     with (
         mock.patch.object(gcp, "run_cli", side_effect=run),
         mock.patch.object(gcp, "_config_ssh"),
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
         mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
         mock.patch.object(gcp, "instance_state", return_value="RUNNING"),
@@ -363,6 +364,7 @@ def test_flex_insert(flex, mode, monkeypatch):
     with (
         mock.patch.object(gcp, "run_cli", side_effect=run),
         mock.patch.object(gcp, "_config_ssh"),
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
         mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
         mock.patch.object(

@@ -136,6 +136,7 @@ def test_dispatch(tmp_path, mode, monkeypatch):
     with (
         patch.object(gcp, "run_cli", side_effect=cli),
         patch.object(gcp, "resolve_private_ssh", return_value=("host", None)),
+        patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         patch.object(ssh, "wait_until_ssh_reachable"),
         patch.object(ssh, "prepare_remote_run"),
         patch.object(ssh, "rsync_up"),

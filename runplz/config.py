@@ -28,6 +28,7 @@ __all__ = [
 ]
 
 
+import ipaddress
 import os
 import re
 from collections.abc import Mapping
@@ -360,6 +361,10 @@ class GcpConfig:
     readiness_receipt: Optional[Receipt] = None
     # Optional NVIDIA driver branch floor for every GPU placement.
     minimum_driver_major: Optional[int] = None
+    # Fallback nameservers applied on GCE workers when the default resolver
+    # (169.254.169.254) fails lookup (e.g. region-scoped VPC Cloud DNS peering).
+    # Pass () to disable the worker DNS probe and fallback.
+    dns_fallback_nameservers: tuple[str, ...] = ("8.8.8.8", "8.8.4.4")
 
     @property
     def provisioning(self):
@@ -380,6 +385,19 @@ class GcpConfig:
                 "GcpConfig.image_family is required when image_project is set "
                 "(unless native_environment selects an explicit image)"
             )
+        if not isinstance(self.dns_fallback_nameservers, (tuple, list)):
+            raise ValueError(
+                "GcpConfig.dns_fallback_nameservers must be a sequence of IP addresses"
+            )
+        normalized_ns = []
+        for ns in self.dns_fallback_nameservers:
+            if not isinstance(ns, str):
+                raise ValueError(f"Invalid DNS fallback nameserver: {ns!r}")
+            try:
+                normalized_ns.append(str(ipaddress.ip_address(ns.strip())))
+            except ValueError as exc:
+                raise ValueError(f"Invalid DNS fallback nameserver: {ns!r}") from exc
+        object.__setattr__(self, "dns_fallback_nameservers", tuple(normalized_ns))
         if self.minimum_driver_major is not None and (
             type(self.minimum_driver_major) is not int or self.minimum_driver_major <= 0
         ):

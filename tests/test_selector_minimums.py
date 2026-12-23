@@ -92,7 +92,7 @@ def test_the_sweep_actually_exercises_the_refusal_path():
     [
         ("aws", p.AWS_CPU_SHAPES, {"min_cpu": 200}),
         ("aws", p.AWS_CPU_SHAPES, {"min_memory": 2048}),
-        ("gcp", p.GCP_CPU_SHAPES, {"min_cpu": 200}),
+        ("gcp", p.GCP_CPU_SHAPES, {"min_cpu": 300}),
         ("gcp", p.GCP_CPU_SHAPES, {"min_memory": 2048}),
     ],
 )
@@ -123,7 +123,7 @@ def test_an_unsatisfiable_minimum_raises_before_any_billed_cli_runs(module, conf
     subprocess calls, not by trusting the ordering of two function calls."""
     app = App("demo", **config_kwargs)
 
-    @app.function(image=Image.from_registry("ubuntu:22.04"), min_cpu=200)
+    @app.function(image=Image.from_registry("ubuntu:22.04"), min_cpu=300)
     def train():  # pragma: no cover
         pass
 

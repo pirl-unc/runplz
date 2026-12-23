@@ -258,3 +258,243 @@ def test_g4_automatic_image_boundaries(minimum, branch):
     assert c["minimum_driver_major"] == max(580, minimum)
     assert c["image_family"].endswith(f"-nvidia-{branch}")
     assert c["image_project"] == (PROJECT if branch == 595 else gcp.DEFAULT_GPU_IMAGE_580[0])
+
+
+def test_dns_fallback_config_validation_and_registry_host():
+    assert replace(BASE, dns_fallback_nameservers=()).dns_fallback_nameservers == ()
+    assert replace(
+        BASE, dns_fallback_nameservers=["8.8.8.8", "2001:4860:4860::8888"]
+    ).dns_fallback_nameservers == ("8.8.8.8", "2001:4860:4860::8888")
+    for bad in ("8.8.8.8", (123,), ("not-an-ip",)):
+        with pytest.raises(ValueError, match="dns_fallback_nameservers|Invalid DNS"):
+            replace(BASE, dns_fallback_nameservers=bad)
+
+    assert gcp._image_registry_host(Image.from_registry("nvcr.io/nvidia/pytorch:24.08")) == (
+        "nvcr.io"
+    )
+    assert (
+        gcp._image_registry_host(Image.from_registry("us-east1-docker.pkg.dev/proj/repo/img:v1"))
+        == "us-east1-docker.pkg.dev"
+    )
+    assert gcp._image_registry_host(Image.from_registry("python:3.11")) is None
+    assert gcp._image_registry_host(Image.from_registry("pytorch/pytorch:2.4")) is None
+    assert gcp._image_registry_host(Image.from_registry("localhost/img:latest")) is None
+    assert gcp._image_registry_host(Image.from_registry("bad host.io/img")) is None
+
+
+def test_dns_fallback_script_real_shell_and_udp_roundtrip(tmp_path):
+    """Execute dns_fallback_script against a local UDP fake DNS responder (#355)."""
+    import os
+    import socket
+    import subprocess as sp
+    import threading
+
+    # 1. Healthy host (localhost) emits DNS_OK and leaves resolv.conf untouched.
+    healthy_conf = tmp_path / "healthy.resolv.conf"
+    healthy_conf.write_text("nameserver 169.254.169.254\n")
+    r_ok = sp.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("localhost",),
+                fallback_nameservers=("127.0.0.1",),
+                resolv_conf=str(healthy_conf),
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert r_ok.stdout.strip() == "DNS_OK"
+    assert healthy_conf.read_text() == "nameserver 169.254.169.254\n"
+
+    # 2. Failing default lookup + working fallback resolver applies resolv.conf atomically.
+    # Use a symlink (mimicking systemd-resolved stub-resolv.conf) to prove symlink replacement.
+    stub_target = tmp_path / "stub-resolv.conf"
+    stub_target.write_text(
+        "# systemd stub\n"
+        "search c.demo.internal google.internal\n"
+        "nameserver 127.0.0.53\n"
+        "nameserver 169.254.169.254\n"
+    )
+    resolv_link = tmp_path / "resolv.conf"
+    resolv_link.symlink_to(stub_target)
+
+    # Probe whether OS sandbox permits local UDP loopback; fall back to an in-process
+    # UDP socket shim via sitecustomize when running inside a network-sealed sandbox.
+    udp_allowed = False
+    try:
+        probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe_s.bind(("127.0.0.1", 0))
+        probe_c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe_c.sendto(b"p", ("127.0.0.1", probe_s.getsockname()[1]))
+        probe_s.close()
+        probe_c.close()
+        udp_allowed = True
+    except OSError:
+        udp_allowed = False
+
+    env_fb = dict(os.environ)
+    port = 5353
+    server_thread = None
+    if udp_allowed:
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(5.0)
+        port = server.getsockname()[1]
+
+        def respond():
+            try:
+                data, addr = server.recvfrom(512)
+                # Echo txid with QR=1, RD=1, RA=1, qdcount=1, ancount=1.
+                reply = data[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + data[12:]
+                server.sendto(reply, addr)
+            except OSError:
+                pass
+            finally:
+                server.close()
+
+        server_thread = threading.Thread(target=respond, daemon=True)
+        server_thread.start()
+    else:
+        shim_dir = tmp_path / "dns_shim"
+        shim_dir.mkdir()
+        (shim_dir / "sitecustomize.py").write_text(
+            "import socket\n"
+            "_orig = socket.socket\n"
+            "class _UdpShim(_orig):\n"
+            "    def sendto(self, data, addr):\n"
+            "        self._last = (data, addr)\n"
+            "        return len(data)\n"
+            "    def recvfrom(self, n):\n"
+            "        data, addr = self._last\n"
+            "        hdr = b'\\x81\\x80\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x00'\n"
+            "        return data[:2] + hdr + data[12:], addr\n"
+            "socket.socket = _UdpShim\n"
+        )
+        env_fb["PYTHONPATH"] = str(shim_dir)
+
+    r_fb = sp.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("unreachable.invalid",),
+                fallback_nameservers=("127.0.0.1",),
+                resolv_conf=str(resolv_link),
+                probe_port=port,
+            ),
+        ],
+        env=env_fb,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if server_thread is not None:
+        server_thread.join(timeout=5)
+    assert r_fb.returncode == 0, r_fb.stderr
+    assert "DNS_FALLBACK_APPLIED=127.0.0.1" in r_fb.stdout
+    assert not resolv_link.is_symlink()
+    new_lines = resolv_link.read_text().splitlines()
+    assert new_lines == [
+        "search c.demo.internal google.internal",
+        "nameserver 127.0.0.1",
+        "nameserver 169.254.169.254",
+    ]
+    assert "127.0.0.53" in stub_target.read_text()  # original stub untouched
+
+    # 3. Failing default lookup + unreachable fallback port exits 2 with DNS_UNREACHABLE.
+    dead_port = 9
+    if udp_allowed:
+        closed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        closed.bind(("127.0.0.1", 0))
+        dead_port = closed.getsockname()[1]
+        closed.close()
+
+    dead_conf = tmp_path / "dead.resolv.conf"
+    dead_conf.write_text("nameserver 169.254.169.254\n")
+    r_dead = sp.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("unreachable.invalid",),
+                fallback_nameservers=("127.0.0.1",),
+                resolv_conf=str(dead_conf),
+                probe_port=dead_port,
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert r_dead.returncode == 2
+    assert "DNS_UNREACHABLE=unreachable.invalid" in r_dead.stdout
+    assert dead_conf.read_text() == "nameserver 169.254.169.254\n"
+
+    # 4. Minimal Linux image without python3 still passes via POSIX getent fast-path.
+    min_bin = tmp_path / "min_bin"
+    min_bin.mkdir()
+    getent_stub = min_bin / "getent"
+    getent_stub.write_text("#!/bin/sh\nexit 0\n")
+    getent_stub.chmod(0o755)
+    r_min = sp.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("storage.googleapis.com",),
+                fallback_nameservers=("8.8.8.8",),
+                resolv_conf=str(healthy_conf),
+            ),
+        ],
+        env={"PATH": str(min_bin)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert r_min.returncode == 0 and r_min.stdout.strip() == "DNS_OK"
+
+
+@pytest.mark.parametrize(
+    "stdout, exit_code, expected, error",
+    [
+        ("DNS_OK\n", 0, "ok", None),
+        ("DNS_FALLBACK_APPLIED=8.8.8.8,8.8.4.4\n", 0, "fallback", None),
+        ("DNS_UNREACHABLE=storage.googleapis.com\n", 2, None, "Cloud DNS peering"),
+        ("unexpected\n", 0, None, "Unexpected DNS probe output"),
+        ("", 255, None, "Worker DNS check failed"),
+    ],
+)
+def test_ensure_worker_dns_outcomes(sandbox_bin, capsys, stdout, exit_code, expected, error):
+    import shlex
+
+    ssh_bin = sandbox_bin / "ssh"
+    ssh_bin.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(stdout)}\nexit {exit_code}\n")
+    ssh_bin.chmod(0o700)
+    if error:
+        with pytest.raises(gcp.ProvisioningError, match=error):
+            gcp.ensure_worker_dns("worker", None, timeout_s=5)
+    else:
+        status = gcp.ensure_worker_dns("worker", None, timeout_s=5)
+        assert status == expected
+        if expected == "fallback":
+            assert "configured fallback nameservers (8.8.8.8,8.8.4.4)" in capsys.readouterr().out
+
+
+def test_ensure_worker_dns_subprocess_error(monkeypatch):
+    import subprocess as sp
+
+    monkeypatch.setattr(
+        gcp.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(sp.TimeoutExpired("ssh", 5)),
+    )
+    with pytest.raises(gcp.ProvisioningError, match="Cannot verify DNS"):
+        gcp.ensure_worker_dns("worker", None, timeout_s=5)

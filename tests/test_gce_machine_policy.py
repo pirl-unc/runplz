@@ -111,3 +111,87 @@ def test_pins(machine, bad):
     cfg = replace(fn.app.gcp_config, boot_disk_type="pd-ssd")
     assert gcp.placement_policy(cfg, "c3-standard-176", None, 0)["boot_type"] == "pd-ssd"
     assert gcp.placement_policy(cfg, "unknown-123", None, 0)["boot_type"] == "pd-ssd"
+
+
+@pytest.mark.parametrize(
+    "machine,cores,memory,metric",
+    [
+        ("c2d-standard-112", 112, 448, "C2D_CPUS"),
+        ("n2d-standard-128", 128, 512, "N2D_CPUS"),
+        ("n2d-standard-224", 224, 896, "N2D_CPUS"),
+    ],
+)
+def test_high_core_amd_cpu_shapes_resolve_and_assess_quota(machine, cores, memory, metric):
+    import time
+
+    fn = job(machine_type=machine)
+    (item,) = fn.plan("gcp")["candidates"]
+    assert (item["vcpus"], item["memory_gb"], item["gpu"], item["gpu_count"]) == (
+        cores,
+        memory,
+        None,
+        0,
+    )
+    assert item["boot_type"] == "pd-balanced"
+    snap = dict(
+        schema_version=1,
+        provider="gcp",
+        project="p",
+        region="us-east1",
+        observed_at=time.time(),
+        global_quotas={"CPUS_ALL_REGIONS": {"limit": 10000, "usage": 0}},
+        regional_quotas={
+            metric: {"limit": 5000, "usage": 0},
+            "INSTANCES": {"limit": 100, "usage": 0},
+            "SSD_TOTAL_GB": {"limit": 10000, "usage": 0},
+        },
+    )
+    res = quota.assess(item, snap)
+    assert res["status"] == "fits"
+    metrics = {c["metric"] for c in res["checks"]}
+    assert metric in metrics
+    assert "NVIDIA_None_GPUS" not in metrics
+
+
+def test_quota_assess_non_catalog_cpu_never_emits_nvidia_none_gpus():
+    """#353: non-catalog CPU shapes must never emit NVIDIA_None_GPUS."""
+    import time
+
+    fn = job(machine_type="n2d-highmem-96", boot_disk_type="pd-balanced")
+    (item,) = fn.plan("gcp")["candidates"]
+    assert item["gpu"] is None and item["gpu_count"] is None
+    snap = dict(
+        schema_version=1,
+        provider="gcp",
+        project="p",
+        region="us-east1",
+        observed_at=time.time(),
+        global_quotas={},
+        regional_quotas={
+            "N2D_CPUS": {"limit": 5000, "usage": 0},
+            "INSTANCES": {"limit": 100, "usage": 0},
+            "SSD_TOTAL_GB": {"limit": 10000, "usage": 0},
+        },
+    )
+    res = quota.assess(item, snap)
+    assert "NVIDIA_None_GPUS" not in {c["metric"] for c in res["checks"]}
+
+    # Even if a caller populates vcpus + gpu_count=1 with gpu=None, never emit NVIDIA_None_GPUS.
+    manual = {**item, "vcpus": 96, "gpu": None, "gpu_count": 1}
+    manual_res = quota.assess(manual, snap)
+    assert manual_res["status"] == "fits"
+    assert "NVIDIA_None_GPUS" not in {c["metric"] for c in manual_res["checks"]}
+
+    # Unknown count on an actual GPU shape still emits a GPU check and reports unknown.
+    gpu_unknown = {**item, "vcpus": 4, "gpu": "L4", "gpu_count": None}
+    gpu_res = quota.assess(gpu_unknown, snap)
+    assert gpu_res["status"] == "unknown"
+    assert "NVIDIA_L4_GPUS" in {c["metric"] for c in gpu_res["checks"]}
+
+    # Auto-selection resolves high-core requests to c2d-standard-112 and n2d-standard-224.
+    assert job().with_options(min_cpu=112).plan("gcp")["candidates"][0]["machine"] == (
+        "c2d-standard-112"
+    )
+    assert job().with_options(min_cpu=200).plan("gcp")["candidates"][0]["machine"] == (
+        "n2d-standard-224"
+    )
