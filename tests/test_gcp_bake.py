@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -382,10 +383,27 @@ def test_bad_log_path_precedes_allocation(builder, tmp_path):
     assert not any("create" in cmd for cmd in builder.calls)
 
 
-def test_timeout_includes_partial_output(local_ssh):
+def test_timeout_includes_partial_output(local_ssh, monkeypatch):
+    # An overloaded host can spend the entire deadline starting the fake
+    # SSH process. Send the script first, then let subprocess.run enforce its
+    # real timeout once the capture thread has flushed the first line.
+    flushed = threading.Event()
+    log = SimpleNamespace(write=lambda data: None, flush=flushed.set)
+    communicate = subprocess.Popen.communicate
+
+    def after_startup(proc, input=None, timeout=None):
+        if input is not None:
+            proc.stdin.write(input)
+            proc.stdin.flush()
+            assert flushed.wait(timeout=20), "fake SSH did not produce output"
+        return communicate(proc, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", after_startup)
     with pytest.raises(ProvisioningError) as err:
-        gcp_bake._script(("test", None), "echo before-timeout >&2\nexec sleep 10", 1, "metadata")
-    assert "metadata timed out" in str(err.value) and "before-timeout" in str(err.value)
+        gcp_bake._script(
+            ("test", None), "echo before-timeout >&2\nexec sleep 30\n", 1, "metadata", log
+        )
+    assert "metadata timed out after 1s" in str(err.value) and "before-timeout" in str(err.value)
 
 
 def test_log_failure_is_reported(local_ssh):

@@ -785,3 +785,46 @@ builder timeout (#368). Its isolated rerun and the full offline rerun passed
 source-pin tests bring focused coverage to 137 passing tests. Both release
 artifacts passed Twine checks and 57 tests passed against the isolated wheel.
 SSH remote conditional writes are tracked separately in #367.
+
+## Conditional SSH uploads and deterministic builder timeout tests (#367, #368, v5.24.3)
+
+### Specification
+
+- [x] Reproduce the check-then-replace race, ignored version and staging
+  collisions on 5.24.2. Run the emitted Python commands against a temporary
+  filesystem for rsync and SFTP. Check the real SSH harness too.
+- [x] Give every transfer a unique sibling staging path. Verify staged content
+  and return metadata for the uploaded object. Use atomic hard-link creates
+  and lock all replacements through the remote version comparison. Report
+  typed conflicts without retrying them. Clean up only this writer's stage
+  after upload, verification or commit failures.
+- [x] Return usable current-object versions on stat and put, and honor
+  pins when reading. Preserve no-agent-forwarding and host-key settings.
+  Cover competing writers, stale, missing and changed objects, interrupted
+  transfers, paths with spaces and directory listings. Fix the invalid
+  list command and check rsync compatibility found during verification.
+- [x] Reproduce a timeout before the local fake SSH child produces any
+  output. Use a child readiness signal to separate startup from the actual
+  timeout. Retain the real subprocess deadline, output assertion and budget
+  in production. Repeat the regression under parallel load.
+- [x] Document the remote requirements, bump to 5.24.3, run format, lint,
+  focused and full tests, check the built package and review the diff.
+
+Land via linked PR and CI, then deploy from clean main and verify PyPI,
+the remote tag and follow-up issues.
+
+### Review
+
+5.24.2 failed 18 new conditional-write and cleanup cases. Executing the
+original listing script exposed #370, and the system openrsync client
+rejected protected arguments (#371). The private SSH server passed both
+rsync and SFTP tests on 5.24.3, including racing creates, conditional
+updates and directory downloads with spaces. A lost commit reply never
+replays the mutation. Cleanup is best effort if SSH remains unreachable.
+
+Delaying fake SSH output past one second reproduced #368. The synchronized
+test passed on all eight workers together with the same one-second deadline.
+Production timeouts and capture are unchanged. Format and lint passed.
+The full suite passed 2,673 tests with 95.70% coverage and six opt-in
+live-cloud skips. Both distributions passed Twine checks. All 65 packaged
+Python files matched the checkout and 56 focused tests passed from the wheel.
