@@ -130,7 +130,12 @@ def test_driver_floor_in_all_fallbacks():
         assert "--image-project=" + PROJECT in args and "--image-family=" + IMAGE in args
         assert "--project=demo" in args
     cpu = job(replace(cfg, flex_start=None), None).plan("gcp")["candidates"][0]
-    assert cpu["minimum_driver_major"] is None and cpu["image_project"] == BASE.image_project
+    assert cpu["minimum_driver_major"] is None
+    assert (cpu["image_project"], cpu["image_family"]) == gcp.DEFAULT_CPU_IMAGE
+    # Default non-floor GPU placement also uses a live DLVM family (not retired common-cu123-py310)
+    l4 = job(BASE, "L4").plan("gcp")["candidates"][0]
+    assert l4["minimum_driver_major"] is None
+    assert (l4["image_project"], l4["image_family"]) == gcp.DEFAULT_GPU_IMAGE_580
 
 
 def test_readiness_bound_to_effective_image():
@@ -150,8 +155,20 @@ def test_driver_floor_validation_and_pins():
     for value in [True, 0, -1, "595", 595.0]:
         with pytest.raises(ValueError, match="minimum_driver_major"):
             replace(BASE, minimum_driver_major=value)
+    for bad_img in [
+        dict(image_family=""),
+        dict(image_project="   "),
+        dict(image_family="ubuntu-2404-lts-amd64"),
+        dict(image_project="ubuntu-os-cloud"),
+    ]:
+        with pytest.raises(ValueError, match="image_"):
+            replace(BASE, **bad_img)
     cfg = replace(BASE, minimum_driver_major=595)
-    older = replace(cfg, image_family="common-cu129-ubuntu-2204-nvidia-580")
+    older = replace(
+        cfg,
+        image_project="deeplearning-platform-release",
+        image_family="common-cu129-ubuntu-2204-nvidia-580",
+    )
     for bad in [older, replace(cfg, minimum_driver_major=610)]:
         assert not job(bad).plan("gcp")["ok"]
         with pytest.raises(ValueError, match="driver"):
@@ -161,6 +178,14 @@ def test_driver_floor_validation_and_pins():
     custom = replace(cfg, image_family="my-family", image_project="custom")
     c = job(custom).plan("gcp")["candidates"][0]
     assert c["image_project"] == "custom" and c["image_family"] == "my-family"
+    # Pinned DLVM/accelerator image meeting floor or without -nvidia-N suffix is allowed
+    ok_pin = replace(
+        BASE,
+        minimum_driver_major=580,
+        image_project="deeplearning-platform-release",
+        image_family="common-cu129-ubuntu-2204-nvidia-580",
+    )
+    assert job(ok_pin, "L4").plan("gcp")["candidates"][0]["image_family"] == ok_pin.image_family
     native = replace(
         cfg,
         use_docker=False,
@@ -169,8 +194,13 @@ def test_driver_floor_validation_and_pins():
     args = gcp.build_create_command(
         native, job(native), name="t", machine_type="g4-standard-48", accelerator=None
     )
-    assert "--image=baked" in args and "--image-project=" + BASE.image_project in args
+    assert "--image=baked" in args and "--image-project=" + BASE.project in args
     assert not any(x.startswith("--image-family") for x in args)
+    native_shared = replace(native, image_project="shared-images")
+    shared_args = gcp.build_create_command(
+        native_shared, job(native_shared), name="t", machine_type="g4-standard-48", accelerator=None
+    )
+    assert "--image=baked" in shared_args and "--image-project=shared-images" in shared_args
 
 
 @pytest.mark.parametrize(
@@ -227,4 +257,4 @@ def test_g4_automatic_image_boundaries(minimum, branch):
     c = job(cfg).plan("gcp")["candidates"][0]
     assert c["minimum_driver_major"] == max(580, minimum)
     assert c["image_family"].endswith(f"-nvidia-{branch}")
-    assert c["image_project"] == (PROJECT if branch == 595 else BASE.image_project)
+    assert c["image_project"] == (PROJECT if branch == 595 else gcp.DEFAULT_GPU_IMAGE_580[0])

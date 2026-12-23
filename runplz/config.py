@@ -292,11 +292,12 @@ class GcpConfig:
     # `Function.gpu`. Ignored when the machine type has GPUs built in
     # (a2/a3 shapes ship with their accelerators attached).
     accelerator: Optional[str] = None
-    # Boot image. Defaults to Google's Deep Learning VM, which ships with
-    # NVIDIA drivers and docker already installed — without those, every
-    # run would pay a multi-minute driver install before it could start.
-    image_family: str = "common-cu123-py310"
-    image_project: str = "deeplearning-platform-release"
+    # Boot image. None -> auto-selected per placement: Ubuntu 24.04 LTS for CPU
+    # workers, Deep Learning VM (driver 580) or Ubuntu accelerator image (driver
+    # 595) for GPU workers. Set both `image_family` and `image_project` to pin
+    # an explicit family, or `image_project` alone with `native_environment`.
+    image_family: Optional[str] = None
+    image_project: Optional[str] = None
     # Boot disk. None → Function.min_disk, else GCP's default.
     boot_disk_gb: Optional[int] = None
     # Portable tier (balanced/fast), exact provider type, or family default.
@@ -365,6 +366,20 @@ class GcpConfig:
         return "flex_start" if self.flex_start else ("spot" if self.spot else "on_demand")
 
     def __post_init__(self):
+        for field_name in ("image_family", "image_project"):
+            value = getattr(self, field_name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"GcpConfig.{field_name} must be a non-empty string or None")
+        if self.image_family and not self.image_project:
+            raise ValueError(
+                "GcpConfig.image_project is required when image_family is set "
+                "(e.g. image_project='ubuntu-os-cloud' or 'deeplearning-platform-release')"
+            )
+        if self.image_project and not self.image_family and self.native_environment is None:
+            raise ValueError(
+                "GcpConfig.image_family is required when image_project is set "
+                "(unless native_environment selects an explicit image)"
+            )
         if self.minimum_driver_major is not None and (
             type(self.minimum_driver_major) is not int or self.minimum_driver_major <= 0
         ):

@@ -74,6 +74,9 @@ _DEFAULT_DETACHED_RUNTIME = 7 * 24 * 3600
 # `run` and `list_jobs` are the driver contract the registry calls; the
 # rest is this driver's own testable surface.
 __all__ = [
+    "DEFAULT_CPU_IMAGE",
+    "DEFAULT_GPU_IMAGE_580",
+    "DEFAULT_GPU_IMAGE_595",
     "run",
     "ssh_alias",
     "verify_owned",
@@ -265,28 +268,33 @@ def _boot_disk(machine, requested):
     return requested
 
 
+DEFAULT_CPU_IMAGE = ("ubuntu-os-cloud", "ubuntu-2404-lts-amd64")
+DEFAULT_GPU_IMAGE_580 = ("deeplearning-platform-release", "common-cu129-ubuntu-2204-nvidia-580")
+DEFAULT_GPU_IMAGE_595 = (
+    "ubuntu-os-accelerator-images",
+    "ubuntu-accelerator-2404-amd64-with-nvidia-595",
+)
+
+
 def _boot_image(cfg, label):
     """Resolve the effective image pair and GPU driver floor for one placement."""
     project, family = cfg.image_project, cfg.image_family
     requested = cfg.minimum_driver_major if label else None
     floor = max(requested or 0, 580 if label == "G4" else 0) or None
     if cfg.native_environment:
-        return project, None, floor
-    if not floor:
-        return project, family, None
-
-    if (project, family) == ("deeplearning-platform-release", "common-cu123-py310"):
-        if floor <= 580:
-            family = "common-cu129-ubuntu-2204-nvidia-580"
-        elif floor <= 595:
-            project = "ubuntu-os-accelerator-images"
-            family = "ubuntu-accelerator-2404-amd64-with-nvidia-595"
-        else:
-            raise ValueError(
-                f"No automatic GCE image for NVIDIA driver >= {floor}. "
-                "Supply a compatible image_project and image_family or native_environment."
-            )
-    elif requested and project in ("ubuntu-os-accelerator-images", "deeplearning-platform-release"):
+        return project or cfg.project, None, floor
+    if not family:
+        if not label:
+            return DEFAULT_CPU_IMAGE[0], DEFAULT_CPU_IMAGE[1], None
+        if not floor or floor <= 580:
+            return DEFAULT_GPU_IMAGE_580[0], DEFAULT_GPU_IMAGE_580[1], floor
+        if floor <= 595:
+            return DEFAULT_GPU_IMAGE_595[0], DEFAULT_GPU_IMAGE_595[1], floor
+        raise ValueError(
+            f"No automatic GCE image for NVIDIA driver >= {floor}. "
+            "Supply a compatible image_project and image_family or native_environment."
+        )
+    if floor and project in ("ubuntu-os-accelerator-images", "deeplearning-platform-release"):
         pinned = re.search(r"-nvidia-(\d+)$", family)
         if pinned and int(pinned[1]) < floor:
             raise ValueError(f"{family} is below the required NVIDIA driver {floor}")
