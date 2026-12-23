@@ -770,3 +770,83 @@ def test_r2_b2_env_fallback_range_validation_and_urllib_transport_errors(monkeyp
         storage.unregister_profile("gcs-p1")
         storage.unregister_profile("gcs-p2")
         storage.register_provider(GCSProvider(), replace=True)
+
+
+def test_urllib_transports_retry_transient_dns_and_socket_errors(monkeypatch):
+    """#355: transient gaierror / connection resets retry with bounded backoff."""
+    import socket
+    from unittest import mock
+
+    from runplz.storage import object_store
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(object_store.time, "sleep", sleeps.append)
+
+    class _Resp:
+        status = 200
+        headers = {"Content-Type": "application/octet-stream"}
+
+        def __init__(self, payload: bytes):
+            self._chunks = [payload, b""]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, n=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def close(self):
+            pass
+
+    dns_err = urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+    calls = {"n": 0}
+
+    def flaky_open(req, timeout=None):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise dns_err if calls["n"] == 1 else ConnectionResetError("reset")
+        return _Resp(b"ok")
+
+    with mock.patch.object(object_store.urllib.request, "urlopen", side_effect=flaky_open):
+        resp = object_store.urllib_transport("GET", "https://storage.googleapis.com/x", {}, None, 5)
+    assert resp.status == 200 and resp.body == b"ok"
+    assert calls["n"] == 3 and sleeps == [0.25, 0.5]
+
+    # Streaming transport also retries transient DNS lookup failures.
+    calls["n"] = 0
+    sleeps.clear()
+    with mock.patch.object(object_store.urllib.request, "urlopen", side_effect=flaky_open):
+        status, _, chunks = object_store.urllib_stream_transport(
+            "GET", "https://storage.googleapis.com/x", {}, 5
+        )
+        assert status == 200 and b"".join(chunks) == b"ok"
+    assert calls["n"] == 3 and sleeps == [0.25, 0.5]
+
+    # POST retries pre-connect gaierror, but does not retry post-connect TimeoutError.
+    post_calls = {"n": 0}
+    sleeps.clear()
+
+    def post_dns_then_ok(req, timeout=None):
+        post_calls["n"] += 1
+        if post_calls["n"] == 1:
+            raise dns_err
+        return _Resp(b"created")
+
+    with mock.patch.object(object_store.urllib.request, "urlopen", side_effect=post_dns_then_ok):
+        resp = object_store.urllib_transport("POST", "https://storage.googleapis.com/x", {}, b"d")
+    assert resp.status == 200 and post_calls["n"] == 2 and sleeps == [0.25]
+
+    timeout_calls = {"n": 0}
+    sleeps.clear()
+
+    def post_timeout(req, timeout=None):
+        timeout_calls["n"] += 1
+        raise TimeoutError("timed out after write")
+
+    with mock.patch.object(object_store.urllib.request, "urlopen", side_effect=post_timeout):
+        with pytest.raises(StorageTransientError):
+            object_store.urllib_transport("POST", "https://storage.googleapis.com/x", {}, b"d")
+    assert timeout_calls["n"] == 1 and sleeps == []

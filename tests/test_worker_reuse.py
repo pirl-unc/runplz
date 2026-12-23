@@ -124,6 +124,7 @@ def vm(tmp_path, monkeypatch):
     monkeypatch.setattr(gcp, "run_cli", cloud)
     monkeypatch.setattr(gcp, "instance_state", check)
     monkeypatch.setattr(gcp, "_config_ssh", Mock())
+    monkeypatch.setattr(gcp, "ensure_worker_dns", Mock(return_value="ok"))
     for name in (
         "wait_until_ssh_reachable",
         "prepare_remote_run",

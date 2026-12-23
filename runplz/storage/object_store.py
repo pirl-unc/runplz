@@ -45,6 +45,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -293,6 +294,45 @@ StreamTransportFn = Callable[
 ]
 
 
+_TRANSPORT_RETRY_WAITS: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0)
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+
+
+def _is_retryable_transport_error(exc: BaseException, method: str) -> bool:
+    """Return True when a stdlib transport error is safe to retry with backoff (#355)."""
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return True
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+
+
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    *,
+    method: str,
+    timeout: int,
+    waits: Optional[tuple[float, ...]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+):
+    """Open a urllib request with bounded exponential backoff on transient DNS/socket faults."""
+    schedule = waits if waits is not None else _TRANSPORT_RETRY_WAITS
+    nap = sleep or time.sleep
+    last_exc: Optional[BaseException] = None
+    for idx, delay in enumerate(schedule):
+        if delay > 0:
+            nap(delay)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if idx + 1 >= len(schedule) or not _is_retryable_transport_error(exc, method):
+                raise
+    assert last_exc is not None  # pragma: no cover
+    raise last_exc
+
+
 def urllib_stream_transport(
     method: str,
     url: str,
@@ -302,7 +342,7 @@ def urllib_stream_transport(
     """Streaming stdlib HTTP transport yielding bounded chunks (O(chunk_size) RAM)."""
     req = urllib.request.Request(url, headers=headers, method=method)
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout)
+        resp = _urlopen_with_retry(req, method=method, timeout=timeout)
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
         with exc:
@@ -345,7 +385,7 @@ def urllib_transport(
     """Default stdlib HTTP transport used when no fake transport is injected."""
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_with_retry(req, method=method, timeout=timeout) as resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return HttpResponse(status=int(resp.status), headers=resp_headers, body=resp.read())
     except urllib.error.HTTPError as exc:

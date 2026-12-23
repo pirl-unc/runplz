@@ -113,7 +113,7 @@ def _requirements(c, data):
         regional[prefix + cpu] = c["vcpus"]
         if "CPUS_ALL_REGIONS" in (data.get("global_quotas") or {}):
             global_quotas["CPUS_ALL_REGIONS"] = c["vcpus"]
-    if c["gpu_count"] != 0:
+    if c.get("gpu") and c.get("gpu_count") != 0:
         model = {"A100-40GB": "A100", "A100-80GB": "A100_80GB"}.get(c["gpu"], c["gpu"])
         model = "RTX_PRO_6000" if model == "G4" else model
         metric = f"{prefix}NVIDIA_{model}_GPUS"

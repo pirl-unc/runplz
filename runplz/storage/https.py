@@ -34,6 +34,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,20 +112,30 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_HTTPS_RETRY_WAITS: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0)
+
+
 def _default_stream_transport(
     method: str, url: str, headers: dict[str, str], timeout: float
 ) -> HttpStreamResponse:
     opener = urllib.request.build_opener(_NoRedirectHandler())
     req = urllib.request.Request(url, method=method, headers=headers)
-    try:
-        resp = opener.open(req, timeout=timeout)
-        hdrs = {k: v for k, v in resp.headers.items()}
-        return HttpStreamResponse(status=int(resp.status), headers=hdrs, body=resp)
-    except urllib.error.HTTPError as exc:
-        hdrs = {k: v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpStreamResponse(status=int(exc.code), headers=hdrs, body=exc)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise StorageTransientError(f"HTTP transport error for {redact_uri(url)}: {exc}") from exc
+    for idx, delay in enumerate(_HTTPS_RETRY_WAITS):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            resp = opener.open(req, timeout=timeout)
+            hdrs = {k: v for k, v in resp.headers.items()}
+            return HttpStreamResponse(status=int(resp.status), headers=hdrs, body=resp)
+        except urllib.error.HTTPError as exc:
+            hdrs = {k: v for k, v in exc.headers.items()} if exc.headers else {}
+            return HttpStreamResponse(status=int(exc.code), headers=hdrs, body=exc)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if idx + 1 >= len(_HTTPS_RETRY_WAITS):
+                raise StorageTransientError(
+                    f"HTTP transport error for {redact_uri(url)}: {exc}"
+                ) from exc
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def https_profile(

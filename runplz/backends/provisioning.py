@@ -641,9 +641,15 @@ AWS_PINNED_CPU = {
 }
 
 
-GCP_CPU_SHAPES = tuple(
-    _offering(f"n2-standard-{vcpus}", vcpus, vcpus * 4)
-    for vcpus in (2, 4, 8, 16, 32, 48, 64, 80, 96, 128)
+GCP_CPU_SHAPES = (
+    *(
+        _offering(f"n2-standard-{vcpus}", vcpus, vcpus * 4)
+        for vcpus in (2, 4, 8, 16, 32, 48, 64, 80, 96)
+    ),
+    _offering("c2d-standard-112", 112, 448),
+    _offering("n2-standard-128", 128, 512),
+    _offering("n2d-standard-128", 128, 512),
+    _offering("n2d-standard-224", 224, 896),
 )
 
 

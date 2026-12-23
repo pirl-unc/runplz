@@ -515,3 +515,45 @@ def test_https_mirrors_and_cache_additional_error_branches(tmp_path):
         assert healed.path.read_bytes() == payload
     finally:
         storage.register_provider(orig_https, replace=True)
+
+
+def test_https_default_stream_transport_retries_transient_dns_failure(monkeypatch):
+    """#355: HTTPS default transport retries transient DNS/socket faults with backoff."""
+    import io
+    import socket
+    import urllib.error
+    from unittest import mock
+
+    from runplz.storage import https as https_mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(https_mod.time, "sleep", sleeps.append)
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Length": "2"}
+
+        def __init__(self):
+            self._buf = io.BytesIO(b"ok")
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+        def close(self):
+            pass
+
+    calls = {"n": 0}
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.URLError(
+                    socket.gaierror(-3, "Temporary failure in name resolution")
+                )
+            return _FakeResp()
+
+    with mock.patch.object(https_mod.urllib.request, "build_opener", return_value=_FakeOpener()):
+        resp = https_mod._default_stream_transport("GET", "https://example.test/file", {}, 5.0)
+    assert resp.status == 200 and resp.body.read() == b"ok"
+    assert calls["n"] == 2 and sleeps == [0.25]

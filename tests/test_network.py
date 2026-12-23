@@ -183,3 +183,99 @@ def test_resample_and_read_only(cli):
         assert network.dependencies(S, NAME)["status"] == "partial"
     with patch.object(network, "_get", side_effect=fake):
         assert network.dependencies(S, NAME)["observed_vms"] == 2
+
+
+def test_check_vpc_dns_and_doctor_cli(cli, capsys):
+    from runplz import cli as runplz_cli
+
+    def _zone(name, dns_name, net_url, *, peering=False, forwarding=False, vis="private"):
+        z = {
+            "name": name,
+            "dnsName": dns_name,
+            "visibility": vis,
+            "privateVisibilityConfig": {"networks": [{"networkUrl": net_url}]},
+        }
+        if peering:
+            z["peeringConfig"] = {"targetNetwork": {"networkUrl": "projects/hub/global/networks/h"}}
+        if forwarding:
+            z["forwardingConfig"] = {"targetNameServers": [{"ipv4Address": "10.0.0.2"}]}
+        return z
+
+    net_url = "https://www.googleapis.com/compute/v1/projects/host/global/networks/lab-vpc"
+
+    # 1. Root peering without googleapis.com override -> warning (including multi-region note).
+    cli.return_value.stdout = json.dumps(
+        [
+            _zone("campus-root", ".", net_url, peering=True),
+            _zone("other-vpc-root", ".", "projects/host/global/networks/other", peering=True),
+            _zone("public-zone", ".", net_url, peering=True, vis="public"),
+        ]
+    )
+    warn = network.check_vpc_dns("host", net_url, regions=("us-east1", "us-central1"))
+    assert warn["status"] == "warning"
+    assert warn["multi_region"] is True
+    assert warn["root_peering_zones"] == ["campus-root"]
+    assert warn["googleapis_override_zones"] == []
+    assert warn["warnings"][0]["code"] == "vpc_root_dns_peering_without_googleapis_override"
+    assert "Multi-region placement" in warn["warnings"][0]["message"]
+
+    # 2. Single-region warning omits multi-region clause.
+    single = network.check_vpc_dns("host", "lab-vpc", regions=("us-east1",))
+    assert single["status"] == "warning" and not single["multi_region"]
+    assert "Multi-region placement" not in single["warnings"][0]["message"]
+
+    # 3. Root forwarding WITH googleapis.com override -> ok.
+    cli.return_value.stdout = json.dumps(
+        [
+            _zone("campus-root", ".", net_url, forwarding=True),
+            _zone("google-pga", "googleapis.com.", net_url),
+        ]
+    )
+    ok = network.check_vpc_dns("host", "lab-vpc", regions=("us-east1", "us-central1"))
+    assert ok["status"] == "ok" and ok["warnings"] == []
+    assert ok["googleapis_override_zones"] == ["google-pga"]
+
+    # 4. Malformed / failed gcloud dns response -> unknown (never crashes).
+    cli.return_value.stdout = "{}"
+    unk = network.check_vpc_dns("host", "lab-vpc")
+    assert unk["status"] == "unknown" and "unavailable" in unk["reason"]
+
+    # 5. Invalid project / network raises ValueError.
+    with pytest.raises(ValueError, match="canonical GCP"):
+        network.check_vpc_dns("bad/proj", "lab-vpc")
+
+    # 6. `runplz doctor` CLI paths (plain, VPC DNS warning human + JSON, invalid project, error).
+    assert runplz_cli.main(["doctor"]) == 0
+    assert "tool gcloud:" in capsys.readouterr().out
+
+    cli.return_value.stdout = json.dumps([_zone("campus-root", ".", net_url, peering=True)])
+    assert (
+        runplz_cli.main(
+            [
+                "doctor",
+                "--project",
+                "host",
+                "--network",
+                "lab-vpc",
+                "--region",
+                "us-east1",
+                "--region",
+                "us-central1",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "WARNING [vpc_root_dns_peering_without_googleapis_override]" in out
+
+    assert runplz_cli.main(["doctor", "--project", "host", "--network", "lab-vpc", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["vpc_dns"]["status"] == "warning"
+
+    cli.return_value.stdout = "{}"
+    assert runplz_cli.main(["doctor", "--project", "host", "--network", "lab-vpc"]) == 0
+    assert "note:" in capsys.readouterr().out
+
+    assert runplz_cli.main(["doctor", "--project", "bad/proj", "--network", "lab-vpc"]) == 2
+    with pytest.raises(SystemExit):
+        runplz_cli.main(["doctor", "--project", "host"])

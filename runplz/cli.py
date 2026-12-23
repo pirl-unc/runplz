@@ -79,6 +79,8 @@ def main(argv=None):
         return _collect_main(argv_list[1:])
     if argv_list and argv_list[0] == "plan":
         return _plan_main(argv_list[1:])
+    if argv_list and argv_list[0] == "doctor":
+        return _doctor_main(argv_list[1:])
     if argv_list and argv_list[0] in ("kill", "cancel"):
         return _kill_main(argv_list[1:], prog=argv_list[0])
 
@@ -1070,6 +1072,61 @@ def _kill_main(argv, *, prog="kill"):
     except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+
+
+def _doctor_main(argv: list[str]) -> int:
+    """Inspect local CLI tools and optional GCP VPC Cloud DNS peering configuration (#355)."""
+    import shutil
+
+    from runplz import network
+
+    p = argparse.ArgumentParser(
+        prog="runplz doctor",
+        description="Check local dispatch tools and optional GCP VPC DNS peering health.",
+    )
+    p.add_argument("--project", help="GCP project ID to inspect for VPC Cloud DNS peering risks.")
+    p.add_argument("--network", help="GCP VPC network name or self-link (requires --project).")
+    p.add_argument(
+        "--region",
+        action="append",
+        default=[],
+        help="Target GCP region (repeatable for multi-region placements).",
+    )
+    p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    args = p.parse_args(argv)
+    if bool(args.project) != bool(args.network):
+        p.error("--project and --network must be passed together")
+
+    tools = {name: shutil.which(name) for name in ("gcloud", "ssh", "rsync", "docker")}
+    report: dict[str, object] = {
+        "tools": {name: {"found": path is not None, "path": path} for name, path in tools.items()},
+        "warnings": [],
+    }
+    if args.project and args.network:
+        try:
+            dns_report = network.check_vpc_dns(args.project, args.network, regions=args.region)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        report["vpc_dns"] = dns_report
+        report["warnings"] = list(dns_report.get("warnings", ()))
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    for name, path in tools.items():
+        status = f"ok ({path})" if path else "missing"
+        print(f"tool {name}: {status}")
+    if "vpc_dns" in report:
+        dns = report["vpc_dns"]
+        assert isinstance(dns, dict)
+        print(f"gcp vpc dns ({dns['project']}/{dns['network']}): {dns['status']}")
+        if dns.get("reason"):
+            print(f"  note: {dns['reason']}")
+        for warn in dns.get("warnings", ()):
+            print(f"  WARNING [{warn['code']}]: {warn['message']}")
+    return 0
 
 
 def _ssh_overrides_from_args(args, fail):

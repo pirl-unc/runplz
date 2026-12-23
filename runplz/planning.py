@@ -48,7 +48,7 @@ def hardware(backend, machine, accelerator):
         gpu_memory_gb=table[gpu].vram_gb if gpu in table else None,
     )
     if shape and not gpu and not count:
-        # The current CPU catalogs contain only Intel VM shapes.
+        # The current CPU catalogs contain only x86_64 VM shapes.
         result["architecture"] = "x86_64"
     if pinned and backend == "gcp":
         result["bundled_nvme_gb"] = pinned.bundled_nvme_gb

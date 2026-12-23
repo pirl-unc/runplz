@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from runplz import inventory, monitor
 
-__all__ = ["dependencies"]
+__all__ = ["dependencies", "check_vpc_dns"]
 
 _ID = r"[a-z0-9][a-z0-9-]*"
 _ERRORS = (
@@ -212,3 +212,108 @@ def dependencies(
     if group_id:
         monitor.record_network(group_id, report)
     return report
+
+
+def _normalize_network_name(network: str) -> str:
+    cleaned = _resource(network.strip())
+    if "/global/networks/" in cleaned:
+        return cleaned.rsplit("/global/networks/", 1)[1].strip("/")
+    return cleaned.strip("/")
+
+
+def check_vpc_dns(project: str, network: str, *, regions=()) -> dict:
+    """Inspect Cloud DNS private zones on a VPC for cross-region root peering risks (#355).
+
+    Read-only: runs ``gcloud dns managed-zones list`` and warns when ``network``
+    is attached to a root (``.``) DNS peering or forwarding zone without a
+    ``googleapis.com.`` Private Google Access override zone.
+    """
+    proj = str(project or "").strip()
+    net = _normalize_network_name(str(network or ""))
+    if not proj or not re.fullmatch(_ID, proj) or not net or not re.fullmatch(_ID, net):
+        raise ValueError("Expected non-empty canonical GCP project and VPC network name")
+    region_list = sorted({str(r).strip() for r in regions if str(r).strip()})
+    multi_region = len(region_list) > 1
+    result: dict = {
+        "provider": "gcp",
+        "project": proj,
+        "network": net,
+        "regions": region_list,
+        "multi_region": multi_region,
+        "status": "unknown",
+        "root_peering_zones": [],
+        "googleapis_override_zones": [],
+        "warnings": [],
+    }
+    try:
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "dns",
+                "managed-zones",
+                "list",
+                f"--project={proj}",
+                "--format=json",
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        zones = json.loads(proc.stdout)
+        if not isinstance(zones, list):
+            raise ValueError("Expected a JSON list of Cloud DNS managed zones")
+    except _ERRORS as exc:
+        result["reason"] = f"Cloud DNS managed-zones inspection unavailable: {exc}"
+        return result
+
+    root_peering = []
+    google_overrides = []
+    for zone in zones:
+        if not isinstance(zone, dict) or zone.get("visibility") != "private":
+            continue
+        vis = zone.get("privateVisibilityConfig") or {}
+        attached = [
+            _normalize_network_name(str(item.get("networkUrl") or ""))
+            for item in (vis.get("networks") or ())
+            if isinstance(item, dict)
+        ]
+        if net not in attached:
+            continue
+        dns_name = str(zone.get("dnsName") or "").lower()
+        zone_name = str(zone.get("name") or "")
+        if dns_name == "." and (zone.get("peeringConfig") or zone.get("forwardingConfig")):
+            root_peering.append(zone_name)
+        if dns_name in (
+            "googleapis.com.",
+            "private.googleapis.com.",
+            "restricted.googleapis.com.",
+        ):
+            google_overrides.append(zone_name)
+
+    result["root_peering_zones"] = sorted(root_peering)
+    result["googleapis_override_zones"] = sorted(google_overrides)
+    if root_peering and not google_overrides:
+        scope_note = (
+            f" Multi-region placement ({', '.join(region_list)}) is especially exposed."
+            if multi_region
+            else ""
+        )
+        result["status"] = "warning"
+        result["warnings"].append(
+            {
+                "code": "vpc_root_dns_peering_without_googleapis_override",
+                "message": (
+                    f"VPC {net!r} in project {proj!r} has private root ('.') DNS peering/"
+                    f"forwarding zone(s) {sorted(root_peering)} without a 'googleapis.com.' "
+                    f"Private Google Access override zone.{scope_note} Cross-region GCE "
+                    "workers may fail hostname lookups via 169.254.169.254; add a "
+                    "'googleapis.com.' override zone or keep GcpConfig.dns_fallback_nameservers "
+                    "enabled."
+                ),
+            }
+        )
+    else:
+        result["status"] = "ok"
+    return result

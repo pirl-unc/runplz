@@ -119,6 +119,7 @@ def test_attached_rechecks_identity_before_cleanup(tmp_path, bad):
     with (
         mock.patch.object(gcp, "run_cli", side_effect=fake),
         mock.patch.object(gcp, "_config_ssh"),
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(sc, "wait_until_ssh_reachable"),
         mock.patch.object(sc, "dispatch_to_target"),
         mock.patch.object(gcp.subprocess, "run", side_effect=after),
@@ -197,6 +198,7 @@ def test_zone_order_and_ownership(tmp_path, capsys):
     with (
         mock.patch.object(gcp, "run_cli", side_effect=run_cli),
         mock.patch.object(gcp, "resolve_private_ssh", return_value=("user@box", None)) as connect,
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(sc, "wait_until_ssh_reachable"),
         mock.patch.object(sc, "dispatch_to_target") as dispatch,
         mock.patch.object(gcp, "instance_state", return_value="RUNNING") as check,
@@ -568,6 +570,7 @@ def test_gce_deadline_and_selected_zone_survive_handoff(tmp_path, sandbox_bin, o
     fn = fn.with_options(outputs=storage.output("gs://example/out"))
     app.bind("gcp", worker_lifetime_seconds=300)
     with (
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(sc, "wait_until_ssh_reachable"),
         mock.patch.object(sc, "dispatch_to_target") as dispatch,
     ):

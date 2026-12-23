@@ -77,6 +77,8 @@ __all__ = [
     "DEFAULT_CPU_IMAGE",
     "DEFAULT_GPU_IMAGE_580",
     "DEFAULT_GPU_IMAGE_595",
+    "dns_fallback_script",
+    "ensure_worker_dns",
     "run",
     "ssh_alias",
     "verify_owned",
@@ -246,6 +248,8 @@ def _boot_disk(machine, requested):
     allowed = {
         "n1": (*pd, "pd-standard"),
         "n2": (*pd, "pd-standard", *hyper),
+        "n2d": (*pd, "pd-standard", *hyper),
+        "c2d": (*pd, "pd-standard", *hyper),
         "g2": pd,
         "a2": pd,
         "a3": hyper if machine.startswith("a3-ultragpu-") else (*pd, *hyper),
@@ -325,6 +329,166 @@ def _verify_driver(target, opts, minimum, *, timeout_s):
             raise ProvisioningError(
                 f"NVIDIA driver {version} on {target} is below required {minimum}"
             )
+
+
+def _image_registry_host(image) -> Optional[str]:
+    """Return the container registry hostname from an ``Image`` base ref, if explicit."""
+    base = getattr(image, "base", None) or ""
+    if "/" not in base:
+        return None
+    head = base.split("/", 1)[0]
+    if "." not in head or head == "localhost":
+        return None
+    host = head.split(":", 1)[0]
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        return None
+    return host
+
+
+def dns_fallback_script(
+    hosts: tuple[str, ...] = ("storage.googleapis.com",),
+    fallback_nameservers: tuple[str, ...] = ("8.8.8.8", "8.8.4.4"),
+    *,
+    resolv_conf: str = "/etc/resolv.conf",
+    probe_port: int = 53,
+) -> str:
+    """Build a POSIX-sh script that verifies worker DNS and installs fallback nameservers.
+
+    Probes each host in ``hosts`` using the worker's active resolver. When all
+    resolve, emits ``DNS_OK`` without modifying ``resolv_conf``. When a lookup
+    fails (e.g. a cross-region VM on a VPC with region-scoped private Cloud DNS
+    root peering), probes ``fallback_nameservers`` over UDP and prepends any
+    working resolvers ahead of existing nameservers in ``resolv_conf``.
+    """
+    probe_hosts = tuple(h for h in hosts if h and re.fullmatch(r"[A-Za-z0-9.-]+", h)) or (
+        "storage.googleapis.com",
+    )
+    fallback_str = ",".join(fallback_nameservers)
+    hosts_str = ",".join(probe_hosts)
+    probe_py = (
+        "import os, socket, struct, sys\n"
+        "hosts = sys.argv[1].split(',')\n"
+        "ns_list = [n for n in sys.argv[2].split(',') if n]\n"
+        "resolv = sys.argv[3]\n"
+        "port = int(sys.argv[4])\n"
+        "def resolves(h):\n"
+        "    try:\n"
+        "        socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM)\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "def udp_probe(ns, host):\n"
+        "    parts = host.rstrip('.').split('.')\n"
+        "    labels = b''.join(bytes([len(p)]) + p.encode('ascii') for p in parts)\n"
+        "    hdr = b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00'\n"
+        "    query = hdr + labels + b'\\x00\\x00\\x01\\x00\\x01'\n"
+        "    fam = socket.AF_INET6 if ':' in ns else socket.AF_INET\n"
+        "    sock = socket.socket(fam, socket.SOCK_DGRAM)\n"
+        "    sock.settimeout(3.0)\n"
+        "    try:\n"
+        "        sock.sendto(query, (ns, port))\n"
+        "        data, _ = sock.recvfrom(512)\n"
+        "        ok_hdr = len(data) >= 12 and data[:2] == b'\\x12\\x34'\n"
+        "        return ok_hdr and struct.unpack('!H', data[6:8])[0] > 0\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    finally:\n"
+        "        sock.close()\n"
+        "failed = [h for h in hosts if not resolves(h)]\n"
+        "if not failed:\n"
+        "    print('DNS_OK')\n"
+        "    sys.exit(0)\n"
+        "working = [ns for ns in ns_list if udp_probe(ns, failed[0])]\n"
+        "if not working:\n"
+        "    print('DNS_UNREACHABLE=' + failed[0])\n"
+        "    sys.exit(2)\n"
+        "keep_other, keep_ns = [], []\n"
+        "if os.path.exists(resolv):\n"
+        "    with open(resolv, encoding='utf-8', errors='replace') as fh:\n"
+        "        for raw in fh:\n"
+        "            line = raw.strip()\n"
+        "            if not line or line.startswith('#'):\n"
+        "                continue\n"
+        "            parts = line.split()\n"
+        "            if parts[0] == 'nameserver' and len(parts) >= 2:\n"
+        "                if parts[1] not in working and not parts[1].startswith('127.'):\n"
+        "                    keep_ns.append(parts[1])\n"
+        "            elif parts[0] in ('search', 'domain', 'options'):\n"
+        "                keep_other.append(line)\n"
+        "lines = [*keep_other, *(f'nameserver {n}' for n in [*working, *keep_ns])]\n"
+        "print('DNS_WORKING=' + ','.join(working))\n"
+        "print('DNS_CONTENT_START')\n"
+        "print('\\n'.join(lines))\n"
+        "print('DNS_CONTENT_END')\n"
+    )
+    sudo_prefix = "sudo " if resolv_conf == "/etc/resolv.conf" else ""
+    q_resolv = shlex.quote(resolv_conf)
+    return (
+        f"out=$(python3 -c {shlex.quote(probe_py)} "
+        f"{shlex.quote(hosts_str)} {shlex.quote(fallback_str)} {q_resolv} {int(probe_port)}); "
+        "rc=$?; "
+        'if [ "$rc" -ne 0 ]; then printf \'%s\\n\' "$out"; exit "$rc"; fi; '
+        'case "$out" in DNS_OK*) printf \'%s\\n\' "$out"; exit 0;; esac; '
+        "applied=$(printf '%s\\n' \"$out\" | sed -n 's/^DNS_WORKING=//p'); "
+        "body=$(printf '%s\\n' \"$out\" | sed -n '/^DNS_CONTENT_START$/,/^DNS_CONTENT_END$/p' "
+        "| sed '1d;$d'); "
+        f"{sudo_prefix}rm -f {q_resolv}; "
+        f"printf '%s\\n' \"$body\" | {sudo_prefix}tee {q_resolv} >/dev/null; "
+        "printf 'DNS_FALLBACK_APPLIED=%s\\n' \"$applied\""
+    )
+
+
+def ensure_worker_dns(
+    target: str,
+    opts,
+    *,
+    hosts: tuple[str, ...] = ("storage.googleapis.com",),
+    fallback_nameservers: tuple[str, ...] = ("8.8.8.8", "8.8.4.4"),
+    timeout_s: int = 30,
+) -> str:
+    """Verify DNS resolution on a GCE worker and install fallback nameservers if needed."""
+    from runplz.backends.ssh_common import ssh_cmd_opts
+
+    script = dns_fallback_script(hosts=hosts, fallback_nameservers=fallback_nameservers)
+    cmd = [
+        "ssh",
+        *ssh_cmd_opts(opts),
+        "-o",
+        "BatchMode=yes",
+        target,
+        script,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProvisioningError(f"Cannot verify DNS resolution on {target}") from exc
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    if result.returncode == 0:
+        for line in lines:
+            if line == "DNS_OK":
+                return "ok"
+            if line.startswith("DNS_FALLBACK_APPLIED="):
+                applied = line.split("=", 1)[1]
+                print(
+                    f"+ gcp: worker DNS lookup failed on default resolver on {target}; "
+                    f"configured fallback nameservers ({applied})",
+                    flush=True,
+                )
+                monitor.event(dns_fallback=applied)
+                return "fallback"
+        raise ProvisioningError(f"Unexpected DNS probe output on {target}")
+    for line in lines:
+        if line.startswith("DNS_UNREACHABLE="):
+            host = line.split("=", 1)[1]
+            raise ProvisioningError(
+                f"Worker DNS lookup failed for {host} on {target} with both the default "
+                f"resolver and fallback nameservers ({', '.join(fallback_nameservers)}). "
+                "Check VPC Cloud DNS peering and Cloud NAT connectivity."
+            )
+    raise ProvisioningError(
+        f"Worker DNS check failed on {target} (rc={result.returncode}): "
+        f"{(result.stderr or result.stdout or '').strip()[:200]}"
+    )
 
 
 def placement_policy(cfg, machine, accelerator, scratch):
@@ -992,10 +1156,25 @@ def _run(
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
 
+    dns_hosts = ("storage.googleapis.com",)
+    reg_host = _image_registry_host(getattr(function, "image", None))
+    if reg_host and reg_host not in dns_hosts:
+        dns_hosts = (*dns_hosts, reg_host)
+
     def verify_worker(target, opts, timeout_s=60):
         minimum = meta.get("minimum_driver_major")
         if minimum is not None:
             _verify_driver(target, opts, minimum, timeout_s=timeout_s)
+        if cfg.dns_fallback_nameservers:
+            ensure_worker_dns(
+                target,
+                opts,
+                hosts=dns_hosts,
+                fallback_nameservers=cfg.dns_fallback_nameservers,
+                timeout_s=min(timeout_s, 30),
+            )
+
+    needs_verify = cfg.minimum_driver_major is not None or bool(cfg.dns_fallback_nameservers)
 
     if warm_cancel is not None:
         from runplz.backends import ssh_common as ssh
@@ -1017,7 +1196,7 @@ def _run(
                 max_wait_s=min(budget(), cfg.ssh_ready_wait_seconds),
                 refresh_callback=None if private_ssh else lambda: _config_ssh(cfg, quiet=True),
             )
-            if cfg.minimum_driver_major is not None:
+            if needs_verify:
                 verify_worker(target, opts, min(budget(), 60))
             if cfg.native_environment:
                 command = "command -v rsync >/dev/null && " + cfg.native_environment.check_command()
@@ -1097,7 +1276,7 @@ def _run(
         # only resolves once the instance has an external IP, which lags create.
         # IAP tunnels resolve by instance name directly and need no refresh.
         refresh_callback=None if private_ssh else (lambda: _config_ssh(cfg, quiet=True)),
-        verify_worker=verify_worker if cfg.minimum_driver_major is not None else None,
+        verify_worker=verify_worker if needs_verify else None,
         classify_termination=classify_termination if cfg.spot else None,
         detach=detached,
         post_exit_hook=post_exit_hook,

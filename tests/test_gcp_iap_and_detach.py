@@ -318,6 +318,7 @@ def test_gcp_detached_launch_skips_client_teardown_and_threads_hook_and_iap(tmp_
 
     with (
         mock.patch.object(gcp, "run_cli", side_effect=fake_run_cli),
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(sc, "wait_until_ssh_reachable"),
         mock.patch.object(sc, "dispatch_to_target", side_effect=fake_dispatch),
     ):
@@ -809,6 +810,7 @@ def test_launch_receipt_precedes_job_and_does_not_read_old_result(tmp_path, sand
                 )
             },
         ) as fakes,
+        mock.patch.object(gcp, "ensure_worker_dns", return_value="ok"),
         mock.patch.object(sc, "run_container_detached", side_effect=quick_job),
     ):
         receipt = fn.remote()
