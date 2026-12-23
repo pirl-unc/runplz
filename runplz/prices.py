@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-AS_OF = "2026-12-20"
+AS_OF = "2026-12-23"
 SOURCES = (
     "https://cloud.google.com/products/compute/pricing/accelerator-optimized",
+    "https://cloud.google.com/products/compute/pricing/compute-optimized",
     "https://cloud.google.com/products/compute/pricing/general-purpose",
     "https://cloud.google.com/compute/disks-image-pricing",
     "https://cloud.google.com/compute/all-pricing",
@@ -42,6 +43,10 @@ _ON_DEMAND = {
         "n2-standard-16": 0.776944,
         "n2-standard-32": 1.553888,
         "n2-standard-64": 3.107776,
+        "c2d-standard-112": 5.084688,
+        "n2-standard-128": 6.215552,
+        "n2d-standard-128": 5.407488,
+        "n2d-standard-224": 9.463104,
         "c3-standard-176": 8.870752,
         "c3-standard-176-lssd": 10.186,
         "a3-highgpu-8g": 88.490000119,

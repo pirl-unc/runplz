@@ -717,3 +717,29 @@ starting subprocesses. Formatting and lint passed. The offline suite passed
 The #350 marker lets callers identify unavailable dimensions. It does not
 fetch live Cloud Quotas usage. Local gcloud needs reauthentication, so
 live quota reads, GPU boots and application compatibility remain unverified.
+
+## GCE default images, Docker wait, and standalone native runs (#354, #356, #357, v5.23.1)
+
+- [x] Replace deleted `common-cu123-py310` default with `None` auto-selecting
+  `ubuntu-2404-lts-amd64` (`ubuntu-os-cloud`) for CPU and R580/R595 for GPU (#354).
+- [x] Fix `ensure_docker()` timeout race with POSIX-sh `docker_wait_script()`
+  reserving a fallback cushion and fast-pathing when `cloud-init` is idle (#356).
+- [x] Support standalone script directories without `pyproject.toml` in
+  `run_native()` while installing `runplz` into the worker venv (#357).
+
+## Non-catalog CPU quota, high-core AMD shapes, and GCE DNS resilience (#353, #355, v5.24.0)
+
+- [x] Guard GPU quota metric generation in `quota.assess()` so non-catalog CPU
+  shapes never emit `NVIDIA_None_GPUS`, and add `c2d-standard-112`,
+  `n2d-standard-128`, and `n2d-standard-224` to `GCP_CPU_SHAPES` (#353).
+- [x] Add `GcpConfig.dns_fallback_nameservers`, worker DNS probing and atomic
+  `/etc/resolv.conf` fallback in GCE `verify_worker`, read-only `check_vpc_dns` /
+  `runplz doctor`, and bounded transient DNS/connection retries in `runplz.storage` (#355).
+
+## Docs and high-core CPU list prices (v5.24.1)
+
+- [x] Update `docs/backends.md` and `README.md` for auto-selected GCE images,
+  `dns_fallback_nameservers`, high-core AMD CPU shapes, and `runplz doctor`.
+- [x] Add verified `us-east1`/`us-central1` Linux on-demand list prices for
+  `c2d-standard-112`, `n2-standard-128`, `n2d-standard-128`, and `n2d-standard-224`
+  in `runplz/prices.py` with regression coverage in `tests/test_cpu_history.py`.

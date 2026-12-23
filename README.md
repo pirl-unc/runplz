@@ -117,8 +117,9 @@ runplz colab      jobs/train.py [--detach] [--gpu A100,L4,T4]
 runplz cloudflare jobs/train.py [--detach]
 runplz slurm      jobs/train.py [--host login.cluster.edu] [--detach]
 
-# Preview a job and follow a group of calls
+# Preview a job, diagnose setup, and follow a group of calls
 runplz plan gcp jobs/train.py --duration-seconds 300 900 --prices rates.json --json
+runplz doctor [--project PROJECT --network VPC]
 runplz gcp jobs/train.py --group experiment-17 --stage train
 runplz group experiment-17 --watch 5 --html timeline.html
 
