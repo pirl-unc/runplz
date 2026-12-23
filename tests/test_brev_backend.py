@@ -631,19 +631,149 @@ def test_ensure_docker_happy_path():
 def test_ensure_docker_falls_back_to_get_docker_sh(capsys):
     # First call (wait script) fails → fallback calls run_local with curl | sh.
     fallback_called = {}
+    recorded_call = {}
+
+    def fake_run(cmd, **kw):
+        recorded_call["cmd"] = cmd
+        recorded_call["timeout"] = kw.get("timeout")
+        return mock.Mock(returncode=1)
 
     def fake_sh(cmd):
         fallback_called["cmd"] = cmd
 
-    with mock.patch(
-        "runplz.backends.ssh_common.subprocess.run",
-        return_value=mock.Mock(returncode=1),
-    ):
+    with mock.patch("runplz.backends.ssh_common.subprocess.run", fake_run):
         with mock.patch("runplz.backends.ssh_common.run_local", fake_sh):
-            ssh_common.ensure_docker("some-box")
+            ssh_common.ensure_docker("some-box", timeout_s=420)
 
+    # Remote wait budget stays strictly below the subprocess timeout cushion (#356).
+    assert "+ 405" in recorded_call["cmd"][-1]
+    assert recorded_call["timeout"] == 420
     assert "get.docker.com" in fallback_called["cmd"][-1]
     assert "falling back" in capsys.readouterr().out
+
+
+def test_ensure_docker_small_timeout_keeps_subprocess_cushion():
+    recorded = {}
+
+    def fake_run(cmd, **kw):
+        recorded["script"] = cmd[-1]
+        recorded["timeout"] = kw.get("timeout")
+        return mock.Mock(returncode=0)
+
+    with mock.patch("runplz.backends.ssh_common.subprocess.run", fake_run):
+        ssh_common.ensure_docker("some-box", timeout_s=10)
+
+    assert "+ 10" in recorded["script"]
+    assert recorded["timeout"] == 25
+
+
+def test_ensure_docker_transport_failure_does_not_run_fallback():
+    import subprocess as sp
+
+    with mock.patch(
+        "runplz.backends.ssh_common.subprocess.run",
+        return_value=mock.Mock(returncode=255),
+    ):
+        with mock.patch("runplz.backends.ssh_common.run_local") as run_local:
+            with pytest.raises(sp.CalledProcessError):
+                ssh_common.ensure_docker("some-box")
+    run_local.assert_not_called()
+
+
+def test_docker_wait_script_real_shell_outcomes(tmp_path):
+    """Execute the real POSIX-sh wait script with stubbed host tools (#356)."""
+    import os
+    import subprocess as sp
+
+    def run_case(name, *, docker_stub=None, sudo_body="", wait_s=2, poll_s=1, missing_checks=2):
+        case_bin = tmp_path / name / "bin"
+        case_bin.mkdir(parents=True)
+        if docker_stub is not None:
+            docker_bin = case_bin / "docker"
+            docker_bin.write_text("#!/bin/sh\n" + docker_stub)
+            docker_bin.chmod(0o755)
+        sudo_bin = case_bin / "sudo"
+        sudo_bin.write_text("#!/bin/sh\n" + sudo_body)
+        sudo_bin.chmod(0o755)
+        script = ssh_common.docker_wait_script(
+            wait_s=wait_s, poll_s=poll_s, missing_checks=missing_checks
+        )
+        env = {"PATH": f"{case_bin}:/usr/bin:/bin", "STATE_DIR": str(tmp_path / name)}
+        return sp.run(
+            ["/bin/sh", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    # 1. Working docker exits 0 immediately.
+    r_ok = run_case(
+        "ready",
+        docker_stub="exit 0\n",
+        sudo_body='if [ "$1" = "docker" ]; then exit 0; fi\nexit 1\n',
+    )
+    assert r_ok.returncode == 0
+
+    # 2. Installed docker with stopped daemon starts via systemctl and succeeds.
+    r_start = run_case(
+        "start_daemon",
+        docker_stub="exit 0\n",
+        sudo_body=(
+            'if [ "$1" = "systemctl" ]; then touch "$STATE_DIR/started"; exit 0; fi\n'
+            'if [ "$1" = "docker" ]; then [ -f "$STATE_DIR/started" ]; exit $?; fi\n'
+            "exit 1\n"
+        ),
+    )
+    assert r_start.returncode == 0
+
+    # 3. Installed docker that never becomes reachable exits 1 cleanly within wait_s.
+    r_timeout = run_case(
+        "never_ready",
+        docker_stub="exit 0\n",
+        sudo_body="exit 1\n",
+        wait_s=1,
+        poll_s=1,
+    )
+    assert r_timeout.returncode == 1
+    assert "waiting for docker daemon" in r_timeout.stdout
+
+    # 4. Missing docker with idle host exits 1 quickly via idle fast-path (not full 30s).
+    r_missing = run_case(
+        "missing_idle",
+        docker_stub=None,
+        sudo_body="exit 1\n",
+        wait_s=30,
+        poll_s=1,
+        missing_checks=2,
+    )
+    assert r_missing.returncode == 1
+
+    # 5. Missing docker while apt lock is held waits until apt installs docker.
+    r_apt = run_case(
+        "apt_installs_docker",
+        docker_stub=None,
+        sudo_body=(
+            'if [ "$1" = "fuser" ]; then\n'
+            '  if [ ! -f "$STATE_DIR/apt_done" ]; then\n'
+            '    touch "$STATE_DIR/apt_done"\n'
+            '    printf "#!/bin/sh\\nexit 0\\n" > "$STATE_DIR/bin/docker"\n'
+            '    chmod +x "$STATE_DIR/bin/docker"\n'
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$1" = "docker" ]; then exit 0; fi\n'
+            "exit 1\n"
+        ),
+        wait_s=5,
+        poll_s=1,
+        missing_checks=2,
+    )
+    assert r_apt.returncode == 0
+    assert "apt busy, waiting" in r_apt.stdout
+    assert os.path.exists(tmp_path / "apt_installs_docker" / "bin" / "docker")
 
 
 # -- remote_has_nvidia ---------------------------------------------------
@@ -2969,6 +3099,78 @@ def test_run_native_cpu_index_url(tmp_path):
             )
     assert "cpu" in recorded["setup"]
     assert "cu121" not in recorded["setup"]
+    assert 'if [ -f "$HOME/runplz-repo/pyproject.toml" ]' in recorded["setup"]
+    assert 'python -c "import runplz"' in recorded["setup"]
+
+
+@pytest.mark.parametrize(
+    "marker_file, has_runplz, expected_calls",
+    [
+        (None, False, ["install --quiet runplz"]),
+        ("pyproject.toml", True, ["install --quiet -e REPO"]),
+        ("setup.py", False, ["install --quiet -e REPO", "install --quiet runplz"]),
+    ],
+)
+def test_run_native_install_snippet_handles_standalone_and_package_repos(
+    tmp_path, marker_file, has_runplz, expected_calls
+):
+    """Execute run_native's repo-install + runplz-ensure shell logic in bash (#357)."""
+    import subprocess as sp
+
+    app = _app(tmp_path)
+    fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
+    recorded = {}
+
+    def fake_ssh(i, c, **kw):
+        recorded.setdefault("setup", c)
+
+    with mock.patch("runplz.backends.ssh_common.ssh_exec", fake_ssh):
+        with mock.patch(
+            "runplz.backends.ssh_common.subprocess.run",
+            return_value=mock.Mock(returncode=0),
+        ):
+            ssh_common.run_native(
+                target="box",
+                function=fn,
+                rel_script="jobs/train.py",
+                args=[],
+                kwargs={},
+                has_nvidia=False,
+            )
+
+    snippet_start = recorded["setup"].index('if [ -f "')
+    snippet = "set -euo pipefail; " + recorded["setup"][snippet_start:]
+
+    fake_home = tmp_path / "home"
+    repo_dir = fake_home / "runplz-repo"
+    repo_dir.mkdir(parents=True)
+    if marker_file is not None:
+        (repo_dir / marker_file).write_text("# pkg\n")
+
+    log_file = tmp_path / "pip.log"
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    pip_stub = stub_bin / "pip"
+    pip_stub.write_text(f'#!/bin/sh\necho "$*" >> "{log_file}"\nexit 0\n')
+    pip_stub.chmod(0o755)
+    py_stub = stub_bin / "python"
+    py_stub.write_text(f"#!/bin/sh\nexit {0 if has_runplz else 1}\n")
+    py_stub.chmod(0o755)
+
+    res = sp.run(
+        ["bash", "-c", snippet],
+        env={"HOME": str(fake_home), "PATH": f"{stub_bin}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    lines = [
+        line.replace(str(repo_dir), "REPO")
+        for line in log_file.read_text().splitlines()
+        if line.strip()
+    ]
+    assert lines == expected_calls
 
 
 def test_run_container_mode_builds_expected_remote_cmd(tmp_path):

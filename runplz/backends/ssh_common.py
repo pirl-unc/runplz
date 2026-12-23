@@ -55,6 +55,7 @@ __all__ = [
     "CONTAINER_SCRATCH_DIR",
     "check_preconditions",
     "PreconditionFailed",
+    "docker_wait_script",
     "ensure_docker",
     "remote_has_nvidia",
     "build_image",
@@ -1485,19 +1486,44 @@ def ensure_remote_rsync(target: str, *, ssh_opts: Optional[SshOptions] = None):
     )
 
 
+def docker_wait_script(wait_s: int, *, poll_s: int = 5, missing_checks: int = 3) -> str:
+    """Build a POSIX-sh wait script that exits 1 strictly within ``wait_s``."""
+    return (
+        f"end=$(($(date +%s) + {wait_s})); "
+        "idle=0; "
+        "while :; do "
+        "if command -v docker >/dev/null 2>&1; then "
+        "  if sudo docker info >/dev/null 2>&1; then exit 0; fi; "
+        "  sudo systemctl start docker >/dev/null 2>&1 || true; "
+        "  if sudo docker info >/dev/null 2>&1; then exit 0; fi; "
+        "  idle=0; echo 'waiting for docker daemon'; "
+        "elif sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 "
+        "  || ( [ -f /run/cloud-init/status.json ] "
+        "       && [ ! -f /var/lib/cloud/instance/boot-finished ] ); then "
+        "  idle=0; echo 'apt busy, waiting'; "
+        "else "
+        "  idle=$((idle + 1)); "
+        "  echo 'waiting for docker daemon'; "
+        f'  if [ "$idle" -ge {missing_checks} ]; then exit 1; fi; '
+        "fi; "
+        "now=$(date +%s); "
+        'if [ "$now" -ge "$end" ]; then exit 1; fi; '
+        "rem=$((end - now)); "
+        f'[ "$rem" -gt {poll_s} ] && rem={poll_s}; '
+        'sleep "$rem"; '
+        "done"
+    )
+
+
 def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOptions] = None):
     """Wait for docker daemon to be reachable on the remote, installing
     docker via get.docker.com as a fallback if the daemon never appears."""
-    print(f"+ waiting for docker daemon on {target} (up to {timeout_s}s)", flush=True)
-    wait_script = (
-        "for i in $(seq 1 60); do "
-        "if command -v docker >/dev/null 2>&1 && "
-        "   sudo docker info >/dev/null 2>&1; then exit 0; fi; "
-        "sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 "
-        "  && echo 'apt busy, waiting' || echo 'waiting for docker daemon'; "
-        "sleep 7; "
-        "done; exit 1"
-    )
+    timeout_s = max(1, int(timeout_s))
+    cushion_s = 15
+    wait_s = max(1, timeout_s - cushion_s) if timeout_s > cushion_s else timeout_s
+    proc_timeout = max(timeout_s, wait_s + cushion_s)
+    print(f"+ waiting for docker daemon on {target} (up to {wait_s}s)", flush=True)
+    wait_script = docker_wait_script(wait_s)
     r = subprocess.run(
         [
             "ssh",
@@ -1507,7 +1533,7 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
             target,
             wait_script,
         ],
-        timeout=timeout_s,
+        timeout=proc_timeout,
     )
     if is_ssh_transport_failure(r.returncode):
         # The wait script never ran. Piping a remote installer onto a box
@@ -1516,9 +1542,16 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
         raise subprocess.CalledProcessError(r.returncode, "ssh")
     if r.returncode != 0:
         print(
-            f"+ docker daemon not reachable on {target} after {timeout_s}s; "
+            f"+ docker daemon not reachable on {target} after {wait_s}s; "
             f"falling back to get-docker.sh",
             flush=True,
+        )
+        install_cmd = (
+            "set -e; "
+            + apt_lock_wait_shell(iterations=60, sleep_s=5)
+            + "curl -fsSL https://get.docker.com | sudo sh; "
+            "sudo systemctl enable --now docker >/dev/null 2>&1 || true; "
+            "sudo docker info >/dev/null"
         )
         retry_on_transport_failure(
             lambda: run_local(
@@ -1526,7 +1559,7 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
                     "ssh",
                     *ssh_cmd_opts(ssh_opts),
                     target,
-                    "curl -fsSL https://get.docker.com | sudo sh",
+                    install_cmd,
                 ]
             ),
             label=f"install docker on {target}",
@@ -1900,6 +1933,7 @@ def run_native(
             if has_nvidia
             else "https://download.pytorch.org/whl/cpu"
         )
+        repo_shell = _remote_repo_shell(remote_run)
         setup = (
             "set -euo pipefail; "
             + apt_lock_wait_shell(iterations=120, sleep_s=10)
@@ -1910,7 +1944,10 @@ def run_native(
             f"source {_NATIVE_VENV}/bin/activate; "
             "pip install --quiet --upgrade pip; "
             f"pip install --quiet torch --index-url {torch_index}; "
-            f"pip install --quiet -e {_remote_repo_shell(remote_run)}"
+            f'if [ -f "{repo_shell}/pyproject.toml" ] || [ -f "{repo_shell}/setup.py" ]; then '
+            f'pip install --quiet -e "{repo_shell}"; '
+            "fi; "
+            'python -c "import runplz" >/dev/null 2>&1 || pip install --quiet runplz'
         )
     # A superset of ensure_remote_rsync's apt-get, which is retried — the
     # two adjacent calls should not behave differently for the same failure.

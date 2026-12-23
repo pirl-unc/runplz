@@ -129,7 +129,7 @@ def scope_key(cfg, *, image_family=None, image_project=None):
         cfg.no_address,
         cfg.service_account,
         cfg.scopes,
-        image_project or cfg.image_project,
+        image_project or cfg.image_project or (cfg.project if native else None),
         cfg.use_docker,
         asdict(native) if native else image_family or cfg.image_family,
         asdict(cfg.readiness),
