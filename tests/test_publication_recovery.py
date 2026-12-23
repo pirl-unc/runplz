@@ -1,0 +1,288 @@
+"""Recovery must honor the original selection, content and destination."""
+
+import io
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from runplz import storage
+from runplz.storage.publication import MANIFEST_FILENAME, publish_outputs, resume_publication
+
+
+def destination(name, path, **kwargs):
+    return storage.OutputDestination(
+        name, storage.ref(path, kind="prefix"), isolate_runs=False, **kwargs
+    )
+
+
+@pytest.fixture
+def pair(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "payload").write_bytes(b"body")
+    (out / "payload.idx").write_bytes(b"index")
+    return out
+
+
+def reload_receipt(receipt):
+    return storage.PublicationReceipt.from_dict(json.loads(receipt.to_json()))
+
+
+@pytest.mark.parametrize("missing", ["payload", "payload.idx"])
+@pytest.mark.parametrize("source", ["filtered", "deleted", "changed", "extra"])
+def test_incomplete_sources_never_shrink_or_change_inventory(pair, tmp_path, missing, source):
+    archive = destination("filtered", tmp_path / "archive", exclude=(missing,))
+    target = destination("target", tmp_path / "target")
+    conflict = target.target.join("payload")
+    conflict.put(b"someone else")
+    receipt = reload_receipt(publish_outputs(pair, [archive, target], max_workers=1))
+    assert not receipt.delivery_ok
+    assert not receipt.destination("target").files
+    if source == "filtered":
+        worker = None
+    else:
+        worker = pair
+        Path(conflict.location).unlink()
+        if source == "deleted":
+            (pair / missing).unlink()
+        elif source == "changed":
+            (pair / missing).write_bytes(b"!" * (pair / missing).stat().st_size)
+        else:
+            (pair / "extra").write_bytes(b"unexpected")
+    retry = resume_publication(receipt, [archive, target], out_dir=worker)
+    assert not retry.delivery_ok
+    assert retry.destination("target").error
+    assert not (tmp_path / "target" / MANIFEST_FILENAME).exists()
+    if worker is None:
+        assert Path(conflict.location).read_bytes() == b"someone else"
+
+
+def test_complete_later_archive_and_explicit_filtered_archive(pair, tmp_path):
+    small = destination("small", tmp_path / "small", include=("*.idx",))
+    full = destination("full", tmp_path / "full")
+    target = destination("target", tmp_path / "target")
+    specs = [small, full, target]
+    target.target.join("payload").put(b"stale")
+    receipt = reload_receipt(publish_outputs(pair, specs, max_workers=1))
+    (tmp_path / "target" / "payload").unlink()
+    retry = resume_publication(receipt, specs, durable_source_destination="small")
+    assert not retry.delivery_ok
+    assert not (tmp_path / "target" / MANIFEST_FILENAME).exists()
+    recovered = resume_publication(reload_receipt(retry), specs)
+    assert recovered.delivery_ok
+    assert [f.path for f in recovered.destination("target").files] == ["payload", "payload.idx"]
+    manifest = json.loads((tmp_path / "target" / MANIFEST_FILENAME).read_text())
+    assert manifest["rebuilt_from"] == "full"
+    assert manifest["total_bytes"] == 9
+
+
+def test_verified_existing_file_can_complete_filtered_source(pair, tmp_path):
+    small = destination("small", tmp_path / "small", include=("*.idx",))
+    target = destination("target", tmp_path / "target")
+    target.target.join("payload").put(b"body")
+    receipt = publish_outputs(pair, [small, target], max_workers=1)
+    assert not receipt.delivery_ok
+    retry = resume_publication(receipt, [target])
+    assert retry.delivery_ok
+    assert retry.destination("target").bytes_skipped == 4
+    assert len(retry.destination("target").files) == 2
+
+
+@pytest.mark.parametrize("policy", ["fail", "skip_verified", "overwrite"])
+@pytest.mark.parametrize("route", ["local", "same", "cross", "worker"])
+@pytest.mark.parametrize("collision", ["payload", MANIFEST_FILENAME])
+def test_conflict_policy_across_recovery_routes(pair, tmp_path, policy, route, collision):
+    bucket = f"memory://{tmp_path.name}"
+    archive = destination("archive", bucket + "/archive" if route == "same" else tmp_path / "a")
+    target = destination(
+        "target", bucket + "/target" if route in ("same", "cross") else tmp_path / "b"
+    )
+    target.target.join("payload").put(b"unrelated")
+    receipt = publish_outputs(pair, [archive, target], max_workers=1)
+    assert not receipt.delivery_ok
+    if collision == MANIFEST_FILENAME:
+        target.target.join("payload").put(b"body")
+        target.target.join(collision).put(b"unrelated")
+    spec = replace(target, conflict_policy=policy)
+    retry = resume_publication(
+        receipt, [spec], out_dir=pair if route == "worker" else None, max_workers=1
+    )
+    assert retry.delivery_ok == (policy == "overwrite")
+    with target.target.join(collision).open() as f:
+        data = f.read()
+    if policy != "overwrite":
+        assert data == b"unrelated"
+        assert "StorageConflictError" in retry.destination("target").error
+    elif collision == MANIFEST_FILENAME:
+        assert json.loads(data)["complete"]
+    else:
+        assert data == b"body"
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_retry_checks_identity_before_writing(pair, tmp_path, failed):
+    target = destination("dest", tmp_path / "target", volume_id="same-volume")
+    if failed:
+        target.target.join("payload").put(b"collision")
+    receipt = reload_receipt(publish_outputs(pair, [target], max_workers=1))
+    assert receipt.delivery_ok != failed
+    for change in (
+        dict(target=storage.ref(tmp_path / "other", kind="prefix")),
+        dict(target=replace(target.target, profile="another")),
+        dict(isolate_runs=True),
+        dict(include=("*",)),
+        dict(exclude=("*.idx",)),
+        dict(collection_profile="metadata"),
+        dict(volume_id=None),
+    ):
+        with pytest.raises(storage.StorageConflictError):
+            resume_publication(receipt, [replace(target, **change)], out_dir=pair)
+    assert not (tmp_path / "other").exists()
+    with pytest.raises(storage.StorageConfigError, match="unique"):
+        resume_publication(receipt, [target, target])
+    with pytest.raises(storage.StorageConfigError):
+        resume_publication(receipt, [replace(target, name="new")])
+    if not failed:
+        assert resume_publication(receipt, [target]) == receipt
+
+
+def test_streamed_rebuild_and_verification_use_bounded_reads(pair, tmp_path, monkeypatch):
+    class ShortReader(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= 1024**2
+            return super().read(min(size, 2))
+
+    class StreamingProvider(storage.FakeStorageProvider):
+        def open_read(self, ref, **kwargs):
+            return ShortReader(super().open_read(ref, **kwargs).getvalue())
+
+        def stat(self, ref, **kwargs):
+            return replace(super().stat(ref, **kwargs), digest=None)
+
+        def put(self, ref, data, **kwargs):
+            return replace(super().put(ref, data, **kwargs), digest=None)
+
+    provider = StreamingProvider(name="bounded", schemes=("bounded",))
+    storage.register_provider(provider)
+    try:
+        remote = destination("remote", "bounded://bucket/a")
+        local = destination("local", tmp_path / "target")
+        local.target.join("payload").put(b"old")
+        receipt = publish_outputs(pair, [remote, local], max_workers=1)
+        assert receipt.destination("remote").status == "published"
+        (tmp_path / "target" / "payload").unlink()
+        assert resume_publication(receipt, [local]).delivery_ok
+        assert (tmp_path / "target" / "payload").read_bytes() == b"body"
+        retry = replace(remote, conflict_policy="skip_verified")
+        assert publish_outputs(
+            pair, [retry], run_id=receipt.run_id, attempt_id=receipt.attempt_id
+        ).delivery_ok
+    finally:
+        storage.unregister_provider(provider.name)
+
+
+def test_unknown_legacy_inventory_is_not_empty(pair, tmp_path):
+    target = destination("target", tmp_path / "target")
+    target.target.join("payload").put(b"collision")
+    data = publish_outputs(pair, [target], max_workers=1).to_dict()
+    for key in ("inventory", "selection", "isolate_runs"):
+        del data["destinations"][0][key]
+    legacy = storage.PublicationReceipt.from_dict(data)
+    assert not legacy.delivery_ok
+    with pytest.raises(storage.StorageConfigError, match="original inventory"):
+        resume_publication(legacy, [target], out_dir=pair)
+    empty = replace(target, include=("nothing",))
+    receipt = reload_receipt(publish_outputs(pair, [empty]))
+    assert receipt.delivery_ok
+    assert resume_publication(receipt, [empty]) == receipt
+
+
+def test_only_verified_existing_files_and_lost_manifest_response(pair, tmp_path):
+    target = destination("dest", tmp_path / "dest")
+    for item in pair.iterdir():
+        target.target.join(item.name).put(item)
+    before = publish_outputs(pair, [target])
+    assert not before.delivery_ok
+    after = resume_publication(before, [target])
+    assert after.delivery_ok and after.destination("dest").bytes_skipped == 9
+    manifest = target.target.join(MANIFEST_FILENAME)
+    version = manifest.stat().version
+    # Retrying the stale receipt after a lost commit response preserves the manifest.
+    retried = resume_publication(before, [target])
+    assert retried.delivery_ok and retried.destination("dest").manifest_version == version
+    assert manifest.stat().version == version
+    other_attempt = replace(before, attempt_id="different")
+    assert not resume_publication(other_attempt, [target]).delivery_ok
+    assert manifest.stat().version == version
+
+
+def test_worker_mutation_between_destinations_cannot_redefine_inventory(
+    pair, tmp_path, monkeypatch
+):
+    from runplz.storage.local import LocalStorageProvider
+
+    first = destination("first", tmp_path / "first")
+    second = destination("second", tmp_path / "second")
+    original_put = LocalStorageProvider.put
+
+    def change_after_manifest(self, ref, data, **kwargs):
+        info = original_put(self, ref, data, **kwargs)
+        if ref == first.target.join(MANIFEST_FILENAME):
+            (pair / "payload").write_bytes(b"oops")
+        return info
+
+    monkeypatch.setattr(LocalStorageProvider, "put", change_after_manifest)
+    receipt = reload_receipt(publish_outputs(pair, [first, second], max_workers=1))
+    assert receipt.destination("first").status == "published"
+    assert not receipt.delivery_ok
+    assert not (tmp_path / "second" / "payload").exists()
+    assert resume_publication(receipt, [second]).delivery_ok
+    assert (tmp_path / "second" / "payload").read_bytes() == b"body"
+
+
+def test_rebuild_racing_create_preserves_winner(pair, tmp_path, monkeypatch):
+    from runplz.storage.local import LocalStorageProvider
+
+    archive = destination("archive", tmp_path / "archive")
+    target = destination("dest", tmp_path / "target")
+    path = tmp_path / "target" / "payload"
+    target.target.join("payload").put(b"blocked")
+    receipt = publish_outputs(pair, [archive, target], max_workers=1)
+    path.unlink()
+    original_copy = LocalStorageProvider.copy
+
+    def racing_copy(self, src, dest, **kwargs):
+        if dest == target.target.join("payload"):
+            path.write_bytes(b"winner")
+        return original_copy(self, src, dest, **kwargs)
+
+    monkeypatch.setattr(LocalStorageProvider, "copy", racing_copy)
+    assert not resume_publication(receipt, [target]).delivery_ok
+    assert path.read_bytes() == b"winner"
+    assert not (path.parent / MANIFEST_FILENAME).exists()
+
+
+def test_interrupted_cross_provider_copy_preserves_destination_and_cleans_stage(
+    tmp_path, monkeypatch
+):
+    import tempfile
+
+    class Interrupted(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError("transfer interrupted")
+            return super().read(1)
+
+    source = storage.ref("memory://recovery/interrupted")
+    source.put(b"body")
+    provider, _ = storage.resolve_provider(source)
+    monkeypatch.setattr(provider, "open_read", lambda *a, **kw: Interrupted(b"body"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    dest = tmp_path / "dest"
+    dest.write_bytes(b"old")
+    with pytest.raises(OSError, match="transfer interrupted"):
+        source.copy_to(storage.ref(dest), overwrite=True)
+    assert dest.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [dest]

@@ -2,8 +2,11 @@
 
 __all__ = ["LocalStorageProvider"]
 
+import fcntl
+import hashlib
 import io
 import os
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,15 +26,23 @@ from runplz.storage.types import (
     StorageProfile,
     StorageProvider,
     StorageRef,
-    compute_sha256_bytes,
     compute_sha256_file,
-    read_payload_bytes,
     verify_digest_value,
 )
 
 
 def _version_for_stat(st: os.stat_result) -> str:
-    return f"mtime:{st.st_mtime_ns}:{st.st_size}"
+    # Atomic replacements can have the same size and timestamp.
+    return f"mtime:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def _check_version(st: os.stat_result, expected: Optional[str], label: str) -> None:
+    # Keep existing mtime:size pins readable.
+    actual = _version_for_stat(st)
+    if expected is not None and expected not in (actual, actual.rsplit(":", 1)[0]):
+        raise StorageConflictError(
+            f"Version mismatch for {label}: expected {expected!r}, got {actual!r}."
+        )
 
 
 def _mtime_iso(st: os.stat_result) -> str:
@@ -75,19 +86,100 @@ class _BoundedFileReader(io.RawIOBase):
             super().close()
 
 
-def _atomic_write_bytes(dest: Path, payload: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".runplz-tmp-", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
+def _check_unchanged(path: Path, before: os.stat_result) -> None:
+    after = path.stat()
+    if (
+        _version_for_stat(before) != _version_for_stat(after)
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
+        raise StorageConflictError(f"Source changed during transfer: {path}")
+
+
+def _write_payload(
+    out: BinaryIO,
+    data: Union[bytes, bytearray, Path, BinaryIO],
+    source_version: Optional[str] = None,
+) -> str:
+    if isinstance(data, Path):
+        if data.is_dir():
+            raise StorageConfigError(f"Cannot transfer directory {data} as a single file.")
+        with data.open("rb") as reader:
+            before = os.fstat(reader.fileno())
+            _check_version(before, source_version, str(data))
+            digest = _write_payload(out, reader)
+            _check_unchanged(data, before)
+        return digest
+
+    hasher = hashlib.sha256()
+    if isinstance(data, (bytes, bytearray)):
+        for start in range(0, len(data), 65536):
+            block = data[start : start + 65536]
+            out.write(block)
+            hasher.update(block)
+    elif hasattr(data, "read"):
+        while True:
+            block = data.read(65536)
+            if not isinstance(block, (bytes, bytearray)):
+                raise StorageConfigError("put() stream must yield bytes.")
+            if not block:
+                break
+            out.write(block)
+            hasher.update(block)
+    else:
+        raise StorageConfigError("put() expects bytes, Path, or binary stream.")
+    return "sha256:" + hasher.hexdigest()
+
+
+def _commit(tmp: Path, dest: Path, *, create: bool, if_match: Optional[str]) -> None:
+    if create:
+        if if_match is not None:
+            raise StorageConflictError("A create-only write cannot also require a version.")
+        try:
+            os.link(tmp, dest)
+        except FileExistsError as exc:
+            raise StorageConflictError(f"Destination {dest} already exists.") from exc
+        return
+
+    # Lock a stable inode across rename, including unconditional replacements.
+    # Staging and hashing happen outside this short critical section.
+    directory = os.open(dest.parent, os.O_RDONLY)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, dest)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        if if_match is not None:
+            try:
+                current = dest.stat()
+            except FileNotFoundError as exc:
+                raise StorageConflictError(f"Destination {dest} does not exist.") from exc
+            _check_version(current, if_match, str(dest))
+        os.replace(tmp, dest)
+    finally:
+        os.close(directory)
+
+
+def _atomic_write(
+    dest: Path,
+    data: Union[bytes, bytearray, Path, BinaryIO],
+    *,
+    create: bool,
+    if_match: Optional[str] = None,
+    expected_digest: Optional[str] = None,
+    source_version: Optional[str] = None,
+) -> tuple[os.stat_result, str]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".runplz-tmp-", dir=dest.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            digest = _write_payload(out, data, source_version)
+            if expected_digest is not None:
+                verify_digest_value(expected_digest, digest, label=str(dest))
+            out.flush()
+            os.fsync(fd)
+            staged = os.fstat(fd)
+        _commit(tmp, dest, create=create, if_match=if_match)
+        return staged, digest
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class LocalStorageProvider(StorageProvider):
@@ -120,8 +212,18 @@ class LocalStorageProvider(StorageProvider):
             raise StorageNotFoundError(f"Local storage path not found: {ref.uri}") from exc
         except PermissionError as exc:
             raise StoragePermissionError(f"Permission denied accessing {ref.uri}") from exc
-        is_dir = path.is_dir()
-        digest = compute_sha256_file(path) if (include_digest and not is_dir) else None
+        if ref.version is not None and path == _resolve_local_path(ref):
+            _check_version(st, ref.version, ref.uri)
+        digest = None
+        if include_digest and not stat.S_ISDIR(st.st_mode):
+            digest = compute_sha256_file(path)
+            _check_unchanged(path, st)
+        return self._info(path, ref, st, digest)
+
+    def _info(
+        self, path: Path, ref: StorageRef, st: os.stat_result, digest: Optional[str]
+    ) -> ObjectInfo:
+        is_dir = stat.S_ISDIR(st.st_mode)
         return ObjectInfo(
             ref=StorageRef(
                 scheme=ref.scheme,
@@ -142,10 +244,6 @@ class LocalStorageProvider(StorageProvider):
     def stat(self, ref: StorageRef, *, profile: Optional[StorageProfile] = None) -> ObjectInfo:
         path = _resolve_local_path(ref)
         info = self._info_for_path(path, ref=ref, include_digest=True)
-        if ref.version is not None and info.version != ref.version:
-            raise StorageConflictError(
-                f"Version mismatch for {ref.uri}: expected {ref.version!r}, got {info.version!r}."
-            )
         if ref.digest is not None and info.digest is not None:
             verify_digest_value(ref.digest, info.digest, label=ref.uri)
         return info
@@ -209,22 +307,18 @@ class LocalStorageProvider(StorageProvider):
     ) -> BinaryIO:
         path = _resolve_local_path(ref)
         try:
-            st = path.stat()
+            raw = path.open("rb")
         except FileNotFoundError as exc:
             raise StorageNotFoundError(f"Local storage path not found: {ref.uri}") from exc
-        except PermissionError as exc:
-            raise StoragePermissionError(f"Permission denied accessing {ref.uri}") from exc
-        if path.is_dir():
-            raise StorageConfigError(f"Cannot open directory {ref.uri} for binary read.")
-        if ref.version is not None and _version_for_stat(st) != ref.version:
-            raise StorageConflictError(
-                f"Version mismatch for {ref.uri}: expected {ref.version!r}, "
-                f"got {_version_for_stat(st)!r}."
-            )
-        try:
-            raw = path.open("rb")
+        except IsADirectoryError as exc:
+            raise StorageConfigError(f"Cannot open directory {ref.uri} for binary read.") from exc
         except PermissionError as exc:
             raise StoragePermissionError(f"Permission denied opening {ref.uri}") from exc
+        try:
+            _check_version(os.fstat(raw.fileno()), ref.version, ref.uri)
+        except BaseException:
+            raw.close()
+            raise
         if offset > 0:
             raw.seek(offset)
         if length is None:
@@ -240,11 +334,17 @@ class LocalStorageProvider(StorageProvider):
         verify_digest: bool = True,
         profile: Optional[StorageProfile] = None,
     ) -> MaterializeResult:
-        info = self.stat(ref, profile=profile)
+        src_path = _resolve_local_path(ref)
+        dest_resolved = dest.expanduser().resolve()
+        existing = not overwrite and dest_resolved.exists()
+        # A skip still requires verifying the source pin. For a transfer the
+        # staged write does this in the same pass as the copy.
+        info = (
+            self.stat(ref, profile=profile) if existing else self._info_for_path(src_path, ref=ref)
+        )
         if info.is_dir:
             raise StorageConfigError(f"Cannot materialize directory {ref.uri} as a single file.")
-        dest_resolved = dest.expanduser().resolve()
-        if dest_resolved.exists() and not overwrite:
+        if existing:
             if verify_digest and ref.digest is not None:
                 existing_digest = compute_sha256_file(dest_resolved)
                 if existing_digest == ref.digest:
@@ -253,23 +353,26 @@ class LocalStorageProvider(StorageProvider):
                         local_path=dest_resolved,
                         bytes_written=dest_resolved.stat().st_size,
                         digest=existing_digest,
+                        verified_digest=existing_digest,
                         version=info.version,
                         skipped=True,
                     )
             raise StorageConflictError(
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
-        src_path = _resolve_local_path(ref)
-        payload = src_path.read_bytes()
-        actual_digest = compute_sha256_bytes(payload)
-        if verify_digest and ref.digest is not None:
-            verify_digest_value(ref.digest, actual_digest, label=ref.uri)
-        _atomic_write_bytes(dest_resolved, payload)
+        staged, digest = _atomic_write(
+            dest_resolved,
+            src_path,
+            create=not overwrite,
+            expected_digest=ref.digest,
+            source_version=info.version,
+        )
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=len(payload),
-            digest=actual_digest,
+            bytes_written=staged.st_size,
+            digest=digest,
+            verified_digest=digest if ref.digest is not None else None,
             version=info.version,
             skipped=False,
         )
@@ -286,33 +389,17 @@ class LocalStorageProvider(StorageProvider):
         profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
         dest = _resolve_local_path(ref)
-        payload = read_payload_bytes(data)
-        actual_digest = compute_sha256_bytes(payload)
-        if expected_digest is not None:
-            verify_digest_value(expected_digest, actual_digest, label=ref.uri)
-
-        exists = dest.exists()
-        if exists:
-            if not overwrite or if_none_match:
-                raise StorageConflictError(f"Destination {ref.uri} already exists.")
-            if if_match is not None:
-                cur_ver = _version_for_stat(dest.stat())
-                if cur_ver != if_match:
-                    raise StorageConflictError(
-                        f"Conditional write failed for {ref.uri}: expected version {if_match!r}, "
-                        f"found {cur_ver!r}."
-                    )
-        elif if_match is not None:
-            raise StorageConflictError(
-                f"Conditional write failed for {ref.uri}: expected version {if_match!r}, "
-                "but destination does not exist."
-            )
-
         try:
-            _atomic_write_bytes(dest, payload)
+            staged, digest = _atomic_write(
+                dest,
+                data,
+                create=if_none_match or not overwrite,
+                if_match=if_match,
+                expected_digest=expected_digest,
+            )
         except PermissionError as exc:
             raise StoragePermissionError(f"Permission denied writing {ref.uri}") from exc
-        return self._info_for_path(dest, ref=ref, include_digest=True)
+        return self._info(dest, ref, staged, digest)
 
     def copy(
         self,
@@ -325,16 +412,18 @@ class LocalStorageProvider(StorageProvider):
         src_profile: Optional[StorageProfile] = None,
         dst_profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
-        src_info = self.stat(src, profile=src_profile)
-        if src_info.is_dir:
-            raise StorageConfigError(f"Cannot copy directory {src.uri} with copy(); use sync_to().")
-        src_path = _resolve_local_path(src)
-        return self.put(
-            dest,
-            src_path.read_bytes(),
-            overwrite=overwrite,
-            if_match=if_match,
-            if_none_match=if_none_match,
-            expected_digest=src.digest,
-            profile=dst_profile,
-        )
+        target = _resolve_local_path(dest)
+        try:
+            staged, digest = _atomic_write(
+                target,
+                _resolve_local_path(src),
+                create=if_none_match or not overwrite,
+                if_match=if_match,
+                expected_digest=src.digest,
+                source_version=src.version,
+            )
+        except FileNotFoundError as exc:
+            raise StorageNotFoundError(f"Local storage path not found: {src.uri}") from exc
+        except PermissionError as exc:
+            raise StoragePermissionError(f"Permission denied copying {src.uri}") from exc
+        return self._info(target, dest, staged, digest)

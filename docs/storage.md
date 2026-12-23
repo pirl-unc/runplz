@@ -27,6 +27,46 @@ Supported schemes: local paths / `file://`, `s3://`, `r2://`, `b2://`, `gs://`, 
 
 Core transfers use pure Python stdlib (zero mandatory dependencies). Install `pip install 'runplz[obstore]'` for Rust-speed parallel multipart transfers on S3, R2, B2, and GCS.
 
+## Resuming output publication
+
+Starting with 5.24.2, `publish_outputs` records the selected paths, byte
+counts and SHA-256 digests before uploading any files. Each destination's
+`inventory` describes the intended delivery, while `files` lists the objects
+verified so far. A failed transfer keeps its original inventory.
+
+```python
+from runplz.storage.publication import read_publication_receipt, resume_publication
+
+receipt = read_publication_receipt(".runplz/publication.json")
+retry = resume_publication(receipt, [mirror], durable_source_destination="archive")
+if not retry.delivery_ok:
+    print(retry.destination("mirror").error)
+```
+
+Use the original destination specifications. You can retry a subset by
+name. Runplz checks the resolved attempt prefix, named storage profile,
+volume identity, run isolation, filters, required flag and retention settings
+before writing anything. Older receipts remain readable for collection.
+If a receipt lacks the original inventory or selection, publish again from
+the complete output directory to a fresh attempt.
+
+Pass `out_dir=...` to retry from the worker. Otherwise Runplz prefers a
+complete retained archive and can fill gaps from filtered archives.
+An explicit `durable_source_destination` limits recovery to that archive
+and verified files already at the target. The manifest is committed only
+when the full original selection is verified. A retry can reuse matching
+files under `fail` and `skip_verified`. Only `conflict_policy="overwrite"`
+permits replacing different content or a conflicting manifest.
+
+Cross-provider copies use temporary disk space for one verified file per
+active transfer. Lower `max_workers` or set `TMPDIR` on the recovery host
+when scratch space is limited. Local transfers stage beside the destination
+and hash in 64 KiB blocks. Conditional creates use a hard link and version
+updates use a directory lock shared by Runplz writers. Use a POSIX filesystem
+that supports hard links and `flock`. External writers must coordinate
+separately. Treat version strings as opaque and use the value returned by
+`stat()` or `put()` for `if_match`.
+
 ## Verified GCS downloads
 
 Install runplz 5.9.0 or newer **on the worker** that reads the object.
