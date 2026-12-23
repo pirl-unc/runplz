@@ -130,12 +130,13 @@ share the lock. Runplz dry runs do not contact Google Cloud.
 | `machine_type`, `accelerator` | derived | Override shape table |
 | `capacity_wait_seconds` | `0` | Optional deadline in seconds for retrying confirmed stockouts |
 | `fallback_zones` | `()` | Additional distinct zones in the same region, in preference order |
-| `image_family`, `image_project` | Deep Learning VM | May change with GPU and driver requirements |
+| `image_family`, `image_project` | `None` (auto-selected) | `ubuntu-2404-lts-amd64` (`ubuntu-os-cloud`) for CPU; R580/R595 GPU image when GPUs are requested |
 | `minimum_driver_major` | None | NVIDIA branch floor for all GPU placements. See [image selection](planning.md#require-an-nvidia-driver-branch). |
 | `boot_disk_gb`, `boot_disk_type` | `Function.min_disk` | Persistent boot disk |
 | `network`, `subnet` | default VPC | Pinned, never created |
 | `no_address` | `False` | Omit the external IP |
 | `iap_tunnel` | `None` | Defaults to `no_address` |
+| `dns_fallback_nameservers` | `("8.8.8.8", "8.8.4.4")` | UDP/53 fallback resolvers applied on worker if default DNS fails; `()` disables |
 | `ssh_user`, `ssh_key_path` | `None`, `None` | Optional SSH login and key overrides |
 | `service_account`, `scopes` | default | Detached delete and stop use `cloud-platform` unless scopes are specified |
 | `spot` | `False` | Spot VM, subject to reclamation |
@@ -155,7 +156,11 @@ original zone. A launch label and numeric instance ID protect attached and
 detached cleanup. With a [single T4](https://docs.cloud.google.com/compute/docs/gpus#n1-gpus),
 four vCPUs and 15 GB fit `n1-standard-4`. More than 15 GB needs a larger size.
 The [standard N1 catalog](https://docs.cloud.google.com/compute/docs/general-purpose-machines)
-also includes one- and two-vCPU options for smaller requests.
+also includes one- and two-vCPU options for smaller requests. CPU-only placements
+scale up to `c2d-standard-112`, `n2-standard-128`, `n2d-standard-128`, and
+`n2d-standard-224`. Run `runplz doctor --project PROJECT --network VPC` to inspect
+local CLI tools and detect private root (`.`) Cloud DNS peering/forwarding zones
+missing a `googleapis.com.` override before launching cross-region workers.
 
 ### Waiting for GCE capacity
 

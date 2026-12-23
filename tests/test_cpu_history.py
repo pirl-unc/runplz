@@ -144,3 +144,29 @@ def test_rates(task, region):
     assert rates["gcp/us-east1/flex_start"]["boot_gb"]
     assert rates["gcp/us-central1/on_demand"]["boot_gb"]
     assert "a3-highgpu-1g" not in rates["gcp/us-east1/on_demand"]["machines"]
+
+
+@pytest.mark.parametrize("region", ["us-east1", "us-central1"])
+def test_high_core_cpu_rates(task, region):
+    expected = {
+        "c2d-standard-112": (None, 5.084688),
+        "n2-standard-128": ("pd-balanced", 6.215552),
+        "n2d-standard-128": (None, 5.407488),
+        "n2d-standard-224": (None, 9.463104),
+    }
+    machines = list_prices()["rates"][f"gcp/{region}/on_demand"]["machines"]
+    assert machines["n2-standard-128"] == pytest.approx(2 * machines["n2-standard-64"])
+    assert machines["n2d-standard-224"] / 224 == pytest.approx(machines["n2d-standard-128"] / 128)
+    for machine, (boot_type, hourly) in expected.items():
+        task.app.gcp_config = replace(
+            task.app.gcp_config,
+            zone=region + "-b",
+            machine_type=machine,
+            boot_disk_gb=100,
+            boot_disk_type=boot_type,
+        )
+        (item,) = task.plan("gcp", duration_seconds=3600)["candidates"]
+        est = item["estimate"]
+        assert est["rate_source"] == "bundled"
+        assert est["hourly_usd"]["machine"] == pytest.approx(hourly)
+        assert est["allocation_usd"] == pytest.approx([hourly + 0.0136986] * 2)
