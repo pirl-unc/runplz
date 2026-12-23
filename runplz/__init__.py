@@ -57,6 +57,7 @@ from runplz.config import (
     SshConfig,
 )
 from runplz.errors import (
+    DiskFullError,
     JobFailureError,
     JobTimeoutError,
     OutOfMemoryError,
@@ -64,6 +65,7 @@ from runplz.errors import (
 )
 from runplz.image import Image, ImageOp
 from runplz.performance import Workload
+from runplz.runs import DetachedRun, reattach
 from runplz.version import __version__
 
 __all__ = [
@@ -81,8 +83,11 @@ __all__ = [
     "gather",
     "JobFailureError",
     "OutOfMemoryError",
+    "DiskFullError",
     "JobTimeoutError",
     "PreemptedError",
+    "DetachedRun",
+    "reattach",
     "Image",
     "ImageOp",
     "storage",

@@ -140,6 +140,7 @@ share the lock. Runplz dry runs do not contact Google Cloud.
 | `ssh_user`, `ssh_key_path` | `None`, `None` | Optional SSH login and key overrides |
 | `service_account`, `scopes` | default | Detached delete and stop use `cloud-platform` unless scopes are specified |
 | `spot` | `False` | Spot VM, subject to reclamation |
+| `spot_fallback_to_on_demand` | `False` | With `spot=True`, fall back to on-demand on Spot stockout or final preemption retry |
 | `flex_start` | `None` | [Attached provider queue](planning.md#queue-a-bounded-gce-worker) with explicit validity and VM lifetime |
 | `exclude_gpus` | `()` | Exclude GCE models from the requested choices |
 | `on_finish` | `"delete"` | `"delete"`, `"stop"`, or `"leave"` |

@@ -324,8 +324,10 @@ class GcpConfig:
     service_account: Optional[str] = None
     scopes: Optional[str] = None
     # Spot (preemptible) capacity. Cheaper, can be reclaimed mid-run.
-    # No retry-on-reclaim loop yet — see issue #25's deferred list.
     spot: bool = False
+    # When True (with spot=True), automatically fall back to on-demand capacity
+    # if all Spot placements stock out, or on the final retry after PreemptedError.
+    spot_fallback_to_on_demand: bool = False
     # What to do with the instance when the run ends. "delete" is the
     # default because an ephemeral box nothing will reuse is a pure
     # billing leak if left running.
@@ -464,6 +466,12 @@ class GcpConfig:
             raise ValueError("GcpConfig.iap_tunnel must be a bool or None.")
         if not isinstance(self.detach, bool):
             raise ValueError("GcpConfig.detach must be a bool.")
+        if not isinstance(self.spot_fallback_to_on_demand, bool):
+            raise ValueError("GcpConfig.spot_fallback_to_on_demand must be a bool.")
+        if self.spot_fallback_to_on_demand and (not self.spot or self.flex_start is not None):
+            raise ValueError(
+                "GcpConfig.spot_fallback_to_on_demand requires spot=True without flex_start."
+            )
         if not isinstance(self.discard_outputs, bool):
             raise ValueError("GcpConfig.discard_outputs must be a bool.")
         if self.ssh_user is not None and not (

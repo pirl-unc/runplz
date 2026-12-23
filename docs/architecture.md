@@ -18,10 +18,10 @@ Everything below is importable and covered by semantic versioning. Each module d
 
 | Module | What it is |
 |---|---|
-| `runplz` | Top-level exports most scripts need: `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `CapacityExhausted`, `JobFailureError`, `OutOfMemoryError`, `JobTimeoutError`, `PreemptedError`, `Image`, `ImageOp`, `storage`, and the 8 `*Config` classes (`AwsConfig`, `BrevConfig`, `CloudflareConfig`, `ColabConfig`, `GcpConfig`, `ModalConfig`, `SlurmConfig`, `SshConfig`). |
+| `runplz` | Top-level exports most scripts need: `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `CapacityExhausted`, `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `DetachedRun`, `reattach`, `Image`, `ImageOp`, `storage`, and the 8 `*Config` classes (`AwsConfig`, `BrevConfig`, `CloudflareConfig`, `ColabConfig`, `GcpConfig`, `ModalConfig`, `SlurmConfig`, `SshConfig`). |
 | `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
-| `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
+| `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
 | `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. |
 | `runplz.storage.ranges` | Worker transfer limits with `TransferBudget`, ordered range reads and download counters. |
 | `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
@@ -40,7 +40,7 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.metrics` | Worker and scheduler resource telemetry helpers (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`). |
 | `runplz.image` | `Image` and `ImageOp`. |
 | `runplz.cli` | The `runplz` console script (`main`). |
-| `runplz.runs` | Run inspection and control verbs (`tail`, `status`, `kill`) and `run.json` receipt readers. |
+| `runplz.runs` | Run inspection and control verbs (`tail`, `status`, `kill`, `collect`), programmatic `DetachedRun` / `reattach`, and `run.json` receipt readers. |
 | `runplz.bootstrap` | In-container loader and wire-format env contract (`RUNPLZ_SCRIPT`, `RUNPLZ_FUNCTION`, `RUNPLZ_OUT`, `RUNPLZ_SCRATCH`, `RUNPLZ_ARGS`, `RUNPLZ_KWARGS`). |
 | `runplz.storage` | User-facing storage surface (`ref`, `volume`, `output`, `profile`, `register_profile`, `unregister_profile`, `get_profile`, `list_profiles`, `StorageRef`, `VolumeSpec`, `OutputDestination`, `PublicationReceipt`, `StorageProfile`, `ObjectInfo`, and the `StorageError` hierarchy). |
 | `runplz.backends.registry` | Single source of truth for registered backends (`list_jobs`, `get`, `load`, `names`). |

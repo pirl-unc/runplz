@@ -124,6 +124,7 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
                 raise ValueError("Offline native workers require attached execution")
             plan["capacity_wait_seconds"] = cfg.capacity_wait_seconds
             plan["provisioning"] = cfg.provisioning
+            plan["spot_fallback_to_on_demand"] = cfg.spot_fallback_to_on_demand
             for n in eligible:
                 if gcp.gpu_excluded(
                     cfg, provisioning.resolve_gpu_in_table(n, table, function.min_gpu_memory)

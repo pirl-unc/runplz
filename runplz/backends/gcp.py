@@ -899,115 +899,143 @@ def _run(
         nonlocal cfg, local_ssd
         last_stockout = None
         wait = _CapacityWait(cfg.capacity_wait_seconds)
-        for cand_machine, cand_accel, zone in wait.placements(attempts):
-            if warm_cancel is not None and warm_cancel.is_set():
-                raise CancelledError()
-            cfg = replace(cfg, zone=zone, fallback_zones=())
-            from runplz.planning import hardware
+        phases = [(cfg, wait.placements(attempts))]
+        if cfg.spot and cfg.spot_fallback_to_on_demand and not reused:
+            on_demand_attempts = [
+                p
+                for p in attempts
+                if p[0] not in ("a3-highgpu-1g", "a3-highgpu-2g", "a3-highgpu-4g")
+            ]
+            if on_demand_attempts:
+                on_demand_cfg = replace(cfg, spot=False, spot_fallback_to_on_demand=False)
+                phases.append((on_demand_cfg, iter(on_demand_attempts)))
 
-            choice = placement_policy(
-                cfg, cand_machine, cand_accel, function_local_nvme_gb(function)
-            )
-            local_ssd = bool(choice["local_ssd_gb"])
-            if cfg.minimum_driver_major is not None:
-                meta["minimum_driver_major"] = choice["minimum_driver_major"]
-            meta.update(
-                zone=zone, machine_type=cand_machine, accelerator=cand_accel, local_ssd=local_ssd
-            )
-            monitor.event(
-                "provisioning",
-                capacity_attempts=0 if reused else wait.count,
-                provisioning=cfg.provisioning,
-                request_valid_for_seconds=meta["request_valid_for_seconds"],
-                capacity_wait_seconds=wait.waited,
-                zone=zone,
-                region=zone.rsplit("-", 1)[0],
-                machine=cand_machine,
-                **hardware("gcp", cand_machine, cand_accel),
-            )
-            if cfg.readiness:
-                status = choice["readiness"]["status"]
-                monitor.event(readiness=status)
-                if status != "ready":
-                    monitor.event(
-                        setup="failed",
-                        reason="environment",
-                        allocation="rejected",
-                        no_worker_created=1,
-                    )
-                    raise ProvisioningError(
-                        f"Environment setup blocked by {status} readiness evidence"
-                    )
-            if worker is not None and reused:
-                created["ok"] = True
+        allocated = False
+        for phase_idx, (phase_cfg, phase_iter) in enumerate(phases):
+            if phase_idx > 0:
+                print(
+                    "+ gcp: Spot capacity exhausted; falling back to on-demand",
+                    flush=True,
+                )
+            for cand_machine, cand_accel, zone in phase_iter:
+                if warm_cancel is not None and warm_cancel.is_set():
+                    raise CancelledError()
+                cfg = replace(phase_cfg, zone=zone, fallback_zones=())
+                from runplz.planning import hardware
+
+                choice = placement_policy(
+                    cfg, cand_machine, cand_accel, function_local_nvme_gb(function)
+                )
+                local_ssd = bool(choice["local_ssd_gb"])
+                if cfg.minimum_driver_major is not None:
+                    meta["minimum_driver_major"] = choice["minimum_driver_major"]
+                meta.update(
+                    zone=zone,
+                    machine_type=cand_machine,
+                    accelerator=cand_accel,
+                    local_ssd=local_ssd,
+                    provisioning=cfg.provisioning,
+                )
+                if phase_idx > 0:
+                    wait.count += 1
                 monitor.event(
-                    allocated_at=worker.allocated_at, allocation="reused", no_worker_created=0
+                    "provisioning",
+                    capacity_attempts=0 if reused else wait.count,
+                    provisioning=cfg.provisioning,
+                    request_valid_for_seconds=meta["request_valid_for_seconds"],
+                    capacity_wait_seconds=wait.waited,
+                    zone=zone,
+                    region=zone.rsplit("-", 1)[0],
+                    machine=cand_machine,
+                    **hardware("gcp", cand_machine, cand_accel),
                 )
-                return worker.connection
-            start = monotonic()
-            created["unverified"] = bool(cfg.flex_start and not cfg.dry_run)
-            failure = None
-            operation = None
-            try:
-                operation = run_cli(
-                    build_create_command(
-                        cfg,
-                        function,
-                        name=name,
-                        machine_type=cand_machine,
-                        accelerator=cand_accel,
-                        detached=detached,
-                        launch_id=launch_id,
-                        preserve_at_deadline=worker is not None,
-                        worker_lifetime_seconds=worker_lifetime_seconds,
-                    ),
-                    label=f"gcloud compute instances create {name}",
-                    timeout=max(
-                        900,
-                        (cfg.flex_start.request_valid_for_seconds if cfg.flex_start else 0) + 300,
-                    ),
-                    dry_run=cfg.dry_run,
-                    parse_json=bool(cfg.flex_start),
-                    # A lost response must not be followed by a second allocation.
-                    policy=RetryPolicy(),
+                if cfg.readiness:
+                    status = choice["readiness"]["status"]
+                    monitor.event(readiness=status)
+                    if status != "ready":
+                        monitor.event(
+                            setup="failed",
+                            reason="environment",
+                            allocation="rejected",
+                            no_worker_created=1,
+                        )
+                        raise ProvisioningError(
+                            f"Environment setup blocked by {status} readiness evidence"
+                        )
+                if worker is not None and reused:
+                    created["ok"] = True
+                    monitor.event(
+                        allocated_at=worker.allocated_at, allocation="reused", no_worker_created=0
+                    )
+                    return worker.connection
+                start = monotonic()
+                created["unverified"] = bool(cfg.flex_start and not cfg.dry_run)
+                failure = None
+                operation = None
+                try:
+                    operation = run_cli(
+                        build_create_command(
+                            cfg,
+                            function,
+                            name=name,
+                            machine_type=cand_machine,
+                            accelerator=cand_accel,
+                            detached=detached,
+                            launch_id=launch_id,
+                            preserve_at_deadline=worker is not None,
+                            worker_lifetime_seconds=worker_lifetime_seconds,
+                        ),
+                        label=f"gcloud compute instances create {name}",
+                        timeout=max(
+                            900,
+                            (cfg.flex_start.request_valid_for_seconds if cfg.flex_start else 0)
+                            + 300,
+                        ),
+                        dry_run=cfg.dry_run,
+                        parse_json=bool(cfg.flex_start),
+                        # A lost response must not be followed by a second allocation.
+                        policy=RetryPolicy(),
+                    )
+                except CloudCliError as exc:
+                    reason = str(exc).lower().split("  stderr: ", 1)[-1]
+                    if "returned output that is not json" in reason:
+                        # A malformed response may describe an accepted request.
+                        monitor.event(allocation="uncertain", reason="transport")
+                    elif exc.kind in ("quota", "validation"):
+                        failure = exc
+                    elif (
+                        ALREADY_EXISTS in reason
+                        or "timed out" in reason
+                        or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
+                        or "timeout" in reason
+                    ):
+                        print(f"+ gcp: verifying uncertain create for {name} in {zone}", flush=True)
+                        monitor.event(allocation="uncertain", reason="transport")
+                    elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
+                        failure = exc
+                    else:
+                        created["unverified"] = True
+                        raise
+                if cfg.flex_start and not cfg.dry_run and failure is None:
+                    # Errors from a status read cannot establish that the insert failed.
+                    failure = _flex_result(operation, meta, launch_id, start, warm_cancel)
+                    monitor.event(queue_elapsed_seconds=monotonic() - start)
+                if failure is None:
+                    allocated = True
+                    break
+                created["unverified"] = False
+                monitor.event(
+                    allocation="rejected",
+                    reason=failure.kind,
+                    no_worker_created=1 if failure.kind == "capacity" else None,
                 )
-            except CloudCliError as exc:
-                reason = str(exc).lower().split("  stderr: ", 1)[-1]
-                if "returned output that is not json" in reason:
-                    # A malformed response may describe an accepted request.
-                    monitor.event(allocation="uncertain", reason="transport")
-                elif exc.kind in ("quota", "validation"):
-                    failure = exc
-                elif (
-                    ALREADY_EXISTS in reason
-                    or "timed out" in reason
-                    or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
-                    or "timeout" in reason
-                ):
-                    print(f"+ gcp: verifying uncertain create for {name} in {zone}", flush=True)
-                    monitor.event(allocation="uncertain", reason="transport")
-                elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
-                    failure = exc
-                else:
-                    created["unverified"] = True
-                    raise
-            if cfg.flex_start and not cfg.dry_run and failure is None:
-                # Errors from a status read cannot establish that the insert failed.
-                failure = _flex_result(operation, meta, launch_id, start, warm_cancel)
-                monitor.event(queue_elapsed_seconds=monotonic() - start)
-            if failure is None:
+                if failure.kind != "capacity":
+                    raise failure
+                last_stockout = failure
+                print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
+            if allocated:
                 break
-            created["unverified"] = False
-            monitor.event(
-                allocation="rejected",
-                reason=failure.kind,
-                no_worker_created=1 if failure.kind == "capacity" else None,
-            )
-            if failure.kind != "capacity":
-                raise failure
-            last_stockout = failure
-            print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
-        else:
+        if not allocated:
             assert last_stockout is not None
             monitor.event(capacity_exhausted=1)
             raise CapacityExhausted(
