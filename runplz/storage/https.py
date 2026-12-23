@@ -52,6 +52,7 @@ from runplz.storage.errors import (
     StorageTransientError,
     StorageUnsupportedError,
 )
+from runplz.storage.local import commit_staged_file, write_stream_atomic
 from runplz.storage.registry import resolve_provider
 from runplz.storage.types import (
     ListPage,
@@ -473,11 +474,19 @@ class HttpsStorageProvider(StorageProvider):
         max_bytes: Optional[int],
         url: str,
     ) -> bytes:
-        buf = bytearray()
+        return b"".join(
+            self._body_chunks(resp, expected_len=expected_len, max_bytes=max_bytes, url=url)
+        )
+
+    @staticmethod
+    def _body_chunks(
+        resp: HttpStreamResponse, *, expected_len: Optional[int], max_bytes: Optional[int], url: str
+    ) -> Generator[bytes, None, None]:
+        total = 0
         while True:
             to_read = 65536
             if max_bytes is not None:
-                remaining = max_bytes - len(buf)
+                remaining = max_bytes - total
                 if remaining <= 0:
                     # Peek 1 byte to detect server sending more than authorized
                     extra = resp.read(1)
@@ -491,13 +500,13 @@ class HttpsStorageProvider(StorageProvider):
             chunk = resp.read(to_read)
             if not chunk:
                 break
-            buf.extend(chunk)
-        if expected_len is not None and len(buf) != expected_len:
+            total += len(chunk)
+            yield chunk
+        if expected_len is not None and total != expected_len:
             raise StorageTransientError(
                 f"Truncated HTTP stream for {redact_uri(url)}: "
-                f"received {len(buf)} of {expected_len} expected bytes."
+                f"received {total} of {expected_len} expected bytes."
             )
-        return bytes(buf)
 
     def materialize(
         self,
@@ -513,28 +522,28 @@ class HttpsStorageProvider(StorageProvider):
             raise StorageConflictError(
                 f"Destination {dest_path} already exists (pass overwrite=True to replace)."
             )
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(
-            dir=str(dest_path.parent), prefix=".runplz-https-", delete=False
+        url = self._validate_url(ref, profile)
+        resp, final_url = self._request_with_redirects(
+            "GET", url, self._auth_headers(profile), profile=profile
         )
-        tmp_path = Path(tmp.name)
-        tmp.close()
         try:
-            with self.open_read(ref, profile=profile) as reader:
-                data = reader.read()
-            tmp_path.write_bytes(data)
-            digest = compute_sha256_file(tmp_path)
-            if verify_digest and ref.digest is not None:
-                verify_digest_value(ref.digest, digest, label=redact_uri(ref.uri))
-            os.replace(tmp_path, dest_path)
+            if resp.status != 200:
+                _raise_for_http_status(resp.status, final_url)
+            raw = resp.header("Content-Length")
+            length = int(raw) if raw is not None and raw.isdigit() else None
+            chunks = self._body_chunks(resp, expected_len=length, max_bytes=None, url=final_url)
+            staged, digest = write_stream_atomic(
+                chunks,
+                dest_path,
+                overwrite=overwrite,
+                expected_digest=ref.digest if verify_digest else None,
+                label=redact_uri(ref.uri),
+            )
             return MaterializeResult(
-                ref=ref,
-                local_path=dest_path,
-                bytes_written=len(data),
-                digest=digest,
+                ref=ref, local_path=dest_path, bytes_written=staged.st_size, digest=digest
             )
         finally:
-            tmp_path.unlink(missing_ok=True)
+            resp.close()
 
     def put(
         self,
@@ -698,7 +707,7 @@ class MirrorSet:
                 )
                 actual = compute_sha256_file(tmp_path)
                 verify_digest_value(self.digest, actual, label=safe)
-                os.replace(tmp_path, dest_path)
+                commit_staged_file(tmp_path, dest_path, create=not overwrite)
                 attempts.append(MirrorAttempt(safe, ref.profile, "succeeded"))
                 return MirrorFetchResult(
                     local_path=dest_path,
@@ -1045,10 +1054,11 @@ class InputCache:
             )
         res = self.fetch(target, offline=offline, profile_scope=profile_scope)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest_path.with_suffix(dest_path.suffix + ".runplz.tmp")
+        with tempfile.NamedTemporaryFile(dir=dest_path.parent, delete=False) as stage:
+            tmp = Path(stage.name)
         try:
             shutil.copy2(res.path, tmp)
-            os.replace(tmp, dest_path)
+            commit_staged_file(tmp, dest_path, create=not overwrite)
         finally:
             tmp.unlink(missing_ok=True)
         return res

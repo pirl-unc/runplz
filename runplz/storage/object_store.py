@@ -46,7 +46,6 @@ import io
 import json
 import os
 import socket
-import tempfile
 import threading
 import time
 import urllib.error
@@ -69,6 +68,7 @@ from runplz.storage.errors import (
     StorageTransientError,
     StorageUnsupportedError,
 )
+from runplz.storage.local import write_stream_atomic
 from runplz.storage.ranges import (
     DownloadStats,
     TransferBudget,
@@ -730,53 +730,6 @@ def _split_bucket_key(ref: StorageRef) -> tuple[str, str]:
     return bucket, key
 
 
-def _write_stream_atomic(
-    chunks: Iterator[bytes],
-    dest: Path,
-    *,
-    expected_digest: Optional[str] = None,
-    label: str = "object",
-    expected_size: Optional[int] = None,
-    stats: Optional[DownloadStats] = None,
-    count_bytes: bool = True,
-    cancel: Optional[threading.Event] = None,
-) -> tuple[int, str]:
-    """Stream ``chunks`` to a temp file, verify SHA-256, and atomically replace ``dest``."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".runplz-obj-", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
-    hasher = hashlib.sha256()
-    total = 0
-    try:
-        with os.fdopen(fd, "wb") as f:
-            for chunk in chunks:
-                if not chunk:
-                    continue
-                check_cancelled(cancel)
-                started = time.perf_counter() if stats else 0
-                hasher.update(chunk)
-                if stats:
-                    stats.verification_seconds += time.perf_counter() - started
-                    if count_bytes:
-                        stats.received(len(chunk))
-                f.write(chunk)
-                total += len(chunk)
-                del chunk
-            if expected_size is not None and total != expected_size:
-                raise StorageIntegrityError("GCS download size mismatch")
-            f.flush()
-            os.fsync(f.fileno())
-        actual_digest = f"sha256:{hasher.hexdigest()}"
-        if expected_digest is not None:
-            verify_digest_value(expected_digest, actual_digest, label=label)
-        check_cancelled(cancel)
-        os.replace(tmp_path, dest)
-        return total, actual_digest
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _iter_reader_chunks(
     reader: BinaryIO, chunk_size: int = DEFAULT_STREAM_CHUNK_BYTES
 ) -> Iterator[bytes]:
@@ -1362,7 +1315,9 @@ class S3CompatibleProvider(StorageProvider):
             adapter = self._maybe_obstore(ref, profile)
             if adapter is not None:
                 _, key = _split_bucket_key(ref)
-                return adapter.materialize(ref, key, dest_resolved, expected_digest=expected)
+                return adapter.materialize(
+                    ref, key, dest_resolved, expected_digest=expected, overwrite=overwrite
+                )
         if self._stream_transport is not None:
             query = {"versionId": ref.version} if ref.version else None
             url, region = self._object_url(ref, profile, query=query)
@@ -1379,21 +1334,26 @@ class S3CompatibleProvider(StorageProvider):
                     method="GET",
                     url=url,
                 )
-            bytes_written, actual = _write_stream_atomic(
-                chunk_iter, dest_resolved, expected_digest=expected, label=ref.uri
+            staged, actual = write_stream_atomic(
+                chunk_iter,
+                dest_resolved,
+                overwrite=overwrite,
+                expected_digest=expected,
+                label=ref.uri,
             )
         else:
             with self.open_read(ref, profile=profile) as reader:
-                bytes_written, actual = _write_stream_atomic(
+                staged, actual = write_stream_atomic(
                     _iter_reader_chunks(reader),
                     dest_resolved,
+                    overwrite=overwrite,
                     expected_digest=expected,
                     label=ref.uri,
                 )
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=bytes_written,
+            bytes_written=staged.st_size,
             digest=actual,
             version=ref.version,
             skipped=False,
@@ -2209,7 +2169,7 @@ class GCSProvider(StorageProvider):
                     raise StorageTransientError("GCS range failed after three attempts") from None
                 stop.wait(0.1 * 2**attempt)
 
-    def _download(self, ref, profile, dest, expected, stats, cancel):
+    def _download(self, ref, profile, dest, expected, stats, cancel, *, overwrite):
         bucket, key = _split_bucket_key(ref)
         encoded = urllib.parse.quote(key, safe="")
         params = {"alt": "media"}
@@ -2264,9 +2224,10 @@ class GCSProvider(StorageProvider):
                 overhead=overhead,
             )
             try:
-                return _write_stream_atomic(
+                return write_stream_atomic(
                     chunks,
                     dest,
+                    overwrite=overwrite,
                     expected_digest=expected,
                     expected_size=size,
                     count_bytes=False,
@@ -2281,9 +2242,10 @@ class GCSProvider(StorageProvider):
             stats.request(),
             self._media(ref, profile, url) as (_, stream),
         ):
-            return _write_stream_atomic(
+            return write_stream_atomic(
                 stream,
                 dest,
+                overwrite=overwrite,
                 expected_digest=expected,
                 expected_size=size,
                 label=ref.uri,
@@ -2329,18 +2291,21 @@ class GCSProvider(StorageProvider):
             adapter = self._maybe_obstore(ref, profile)
             if adapter is not None:
                 _, key = _split_bucket_key(ref)
-                return adapter.materialize(ref, key, dest_resolved, expected_digest=expected)
+                return adapter.materialize(
+                    ref, key, dest_resolved, expected_digest=expected, overwrite=overwrite
+                )
         stats = DownloadStats()
         start = time.perf_counter()
         if self._stream_transport is not None:
-            bytes_written, actual = self._download(
-                ref, profile, dest_resolved, expected, stats, cancel
+            staged, actual = self._download(
+                ref, profile, dest_resolved, expected, stats, cancel, overwrite=overwrite
             )
         else:
             with stats.request(), self.open_read(ref, profile=profile) as reader:
-                bytes_written, actual = _write_stream_atomic(
+                staged, actual = write_stream_atomic(
                     _iter_reader_chunks(reader),
                     dest_resolved,
+                    overwrite=overwrite,
                     expected_digest=expected,
                     label=ref.uri,
                     stats=stats,
@@ -2349,7 +2314,7 @@ class GCSProvider(StorageProvider):
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=bytes_written,
+            bytes_written=staged.st_size,
             digest=actual,
             version=ref.version,
             verified_digest=actual if expected else None,

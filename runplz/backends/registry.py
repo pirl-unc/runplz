@@ -66,6 +66,7 @@ class BackendSpec:
     accepts_no_build: bool = False
     accepts_detach: bool = False
     supports_reuse: bool = False
+    stages_with_rsync: bool = False
 
 
 BACKENDS = {
@@ -79,6 +80,7 @@ BACKENDS = {
         ),
         BackendSpec(
             name="brev",
+            stages_with_rsync=True,
             module="runplz.backends.brev",
             listing=ListingSpec(),
             # instance=None is meaningful: ephemeral mode, where runplz
@@ -93,6 +95,7 @@ BACKENDS = {
         ),
         BackendSpec(
             name="ssh",
+            stages_with_rsync=True,
             module="runplz.backends.ssh",
             # SSH has no host registry, so there is nothing for a bare
             # `runplz ps` to query — it joins only when given a host.
@@ -133,6 +136,7 @@ BACKENDS = {
         ),
         BackendSpec(
             name="gcp",
+            stages_with_rsync=True,
             supports_reuse=True,
             module="runplz.backends.gcp",
             required_config_attr="gcp_config",
@@ -157,6 +161,7 @@ BACKENDS = {
         ),
         BackendSpec(
             name="aws",
+            stages_with_rsync=True,
             module="runplz.backends.aws",
             required_config_attr="aws_config",
             listing=ListingSpec(

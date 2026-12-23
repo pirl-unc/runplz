@@ -65,6 +65,7 @@ from runplz.storage.errors import (
 from runplz.storage.registry import parse_ref, resolve_provider
 from runplz.storage.types import (
     ObjectInfo,
+    StorageProfile,
     StorageRef,
     compute_sha256_bytes,
     redact_uri,
@@ -245,6 +246,7 @@ class DestinationStatus:
     selection: Optional[CollectionFilter] = None
     # None means the original inventory is unknown, distinct from empty output.
     inventory: Optional[tuple[_InventoryFile, ...]] = None
+    profile_identity: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -256,6 +258,7 @@ class DestinationStatus:
             "grace_seconds": self.grace_seconds,
             "target_uri": redact_uri(self.target_uri),
             "target_profile": self.target_profile,
+            "profile_identity": self.profile_identity,
             "manifest_uri": redact_uri(self.manifest_uri) if self.manifest_uri else None,
             "volume_id": self.volume_id,
             "files": [f.to_dict() for f in self.files],
@@ -284,6 +287,7 @@ class DestinationStatus:
             grace_seconds=data.get("grace_seconds"),
             target_uri=str(data["target_uri"]),
             target_profile=data.get("target_profile"),
+            profile_identity=data.get("profile_identity"),
             manifest_uri=data.get("manifest_uri"),
             volume_id=data.get("volume_id"),
             files=tuple(PublishedFile.from_dict(f) for f in data.get("files") or ()),
@@ -423,6 +427,41 @@ def detect_destination_overlaps(
     return tuple(overlaps)
 
 
+def _profile_identity(profile: Optional[StorageProfile]) -> Optional[str]:
+    """Bind a retry to storage configuration, independent of credentials and transfer tuning."""
+    if profile is None:
+        return None
+    # Include the declared mapping, not the active worker's local mount path.
+    identity = {
+        "provider": profile.provider,
+        "scheme": profile.scheme,
+        "endpoint": profile.endpoint,
+        "account": profile.account_id,
+        "project": profile.project,
+        "region": profile.region,
+        "zone": profile.zone,
+        "addressing_style": profile.addressing_style,
+        "options": {
+            k: v
+            for k, v in profile.options
+            if k
+            in {
+                "roots_json",
+                "default_root",
+                "host",
+                "port",
+                "user",
+                "remote_root",
+            }
+        },
+    }
+    return compute_sha256_bytes(json.dumps(identity, sort_keys=True).encode())
+
+
+def _reserved_output(rel: str) -> bool:
+    return PurePosixPath(rel).parts[0].casefold() in (".runplz", MANIFEST_FILENAME)
+
+
 def _scan_output_tree(out_dir: Path) -> list[tuple[str, Path]]:
     root = Path(out_dir).resolve()
     if not root.exists():
@@ -432,8 +471,10 @@ def _scan_output_tree(out_dir: Path) -> list[tuple[str, Path]]:
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
-        if PurePosixPath(rel).parts[0].casefold() == ".runplz":
+        if _reserved_output(rel):
             continue
+        if "\\" in rel or rel.rstrip() != rel:
+            raise StorageConfigError(f"Cannot represent output path {rel!r} without changing it.")
         items.append((rel, path))
     return items
 
@@ -625,9 +666,12 @@ def _publish_one_destination(
     if inventory is None:
         raise StorageConfigError(f"No original inventory for {dest.name!r}.")
     root = dest.attempt_root(run_id, attempt_id)
-    if redact_uri(root.uri) != status.target_uri:
-        raise StorageConflictError(f"Destination changed before transfer for {dest.name!r}.")
     provider, profile = resolve_provider(root)
+    if (
+        redact_uri(root.uri) != status.target_uri
+        or _profile_identity(profile) != status.profile_identity
+    ):
+        raise StorageConflictError(f"Destination changed before transfer for {dest.name!r}.")
     results: dict[str, tuple[PublishedFile, int, int]] = {}
 
     def publish(item: _InventoryFile) -> tuple[PublishedFile, int, int]:
@@ -754,6 +798,7 @@ def _plan_destinations(
                 grace_seconds=dest.grace_seconds,
                 target_uri=redact_uri(root.uri),
                 target_profile=root.profile,
+                profile_identity=_profile_identity(resolve_provider(root)[1]),
                 volume_id=dest.volume_id,
                 isolate_runs=dest.isolate_runs,
                 selection=selection,
@@ -861,6 +906,45 @@ def publish_outputs(
     )
 
 
+def _verify_published(root: StorageRef, status: DestinationStatus) -> None:
+    """Check the live head, not a historic version that may still be readable."""
+    provider, profile = resolve_provider(root)
+
+    def check(
+        path: str,
+        uri: Optional[str],
+        version: Optional[str],
+        digest: Optional[str],
+        size: Optional[int] = None,
+    ) -> None:
+        ref = root.join(path)
+        if not digest or redact_uri(ref.uri) != uri:
+            raise StorageConflictError(f"Invalid receipt for {path!r}.")
+        info = provider.stat(ref, profile=profile)
+        if info.is_dir or (version is not None and info.version != version):
+            raise StorageConflictError(f"Version changed for {path!r}.")
+        if size is not None and info.size is not None and size != info.size:
+            raise StorageIntegrityError(f"Wrong size for {path!r}.")
+        if info.digest is not None:
+            verify_digest_value(digest, info.digest, label=path)
+        else:
+            pinned = replace(ref, version=info.version, digest=digest)
+            stream_object(pinned, provider, profile, size=size if size is not None else info.size)
+
+    try:
+        check(
+            MANIFEST_FILENAME, status.manifest_uri, status.manifest_version, status.manifest_sha256
+        )
+        for item in status.files:
+            if item.profile != root.profile:
+                raise StorageConflictError(f"Profile changed for {item.path!r}.")
+            check(item.path, item.uri, item.version, item.sha256, item.size)
+    except (StorageNotFoundError, StorageConflictError, StorageIntegrityError) as exc:
+        raise StorageConflictError(
+            f"Cannot verify published destination {status.name!r}: {exc}"
+        ) from exc
+
+
 def _validate_retry(
     receipt: PublicationReceipt,
     destinations: Sequence[OutputDestination],
@@ -881,6 +965,7 @@ def _validate_retry(
         if (
             old.target_uri != redact_uri(root.uri)
             or old.target_profile != root.profile
+            or old.profile_identity != _profile_identity(resolve_provider(root)[1])
             or old.volume_id != dest.volume_id
             or old.isolate_runs != dest.isolate_runs
             or old.selection != dest.selection_filter
@@ -900,10 +985,15 @@ def _validate_retry(
                     f"expected {dest.volume_id!r}, got {live_id!r}."
                 )
         paths = {item.path for item in old.inventory}
-        if len(paths) != len(old.inventory) or (
-            old.status == "published" and set(old.inventory) != _available_files(old).keys()
+        if (
+            len(paths) != len(old.inventory)
+            or any(_reserved_output(path) for path in paths)
+            or old.status == "published"
+            and (len(old.files) != len(paths) or set(old.inventory) != _available_files(old).keys())
         ):
             raise StorageConflictError(f"Invalid publication inventory for {dest.name!r}.")
+        if old.status == "published":
+            _verify_published(root, old)
 
 
 def resume_publication(

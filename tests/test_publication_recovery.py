@@ -286,3 +286,90 @@ def test_interrupted_cross_provider_copy_preserves_destination_and_cleans_stage(
         source.copy_to(storage.ref(dest), overwrite=True)
     assert dest.read_bytes() == b"old"
     assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("policy", ["fail", "overwrite"])
+def test_republish_reserves_root_marker(pair, tmp_path, policy):
+    prior = tmp_path / "prior"
+    publish_outputs(pair, [destination("prior", prior)], run_id="prior")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "payload").write_bytes(b"other")
+    spec = destination("next", dest, conflict_policy=policy)
+    result = publish_outputs(prior, [spec], run_id="next", max_workers=1)
+    assert result.delivery_ok == (policy == "overwrite")
+    marker = dest / MANIFEST_FILENAME
+    assert marker.exists() == result.delivery_ok
+    if result.delivery_ok:
+        assert json.loads(marker.read_bytes())["run_id"] == "next"
+        assert {f.path for f in result.destination("next").files} == {"payload", "payload.idx"}
+
+
+@pytest.mark.parametrize("path", ["payload", MANIFEST_FILENAME])
+@pytest.mark.parametrize("change", ["remove", "replace"])
+def test_retry_checks_published_files_before_repairing_other_destinations(
+    pair, tmp_path, path, change
+):
+    primary = destination("primary", tmp_path / "primary")
+    mirror = destination("mirror", tmp_path / "mirror")
+    conflict = tmp_path / "mirror" / "payload"
+    conflict.parent.mkdir()
+    conflict.write_bytes(b"other")
+    receipt = reload_receipt(publish_outputs(pair, [primary, mirror], max_workers=1))
+    assert not receipt.delivery_ok
+    conflict.unlink()
+    stale = tmp_path / "primary" / path
+    if change == "remove":
+        stale.unlink()
+    else:
+        stale.write_bytes(b"edit")
+    with pytest.raises(storage.StorageConflictError, match="primary"):
+        resume_publication(receipt, [mirror, primary], out_dir=pair)
+    assert not conflict.exists()
+    assert (
+        resume_publication(receipt, [mirror], out_dir=pair).destination("mirror").status
+        == "published"
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_rebound_profile_is_rejected_even_for_failed_delivery(pair, tmp_path, failed):
+    def register(root):
+        root.mkdir()
+        profile = storage.shared_filesystem_profile("rebind", roots={}, default_root=str(root))
+        storage.register_profile(profile, replace=True)
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    register(first)
+    try:
+        target = storage.ref("shared://files/results/", profile="rebind", kind="prefix")
+        spec = destination("mirror", target)
+        if failed:
+            (first / "results").mkdir()
+            (first / "results/payload").write_bytes(b"conflict")
+        receipt = reload_receipt(publish_outputs(pair, [spec], max_workers=1))
+        assert receipt.delivery_ok != failed
+        if not failed:
+            assert str(first) not in receipt.to_json()
+        register(second)
+        with pytest.raises(storage.StorageConflictError):
+            resume_publication(receipt, [spec], out_dir=pair)
+        assert not list(second.iterdir())
+    finally:
+        storage.unregister_profile("rebind")
+
+
+def test_special_names_round_trip_through_receipt(pair, tmp_path):
+    from runplz.storage.publication import collect_from_receipt
+
+    names = ("sample#1", "sample?1", "sample%231", "nested/a b")
+    for name in names:
+        (pair / name).parent.mkdir(exist_ok=True)
+        (pair / name).write_text(name)
+    spec = destination("archive", tmp_path / "results#2")
+    receipt = reload_receipt(publish_outputs(pair, [spec]))
+    assert receipt.delivery_ok
+    assert resume_publication(receipt, [spec]) == receipt
+    collect_from_receipt(receipt, "archive", tmp_path / "copy")
+    for name in names:
+        assert (tmp_path / "copy" / name).read_text() == name

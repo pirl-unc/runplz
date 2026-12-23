@@ -828,3 +828,26 @@ Production timeouts and capture are unchanged. Format and lint passed.
 The full suite passed 2,673 tests with 95.70% coverage and six opt-in
 live-cloud skips. Both distributions passed Twine checks. All 65 packaged
 Python files matched the checkout and 56 focused tests passed from the wheel.
+
+## Reliable publication, downloads and source staging
+
+- [x] Reproduce #361, #373 and #377–383 offline with real files, simulated
+  transfers, competing writers, JSON receipts and Git selections. Record
+  behavior before and after. Keep live provider launches out of tests.
+- [x] Use a single final file commit for local downloads, SSH, HTTP, mirrors
+  and object stores, including accelerated transfers. Create exclusively
+  unless overwrite is explicit. Stream HTTPS to staging with bounded memory,
+  length and digest verification, and cleanup on error. Distinguish a missing
+  SFTP directory from an empty one. Normalize source-relative sync paths.
+- [ ] Reserve the root publication marker before transfer. Use lossless
+  paths for accepted receipt entries, reject unsupported paths before I/O,
+  and bind retry to non-secret destination identity. Verify the live marker
+  and inventory of explicitly requested published destinations. Report
+  missing or changed data, preserve subset retries and healthy idempotence.
+- [x] Validate the entry script against the source snapshot before remote
+  allocation. Never expand an ignored tree into a blanket upload. Cover
+  ignored roots, excluded scripts, valid subdirectories and non-Git staging.
+- [ ] Update documentation and patch version against latest main. Review
+  diff, run format, lint and the full suite, verify distribution contents.
+  Land through CI and a linked PR. Deploy from clean main and check the
+  PyPI release, tag, issue closure and follow-up work.

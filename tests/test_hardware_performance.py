@@ -54,6 +54,7 @@ def task(tmp_path):
         return x
 
     app.repo_root = tmp_path
+    (tmp_path / "task.py").touch()
     encode.module_file = str(tmp_path / "task.py")
     return encode
 

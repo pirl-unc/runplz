@@ -517,3 +517,36 @@ def test_the_run_id_is_on_the_spawn_line_whichever_way_nohup_resolves():
     assert spawn.startswith(f"{ssh_common.RUN_ID_ENV_VAR}={remote_run.run_id} ")
     assert "${runplz_nohup}" in spawn
     assert launcher.count('/run.sh" </dev/null') == 1, "the spawn must not be duplicated"
+
+
+@pytest.mark.parametrize("relative", ["job.py", "nested/entry.py", "dist/script.py", "missing.py"])
+def test_source_preflight_before_gcp_allocation(tmp_path, relative):
+    from runplz import App, GcpConfig, Image
+    from runplz.backends import gcp
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text("build/\nnested/entry.py\n")
+    root = repo / "build/code" if relative == "job.py" else repo
+    script = root / relative
+    script.parent.mkdir(parents=True, exist_ok=True)
+    if relative != "missing.py":
+        script.touch()
+    app = App("staging", gcp_config=GcpConfig(project="p", zone="us-east1-b"))
+
+    @app.function(image=Image.from_registry("python"))
+    def job():
+        pass
+
+    job.module_file = str(script)
+    app.bind("gcp", repo_root=root)
+    with mock.patch.object(gcp, "run") as run:
+        with pytest.raises(ValueError, match="script"):
+            job.remote()
+        run.assert_not_called()
+        script = repo / "valid" / "job.py"
+        script.parent.mkdir()
+        script.touch()
+        job.module_file = str(script)
+        app.bind("gcp", repo_root=script.parent)
+        app._validate_dispatch_target(job)

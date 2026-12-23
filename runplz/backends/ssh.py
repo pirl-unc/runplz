@@ -16,6 +16,7 @@ public `runplz.backends.ssh_common` module.
 
 import re
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 from runplz.backends import docker
@@ -75,7 +76,14 @@ def prepare_fanout(app, function, *, host: str, outputs_dir: str = "out", **_) -
         ssh_opts=ssh_opts,
     )
     ensure_remote_rsync(target, ssh_opts=ssh_opts)
-    rsync_up(repo, target, outputs_dir=outputs_dir, remote_run=remote_run, ssh_opts=ssh_opts)
+    rsync_up(
+        repo,
+        target,
+        script=Path(function.module_file).resolve(),
+        outputs_dir=outputs_dir,
+        remote_run=remote_run,
+        ssh_opts=ssh_opts,
+    )
     ensure_docker(target, ssh_opts=ssh_opts)
     build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
     return {"skip_image_build": True}

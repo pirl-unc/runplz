@@ -93,6 +93,7 @@ def task(site, tmp_path):
     def job(x):
         return x
 
+    (tmp_path / "job.py").touch()
     job.module_file = str(tmp_path / "job.py")
     app.bind("local", repo_root=tmp_path, group_id="mixed")
     return job

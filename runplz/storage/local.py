@@ -8,16 +8,20 @@ import io
 import os
 import stat
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Optional, Union
+from typing import BinaryIO, Iterator, Optional, Union
 
 from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
+    StorageIntegrityError,
     StorageNotFoundError,
     StoragePermissionError,
 )
+from runplz.storage.ranges import DownloadStats, check_cancelled
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -95,27 +99,21 @@ def _check_unchanged(path: Path, before: os.stat_result) -> None:
         raise StorageConflictError(f"Source changed during transfer: {path}")
 
 
-def _write_payload(
-    out: BinaryIO,
+def _payload_chunks(
     data: Union[bytes, bytearray, Path, BinaryIO],
     source_version: Optional[str] = None,
-) -> str:
+) -> Iterator[Union[bytes, bytearray]]:
     if isinstance(data, Path):
         if data.is_dir():
             raise StorageConfigError(f"Cannot transfer directory {data} as a single file.")
         with data.open("rb") as reader:
             before = os.fstat(reader.fileno())
             _check_version(before, source_version, str(data))
-            digest = _write_payload(out, reader)
+            yield from _payload_chunks(reader)
             _check_unchanged(data, before)
-        return digest
-
-    hasher = hashlib.sha256()
-    if isinstance(data, (bytes, bytearray)):
+    elif isinstance(data, (bytes, bytearray)):
         for start in range(0, len(data), 65536):
-            block = data[start : start + 65536]
-            out.write(block)
-            hasher.update(block)
+            yield data[start : start + 65536]
     elif hasattr(data, "read"):
         while True:
             block = data.read(65536)
@@ -123,14 +121,15 @@ def _write_payload(
                 raise StorageConfigError("put() stream must yield bytes.")
             if not block:
                 break
-            out.write(block)
-            hasher.update(block)
+            yield block
     else:
         raise StorageConfigError("put() expects bytes, Path, or binary stream.")
-    return "sha256:" + hasher.hexdigest()
 
 
-def _commit(tmp: Path, dest: Path, *, create: bool, if_match: Optional[str]) -> None:
+def commit_staged_file(
+    tmp: Path, dest: Path, *, create: bool, if_match: Optional[str] = None
+) -> None:
+    """Commit a sibling staging file. The caller always cleans up its temporary path."""
     if create:
         if if_match is not None:
             raise StorageConflictError("A create-only write cannot also require a version.")
@@ -156,30 +155,51 @@ def _commit(tmp: Path, dest: Path, *, create: bool, if_match: Optional[str]) -> 
         os.close(directory)
 
 
-def _atomic_write(
+def write_stream_atomic(
+    chunks: Iterator[Union[bytes, bytearray]],
     dest: Path,
-    data: Union[bytes, bytearray, Path, BinaryIO],
     *,
-    create: bool,
+    overwrite: bool,
     if_match: Optional[str] = None,
     expected_digest: Optional[str] = None,
-    source_version: Optional[str] = None,
+    label: str = "object",
+    expected_size: Optional[int] = None,
+    stats: Optional[DownloadStats] = None,
+    count_bytes: bool = True,
+    cancel: Optional[threading.Event] = None,
 ) -> tuple[os.stat_result, str]:
+    """Stream ``chunks`` to a temp file, verify SHA-256, and atomically commit ``dest``."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".runplz-tmp-", dir=dest.parent)
-    tmp = Path(name)
+    fd, tmp_name = tempfile.mkstemp(prefix=".runplz-tmp-", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    hasher = hashlib.sha256()
     try:
-        with os.fdopen(fd, "wb") as out:
-            digest = _write_payload(out, data, source_version)
-            if expected_digest is not None:
-                verify_digest_value(expected_digest, digest, label=str(dest))
-            out.flush()
-            os.fsync(fd)
-            staged = os.fstat(fd)
-        _commit(tmp, dest, create=create, if_match=if_match)
-        return staged, digest
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                check_cancelled(cancel)
+                started = time.perf_counter() if stats else 0
+                hasher.update(chunk)
+                if stats:
+                    stats.verification_seconds += time.perf_counter() - started
+                    if count_bytes:
+                        stats.received(len(chunk))
+                f.write(chunk)
+                del chunk
+            if expected_size is not None and f.tell() != expected_size:
+                raise StorageIntegrityError(f"Download size mismatch for {label}.")
+            f.flush()
+            os.fsync(f.fileno())
+            staged = os.fstat(f.fileno())
+        actual_digest = f"sha256:{hasher.hexdigest()}"
+        if expected_digest is not None:
+            verify_digest_value(expected_digest, actual_digest, label=label)
+        check_cancelled(cancel)
+        commit_staged_file(tmp_path, dest, create=not overwrite, if_match=if_match)
+        return staged, actual_digest
     finally:
-        tmp.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
 
 
 class LocalStorageProvider(StorageProvider):
@@ -360,12 +380,12 @@ class LocalStorageProvider(StorageProvider):
             raise StorageConflictError(
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
-        staged, digest = _atomic_write(
+        staged, digest = write_stream_atomic(
+            _payload_chunks(src_path, info.version),
             dest_resolved,
-            src_path,
-            create=not overwrite,
+            overwrite=overwrite,
             expected_digest=ref.digest,
-            source_version=info.version,
+            label=ref.uri,
         )
         return MaterializeResult(
             ref=ref,
@@ -390,10 +410,11 @@ class LocalStorageProvider(StorageProvider):
     ) -> ObjectInfo:
         dest = _resolve_local_path(ref)
         try:
-            staged, digest = _atomic_write(
+            staged, digest = write_stream_atomic(
+                _payload_chunks(data),
                 dest,
-                data,
-                create=if_none_match or not overwrite,
+                overwrite=overwrite and not if_none_match,
+                label=ref.uri,
                 if_match=if_match,
                 expected_digest=expected_digest,
             )
@@ -414,13 +435,13 @@ class LocalStorageProvider(StorageProvider):
     ) -> ObjectInfo:
         target = _resolve_local_path(dest)
         try:
-            staged, digest = _atomic_write(
+            staged, digest = write_stream_atomic(
+                _payload_chunks(_resolve_local_path(src), src.version),
                 target,
-                _resolve_local_path(src),
-                create=if_none_match or not overwrite,
+                overwrite=overwrite and not if_none_match,
+                label=src.uri,
                 if_match=if_match,
                 expected_digest=src.digest,
-                source_version=src.version,
             )
         except FileNotFoundError as exc:
             raise StorageNotFoundError(f"Local storage path not found: {src.uri}") from exc

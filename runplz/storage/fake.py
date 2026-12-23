@@ -15,6 +15,7 @@ from runplz.storage.errors import (
     StorageNotFoundError,
     StorageUnsupportedError,
 )
+from runplz.storage.local import write_stream_atomic
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -248,16 +249,17 @@ class FakeStorageProvider(StorageProvider):
                 f"Destination {dest_resolved} already exists and overwrite=False."
             )
         with self.open_read(ref, profile=profile) as reader:
-            payload = reader.read()
-        actual = compute_sha256_bytes(payload)
-        if verify_digest and ref.digest is not None:
-            verify_digest_value(ref.digest, actual, label=ref.uri)
-        dest_resolved.parent.mkdir(parents=True, exist_ok=True)
-        dest_resolved.write_bytes(payload)
+            staged, actual = write_stream_atomic(
+                iter(lambda: reader.read(65536), b""),
+                dest_resolved,
+                overwrite=overwrite,
+                expected_digest=ref.digest if verify_digest else None,
+                label=ref.uri,
+            )
         return MaterializeResult(
             ref=ref,
             local_path=dest_resolved,
-            bytes_written=len(payload),
+            bytes_written=staged.st_size,
             digest=actual,
             version=info.version,
             skipped=False,
