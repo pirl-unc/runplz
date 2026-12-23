@@ -65,6 +65,7 @@ def test_active_calls(tmp_path, backend):
     def work(i):
         pass
 
+    (tmp_path / "job.py").touch()
     work.module_file = str(tmp_path / "job.py")
     app.bind(backend, repo_root=tmp_path)
     ready = [threading.Event(), threading.Event()]

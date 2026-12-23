@@ -517,3 +517,51 @@ def test_the_run_id_is_on_the_spawn_line_whichever_way_nohup_resolves():
     assert spawn.startswith(f"{ssh_common.RUN_ID_ENV_VAR}={remote_run.run_id} ")
     assert "${runplz_nohup}" in spawn
     assert launcher.count('/run.sh" </dev/null') == 1, "the spawn must not be duplicated"
+
+
+@pytest.mark.parametrize("relative", ["job.py", "nested/entry.py", "dist/script.py", "missing.py"])
+def test_source_preflight_before_gcp_allocation(tmp_path, relative):
+    from runplz import App, GcpConfig, Image
+    from runplz.backends import gcp
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text("build/\nnested/entry.py\n")
+    root = repo / "build/code" if relative == "job.py" else repo
+    script = root / relative
+    script.parent.mkdir(parents=True, exist_ok=True)
+    if relative != "missing.py":
+        script.touch()
+    app = App("staging", gcp_config=GcpConfig(project="p", zone="us-east1-b"))
+
+    @app.function(image=Image.from_registry("python"))
+    def job():
+        pass
+
+    job.module_file = str(script)
+    app.bind("gcp", repo_root=root)
+    with mock.patch.object(gcp, "run") as run:
+        with pytest.raises(ValueError, match="script"):
+            job.remote()
+        run.assert_not_called()
+        with pytest.raises(ValueError, match="script"):
+            job.spawn()
+        run.assert_not_called()
+
+
+def test_staging_uses_the_validated_snapshot_and_rejects_empty_selection(tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text("build/\n")
+    root = repo / "build" / "code"
+    root.mkdir(parents=True)
+    script = root / "job.py"
+    script.touch()
+    with mock.patch.object(ssh_common, "run_local") as transfer:
+        with pytest.raises(ValueError, match="Empty Git"):
+            ssh_common.rsync_up(root, "box")
+        transfer.assert_not_called()
+        _git(repo, "add", "--force", "build/code/job.py")
+        assert ssh_common.select_job_sources(root, script, None) == ("job.py",)
+        ssh_common.rsync_up(root, "box", script=script)
+        assert transfer.call_args.kwargs["stdin"] == b"job.py\0"

@@ -30,6 +30,7 @@ def work(tmp_path, monkeypatch):
     def job(i):
         return i
 
+    (tmp_path / "task.py").touch()
     job.module_file = str(tmp_path / "task.py")
     app.repo_root = tmp_path
     return job

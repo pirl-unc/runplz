@@ -20,11 +20,9 @@ __all__ = [
     "build_gcs_obstore_adapter",
 ]
 
-import hashlib
 import importlib
 import io
 import os
-import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Optional, Union
 
@@ -32,12 +30,12 @@ from runplz.storage.errors import (
     StorageConfigError,
     StorageConflictError,
     StorageError,
-    StorageIntegrityError,
     StorageNotFoundError,
     StoragePermissionError,
     StorageTransientError,
     StorageUnsupportedError,
 )
+from runplz.storage.local import write_stream_atomic
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -294,47 +292,26 @@ class ObstoreAdapter:
         dest: Path,
         *,
         expected_digest: Optional[str] = None,
+        overwrite: bool = False,
     ) -> MaterializeResult:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        digest_to_check = expected_digest or ref.digest
-        hasher = hashlib.sha256()
-        total = 0
-        tmp_path: Optional[str] = None
         try:
             resp = self.store.get(key)
             meta = dict(getattr(resp, "meta", {}) or {})
-            fd, tmp_name = tempfile.mkstemp(prefix=".runplz-obstore-", dir=str(dest.parent))
-            tmp_path = tmp_name
-            with os.fdopen(fd, "wb") as out:
-                stream_fn = getattr(resp, "stream", None)
-                if callable(stream_fn):
-                    for chunk in stream_fn(min_chunk_size=_STREAM_CHUNK_BYTES):
-                        buf = bytes(chunk)
-                        if not buf:
-                            continue
-                        hasher.update(buf)
-                        out.write(buf)
-                        total += len(buf)
-                else:
-                    buf = bytes(resp.bytes())
-                    hasher.update(buf)
-                    out.write(buf)
-                    total = len(buf)
-            actual = f"sha256:{hasher.hexdigest()}"
-            if digest_to_check is not None:
-                verify_digest_value(digest_to_check, actual, label=ref.uri)
-            os.replace(tmp_path, dest)
-            tmp_path = None
-        except StorageIntegrityError:
+            stream = getattr(resp, "stream", None)
+            chunks = (
+                stream(min_chunk_size=_STREAM_CHUNK_BYTES) if callable(stream) else (resp.bytes(),)
+            )
+            staged, actual = write_stream_atomic(
+                (bytes(chunk) for chunk in chunks),
+                dest,
+                overwrite=overwrite,
+                expected_digest=expected_digest or ref.digest,
+                label=ref.uri,
+            )
+        except StorageError:
             raise
         except Exception as exc:
             raise map_obstore_error(exc, uri=ref.uri) from exc
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
         info = _meta_to_object_info(
             meta,
             scheme=self.scheme,
@@ -347,7 +324,7 @@ class ObstoreAdapter:
         return MaterializeResult(
             ref=ref,
             local_path=dest,
-            bytes_written=total,
+            bytes_written=staged.st_size,
             digest=actual,
             version=info.version or ref.version,
             skipped=False,

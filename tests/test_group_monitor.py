@@ -193,6 +193,7 @@ def test_detached_receipt_and_refresh(state, tmp_path):
     def task():
         pass
 
+    (tmp_path / "task.py").touch()
     task.module_file = str(tmp_path / "task.py")
     app.bind("gcp", repo_root=tmp_path, group_id="batch")
     out = tmp_path / "out"

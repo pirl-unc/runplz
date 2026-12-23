@@ -50,7 +50,7 @@ def test_s3_streaming_materialize_verifies_digest_and_cleans_up_on_mismatch(tmp_
             bad_dest,
         )
     assert not bad_dest.exists()
-    assert not list(tmp_path.glob(".runplz-obj-*"))
+    assert not list(tmp_path.glob(".runplz-tmp-*"))
 
     # HTTP 404 from stream transport maps to StorageNotFoundError
     prov_404 = S3CompatibleProvider(stream_transport=lambda m, u, h, t: (404, {}, iter([b"nope"])))

@@ -43,12 +43,26 @@ if not retry.delivery_ok:
     print(retry.destination("mirror").error)
 ```
 
+The root names `.runplz/` and `.runplz-manifest.json` are reserved for
+Runplz. Republishing a directory skips both and writes a new manifest last.
+Nested files with the same name are ordinary artifacts. Filenames containing
+`#`, `?` or literal percent escapes survive a receipt round trip.
+
 Use the original destination specifications. You can retry a subset by
 name. Runplz checks the resolved attempt prefix, named storage profile,
 volume identity, run isolation, filters, required flag and retention settings
 before writing anything. Older receipts remain readable for collection.
-If a receipt lacks the original inventory or selection, publish again from
-the complete output directory to a fresh attempt.
+From 5.25.1 onward the receipt also binds a named profile to its endpoint,
+account, and declared mount or SSH configuration. Credentials can rotate.
+If a receipt lacks the original inventory, selection or required profile
+identity, publish again from the complete output directory to a fresh attempt.
+
+For each requested destination previously marked published, resume checks
+the current manifest and every recorded file, including pinned versions.
+A missing or changed object raises `StorageConflictError` before any repair
+writes. Omitted destinations keep their previous receipt status. Include
+all required destinations when checking an entire delivery. Providers
+without trustworthy checksums may need to read the files again.
 
 Pass `out_dir=...` to retry from the worker. Otherwise Runplz prefers a
 complete retained archive and can fill gaps from filtered archives.
@@ -66,6 +80,17 @@ updates use a directory lock shared by Runplz writers. Use a POSIX filesystem
 that supports hard links and `flock`. External writers must coordinate
 separately. Treat version strings as opaque and use the value returned by
 `stat()` or `put()` for `if_match`.
+
+## Download behavior
+
+When `overwrite=False`, single-file downloads commit with an exclusive
+create. Concurrent downloads to one absent path have one winner. The losing
+writer raises `StorageConflictError` and removes its own staging file.
+Use a local filesystem supporting hard links for these downloads.
+HTTPS `materialize()` streams into a sibling staging file in 64 KiB blocks,
+checks the advertised length and any requested digest, then commits.
+An SFTP directory sync fails if its source is missing or unreadable.
+An accessible empty directory is a valid zero-file transfer.
 
 ## Conditional SSH and SFTP writes
 
@@ -218,6 +243,13 @@ Never put credentials in `@app.function(env=...)` (which is persisted in `run.js
 If submitter credentials are absent, auto-forwarding is a no-op so cloud workers can authenticate via EC2/ECS/GCE IAM metadata servers. Private profiles never silently downgrade to anonymous requests; use `anonymous=True` explicitly for public buckets.
 
 ## Repository staging & transfer exclusions
+
+Before allocating a worker, GCP, AWS, Brev and SSH dispatch check that the
+entry script exists under `repo_root` and will be included in the upload.
+If the repository root is under an ignored directory, run
+`git check-ignore -v path/to/job.py` from the enclosing worktree. Track
+the intended sources or move the job to a standalone source directory.
+Runplz rechecks the selection at upload time.
 
 From a Git worktree, `runplz` stages tracked files plus non-ignored untracked files, honoring `.gitignore` and `.git/info/exclude`. To keep local secrets off remote boxes, these patterns are **always** excluded from host → remote transfers (even if tracked):
 

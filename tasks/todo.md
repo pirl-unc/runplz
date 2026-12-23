@@ -828,3 +828,44 @@ Production timeouts and capture are unchanged. Format and lint passed.
 The full suite passed 2,673 tests with 95.70% coverage and six opt-in
 live-cloud skips. Both distributions passed Twine checks. All 65 packaged
 Python files matched the checkout and 56 focused tests passed from the wheel.
+
+## Reliable publication, downloads and source staging
+
+- [x] Reproduce #361, #373 and #377–383 offline with real files, simulated
+  transfers, competing writers, JSON receipts and Git selections. Record
+  behavior before and after. Keep live provider launches out of tests.
+- [x] Use a single final file commit for local downloads, SSH, HTTP, mirrors
+  and object stores, including accelerated transfers. Create exclusively
+  unless overwrite is explicit. Stream HTTPS to staging with bounded memory,
+  length and digest verification, and cleanup on error. Distinguish a missing
+  SFTP directory from an empty one. Normalize source-relative sync paths.
+- [x] Reserve the root publication marker before transfer. Use lossless
+  paths for accepted receipt entries, reject unsupported paths before I/O,
+  and bind retry to non-secret destination identity. Verify the live marker
+  and inventory of explicitly requested published destinations. Report
+  missing or changed data, preserve subset retries and healthy idempotence.
+- [x] Validate the entry script against the source snapshot before remote
+  allocation. Never expand an ignored tree into a blanket upload. Cover
+  ignored roots, excluded scripts, valid subdirectories and non-Git staging.
+- [x] Document behavior, integrate 5.25.0, bump to 5.25.1, review the
+  diff, run format and lint, and verify distribution contents.
+
+Release gates are the full local test suite and CI, a linked PR, deployment
+from clean main, confirmation on PyPI and GitHub, and follow-up triage.
+
+### Review
+
+The original regressions failed on 5.24.3. The shared writer brought a
+synthetic 32 MiB HTTPS download from 67.9 MiB to about 0.1 MiB in traced
+allocations. Six competing processes produced one complete file, five
+conflicts and no leftover staging files. Worker and credential changes
+keep the original profile binding, while a redirected root fails before
+any writes. Stale published objects and markers now block requested retries.
+Older named-profile receipts without the binding remain collectable.
+
+The full run exposed missing entry scripts in simulated dispatch tests
+and a fabricated Git directory in a fanout test. Both fixture patterns
+now create valid inputs. Format, lint, 464 backend tests and the targeted
+62-test fanout and recovery run passed. Twine checked both distributions,
+all 65 packaged modules matched the checkout, and 104 tests passed using
+the wheel. The PR and release logs record full-suite and CI results.

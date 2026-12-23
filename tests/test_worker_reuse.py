@@ -33,6 +33,7 @@ def vm(tmp_path, monkeypatch):
     def producer():
         pass
 
+    (tmp_path / "job.py").touch()
     producer.module_file = str(tmp_path / "job.py")
     app.bind("gcp", group_id="tests", repo_root=tmp_path)
     state = SimpleNamespace(

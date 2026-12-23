@@ -1652,6 +1652,12 @@ class App:
                 f"must live under it."
             )
         concrete, _ = accelerators.resolve(function, self._backend)
+        if registry.get(self._backend).stages_with_rsync and not getattr(
+            self.resolve_config(self._backend, concrete), "dry_run", False
+        ):
+            from runplz.backends.ssh_common import select_job_sources
+
+            select_job_sources(repo_root, script, self._backend_kwargs.get("outputs_dir"))
         return module, repo_root, concrete
 
     def resolve_config(self, backend: str, function: Optional[Function] = None) -> Any:

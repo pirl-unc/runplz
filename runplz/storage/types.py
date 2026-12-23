@@ -383,9 +383,11 @@ class StorageRef:
 
     @property
     def uri(self) -> str:
-        if self.scheme in ("file", "worker"):
-            return f"{self.scheme}://{self.location}"
-        return f"{self.scheme}://{self.location}"
+        # Locations are decoded paths. Escape delimiters before redaction or
+        # parsing can mistake a filename for a query, fragment or escape.
+        authority, sep, path = self.location.partition("/")
+        encoded = urllib.parse.quote(path, safe="/:@!$&'()*+,;=")
+        return f"{self.scheme}://{authority}{sep}{encoded}"
 
     def join(self, *parts: str, kind: Optional[str] = None) -> "StorageRef":
         cleaned_parts: list[str] = []
@@ -642,19 +644,24 @@ class StorageRef:
             raise StorageConfigError(
                 f"conflict must be one of {VALID_CONFLICT_POLICIES}; got {conflict!r}."
             )
-        src_prefix = self.location.rstrip("/") + "/"
+        root = PurePosixPath(self.location)
+        if self.scheme in ("file", "local"):
+            # The local provider lists absolute paths even for relative inputs.
+            root = Path(self.location).expanduser().resolve()
         copied: list[ObjectInfo] = []
         skipped: list[str] = []
         total_bytes = 0
         for entry in self.iter_list():
             if entry.is_dir:
                 continue
-            rel = entry.ref.location
-            if rel.startswith(src_prefix):
-                rel = rel[len(src_prefix) :]
-            rel = rel.lstrip("/")
-            if not rel:
-                rel = PurePosixPath(entry.ref.location).name
+            path = PurePosixPath(entry.ref.location)
+            try:
+                relative = path.relative_to(root)
+            except ValueError as exc:
+                raise StorageConfigError(
+                    f"Listed path {path} is outside sync root {root}."
+                ) from exc
+            rel = relative.as_posix() if relative.parts else path.name
             target = dest.join(rel, kind="file")
             exists = False
             try:

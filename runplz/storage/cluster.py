@@ -58,7 +58,7 @@ from runplz.storage.errors import (
     StoragePermissionError,
     StorageTransientError,
 )
-from runplz.storage.local import LocalStorageProvider
+from runplz.storage.local import LocalStorageProvider, commit_staged_file
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -93,6 +93,7 @@ _PERMISSION_STDERR_TOKENS = (
 )
 _NOT_FOUND_STDERR_TOKENS = (
     "no such file or directory",
+    "not a directory",
     "not found",
     "does not exist",
 )
@@ -807,7 +808,9 @@ _SSH_LIST = (
     + """
 root = os.path.realpath(sys.argv[1])
 out = []
-for dp, _, names in os.walk(root):
+def raise_walk_error(error):
+    raise error
+for dp, _, names in os.walk(root, onerror=raise_walk_error):
     for name in names:
         path = os.path.join(dp, name)
         if os.path.commonpath([root, os.path.realpath(path)]) != root:
@@ -1039,7 +1042,7 @@ class SshStorageProvider(StorageProvider):
             if verify_digest and ref.digest is not None:
                 verify_digest_value(ref.digest, digest, label=ref.uri)
             size = tmp_path.stat().st_size
-            os.replace(tmp_path, dest_path)
+            commit_staged_file(tmp_path, dest_path, create=not overwrite)
             return MaterializeResult(
                 ref=ref,
                 local_path=dest_path,

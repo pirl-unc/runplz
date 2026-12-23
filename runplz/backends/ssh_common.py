@@ -17,6 +17,7 @@ holds its own module-level reference to the imported function.
 
 import contextlib
 import dataclasses
+import fnmatch
 import json
 import os
 import re
@@ -77,6 +78,7 @@ __all__ = [
     "LocalRepoState",
     "inspect_local_repo",
     "select_source_paths",
+    "select_job_sources",
     # --- remote filesystem layout (a cross-version on-disk contract) -----
     "REMOTE_REPO_DIR",
     "REMOTE_OUT_DIR",
@@ -1201,10 +1203,49 @@ def _remote_out_rsync(target: str, remote_run: Optional[RemoteRunContext]) -> st
     return f"{target}:{REMOTE_OUT_DIR}/"
 
 
+def _source_excludes(repo: Path, outputs_dir: Optional[str]) -> tuple[str, ...]:
+    return (
+        *_RSYNC_NOISE_EXCLUDES,
+        *DEFAULT_TRANSFER_EXCLUDES,
+        *_outputs_dir_excludes(outputs_dir, repo),
+    )
+
+
+def select_job_sources(
+    repo: Path, script: Path, outputs_dir: Optional[str]
+) -> Optional[tuple[str, ...]]:
+    """Refuse to provision a worker whose entry script would be omitted by rsync."""
+    relative = script.relative_to(repo)
+    if not script.is_file():
+        raise ValueError(f"Entry script {script} is not a file.")
+    for pattern in _source_excludes(repo, outputs_dir):
+        if pattern.startswith("/"):
+            excluded = relative.as_posix().startswith(pattern.lstrip("/"))
+        else:
+            excluded = any(fnmatch.fnmatchcase(part, pattern) for part in relative.parts)
+        if excluded:
+            raise ValueError(f"Entry script {relative} matches transfer exclusion {pattern!r}.")
+    # A standalone source directory needs no Git subprocess. A nested
+    # directory can inherit ignore rules from any ancestor worktree.
+    if not any((base / ".git").exists() for base in (repo, *repo.parents)):
+        return None
+    selected = select_source_paths(repo)
+    if selected is None:
+        raise ValueError(f"Cannot verify the Git source selection for entry script {relative}.")
+    if relative.as_posix() not in selected:
+        raise ValueError(
+            f"Entry script {relative} is missing from the Git source selection under {repo}. "
+            "Run git check-ignore on the script and its parents, track it explicitly "
+            "or stage the code outside the ignored directory."
+        )
+    return selected
+
+
 def rsync_up(
     repo: Path,
     target: str,
     *,
+    script: Optional[Path] = None,
     outputs_dir: Optional[str] = None,
     remote_run: Optional[RemoteRunContext] = None,
     ssh_opts: Optional[SshOptions] = None,
@@ -1213,24 +1254,22 @@ def rsync_up(
     # ~/runplz-repo/ (logs, probe scripts, local edits) shouldn't have those
     # wiped by the next run. Stale files on the remote are cheap; accidental
     # user-data loss is not.
-    selected_paths = select_source_paths(repo)
+    selected_paths = (
+        select_job_sources(repo, script, outputs_dir)
+        if script is not None
+        else select_source_paths(repo)
+    )
+    if selected_paths == ():
+        raise ValueError(
+            f"Empty Git source selection in {repo}. Check the script and ignore rules."
+        )
     cmd = ["rsync", "-az", *rsync_transport_flags(ssh_opts)]
     if selected_paths is not None:
         # --files-from changes rsync's -a implication: recursion must be
         # requested explicitly. NUL delimiters preserve every valid Git path,
         # including names containing whitespace or newlines.
         cmd += ["--from0", "--files-from=-", "--recursive"]
-    for pat in _RSYNC_NOISE_EXCLUDES:
-        cmd.append(f"--exclude={pat}")
-    # Safety: never ship local secrets / dotenv / SSH keys to a remote box.
-    # See runplz/excludes.py for the rationale.
-    for pat in DEFAULT_TRANSFER_EXCLUDES:
-        cmd.append(f"--exclude={pat}")
-    # Don't re-upload the outputs we'll rsync_down later. _RSYNC_NOISE_EXCLUDES
-    # already covers `out/`; this catches a user-configured `outputs_dir`
-    # (issue #55 — a 15 GB local outputs tree was getting shipped on every
-    # launch when outputs_dir != "out").
-    for pat in _outputs_dir_excludes(outputs_dir, repo):
+    for pat in _source_excludes(repo, outputs_dir):
         cmd.append(f"--exclude={pat}")
     cmd.extend([f"{repo}/", _remote_repo_rsync(target, remote_run)])
     stdin = None
@@ -4044,7 +4083,14 @@ def dispatch_to_target(
         ensure_remote_rsync(target, ssh_opts=ssh_opts)
     lease = (manifest_extra or {}).get("worker")
     exclude_out = app._backend_kwargs["outputs_dir"] if lease else outputs_dir
-    rsync_up(repo, target, outputs_dir=exclude_out, remote_run=remote_run, ssh_opts=ssh_opts)
+    rsync_up(
+        repo,
+        target,
+        script=Path(function.module_file).resolve(),
+        outputs_dir=exclude_out,
+        remote_run=remote_run,
+        ssh_opts=ssh_opts,
+    )
 
     container_name: Optional[str] = None
     exit_code: Optional[int] = None
