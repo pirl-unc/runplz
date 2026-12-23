@@ -683,11 +683,18 @@ def test_ensure_docker_transport_failure_does_not_run_fallback():
 def test_docker_wait_script_real_shell_outcomes(tmp_path):
     """Execute the real POSIX-sh wait script with stubbed host tools (#356)."""
     import os
+    import shutil
     import subprocess as sp
 
     def run_case(name, *, docker_stub=None, sudo_body="", wait_s=2, poll_s=1, missing_checks=2):
         case_bin = tmp_path / name / "bin"
         case_bin.mkdir(parents=True)
+        # Hermetic PATH: symlink only the POSIX utilities the script needs so
+        # host-installed /usr/bin/docker or cloud-init on Linux CI cannot leak in.
+        for tool in ("date", "sleep", "touch", "chmod"):
+            src = shutil.which(tool)
+            assert src is not None, f"missing host utility {tool}"
+            os.symlink(src, case_bin / tool)
         if docker_stub is not None:
             docker_bin = case_bin / "docker"
             docker_bin.write_text("#!/bin/sh\n" + docker_stub)
@@ -698,7 +705,7 @@ def test_docker_wait_script_real_shell_outcomes(tmp_path):
         script = ssh_common.docker_wait_script(
             wait_s=wait_s, poll_s=poll_s, missing_checks=missing_checks
         )
-        env = {"PATH": f"{case_bin}:/usr/bin:/bin", "STATE_DIR": str(tmp_path / name)}
+        env = {"PATH": str(case_bin), "STATE_DIR": str(tmp_path / name)}
         return sp.run(
             ["/bin/sh", "-c", script],
             env=env,

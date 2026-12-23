@@ -1498,8 +1498,8 @@ def docker_wait_script(wait_s: int, *, poll_s: int = 5, missing_checks: int = 3)
         "  if sudo docker info >/dev/null 2>&1; then exit 0; fi; "
         "  idle=0; echo 'waiting for docker daemon'; "
         "elif sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 "
-        "  || ( [ -f /run/cloud-init/status.json ] "
-        "       && [ ! -f /var/lib/cloud/instance/boot-finished ] ); then "
+        "  || ( command -v cloud-init >/dev/null 2>&1 "
+        '       && [ "$(cloud-init status 2>/dev/null)" = "status: running" ] ); then '
         "  idle=0; echo 'apt busy, waiting'; "
         "else "
         "  idle=$((idle + 1)); "
