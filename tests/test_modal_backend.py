@@ -639,10 +639,11 @@ def test_the_volume_is_downloaded_after_the_run(tmp_path):
     with mock.patch.object(
         modal_backend.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")
     ) as run:
-        modal_backend._download_volume("training-outputs", out)
+        modal_backend._download_volume("training-outputs", out, "/runplz/abc")
     assert run.call_args.args[0][:5] == [sys.executable, "-m", "modal", "volume", "get"]
     assert "training-outputs" in run.call_args.args[0]
-    assert str(out) in run.call_args.args[0]
+    assert run.call_args.args[0][-2] == "/runplz/abc"
+    assert Path(run.call_args.args[0][-1]).parent == out
 
 
 def test_modal_cli_uses_active_python_even_when_decoy_modal_is_first_on_path(tmp_path, monkeypatch):
@@ -695,7 +696,7 @@ def test_a_failed_download_says_the_outputs_are_still_in_the_volume(tmp_path):
         return_value=mock.Mock(returncode=1, stderr="network unreachable"),
     ):
         with pytest.raises(RuntimeError, match="still in the volume"):
-            modal_backend._download_volume("training-outputs", tmp_path / "out")
+            modal_backend._download_volume("training-outputs", tmp_path / "out", "/runplz/abc")
 
 
 @pytest.mark.parametrize("backend, kwargs", [("local", {}), ("brev", {"instance": "box"})])

@@ -1258,7 +1258,7 @@ a listing becomes files, and a path becomes an action on a specific job.
 - [x] 5.25.15 #457. Reserve the bootstrap identity, arguments and owned
   paths across env, secrets, overrides and backend preparation. Reject a
   collision before submission. Keep documented tuning fields available.
-- [ ] 5.25.16 #448 #451 #452 #458. Require evidence of Slurm completion,
+- [x] 5.25.16 #448 #451 #452 #458. Require evidence of Slurm completion,
   preserve explicit failure and uncertain states, and prevent resubmission
   on backend collection errors. Give attached Modal volumes a path per
   attempt. Keep process outcomes separate from callable metrics.
@@ -1275,3 +1275,7 @@ a listing becomes files, and a path becomes an action on a specific job.
 ### 5.25.15 review
 
 Shared dispatch checks reject all ten owned fields and leave tuning keys available. 136 focused tests passed, including the detached backend guards.
+
+### 5.25.16 review
+
+195 focused tests passed, including delayed and missing accounting, terminal failures, one submission on collection failure, distinct Modal volume paths for overlapping calls and map shards, and required versus optional publication outcomes.

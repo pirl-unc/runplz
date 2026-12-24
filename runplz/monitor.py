@@ -365,9 +365,19 @@ class Invocation:
                 "elapsed_seconds": elapsed_s,
                 "backend_state": "succeeded" if run_exc is None else "failed",
             }
+            outcome = merge_metrics(fallback, metrics, {"attempts": self.attempt})
+            # Bootstrap measures the callable before required delivery. The
+            # launcher knows whether the entire worker process succeeded.
+            if run_exc is not None:
+                outcome["backend_state"] = "failed"
+                code = getattr(run_exc, "returncode", None) or getattr(run_exc, "exit_code", None)
+                if code:
+                    outcome["exit_code"] = code
+                elif outcome.get("exit_code") == 0:
+                    outcome.pop("exit_code")
             update_receipt_metrics(
                 owned,
-                merge_metrics(fallback, metrics, {"attempts": self.attempt}),
+                outcome,
                 backend=self.identity["backend"],
                 function=function.name,
                 execution=execution,

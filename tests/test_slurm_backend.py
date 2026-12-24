@@ -473,7 +473,7 @@ def test_slurm_local_collect_status_tail_kill_and_errors(tmp_path, capsys):
     assert slurm.parse_squeue_rows("\nnot-piped\na|b|c\n") == []
     with mock.patch.object(slurm.subprocess, "run", return_value=_completed(returncode=1)):
         assert slurm.list_jobs() == []
-        assert slurm._query_squeue_state("1", host=None, ssh_opts=ssh_opts) is None
+        assert slurm._query_squeue_state("1", host=None, ssh_opts=ssh_opts) == "UNKNOWN"
         assert slurm._query_sacct_result("1", host=None, ssh_opts=ssh_opts) == ("UNKNOWN", 0)
     with mock.patch.object(
         slurm.subprocess, "run", return_value=_completed(stdout="FAILED|bad:0\n")

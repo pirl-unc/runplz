@@ -44,7 +44,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
@@ -63,7 +63,7 @@ from runplz.config import (
     apply_backend_config_overrides,
     resolve_backend_config,
 )
-from runplz.errors import classify_failure
+from runplz.errors import FinalizationError, classify_failure, on_completion
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 from runplz.metrics import (
     format_metrics_summary,
@@ -110,7 +110,6 @@ _TERMINAL_STATES = frozenset(
         "DEADLINE",
     }
 )
-_ACTIVE_SQUEUE_STATES = frozenset({"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED"})
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 _REMOTE_SIF_SCHEMES = ("docker://", "oci://", "oras://", "library://", "shub://")
 _SIF_LOCKS_GUARD = threading.Lock()
@@ -620,7 +619,7 @@ def _query_squeue_state(
         check=False,
     )
     if r.returncode != 0:
-        return None
+        return "UNKNOWN"
     line = (r.stdout or "").strip().splitlines()
     return line[0].strip().upper() if line and line[0].strip() else None
 
@@ -664,10 +663,9 @@ class SlurmAccountingResult:
 
 def _parse_sacct_exit_code(raw: str) -> int:
     text = (raw or "").strip()
-    if ":" not in text:
-        return 0
     try:
-        return int(text.split(":", 1)[0])
+        code, signal = map(int, text.split(":"))
+        return code or (128 + signal if signal else 0)
     except ValueError:
         return 1
 
@@ -690,7 +688,7 @@ def parse_sacct_output(stdout: str, *, job_id: Optional[str] = None) -> SlurmAcc
     # Legacy 2-column State|ExitCode format (e.g. older mocks or simplified output).
     if len(first_parts) < 3:
         state = first_parts[0].strip().split()[0].upper() if first_parts[0].strip() else "UNKNOWN"
-        exit_code = _parse_sacct_exit_code(first_parts[1]) if len(first_parts) > 1 else 0
+        exit_code = _parse_sacct_exit_code(first_parts[1]) if len(first_parts) > 1 else 1
         return SlurmAccountingResult(state=state, exit_code=exit_code)
 
     parent_row: Optional[list[str]] = None
@@ -708,6 +706,9 @@ def parse_sacct_output(stdout: str, *, job_id: Optional[str] = None) -> SlurmAcc
                 parent_row = parts
 
     if not all_rows:
+        return SlurmAccountingResult()
+    if parent_row is None and job_id is not None:
+        # A successful batch step or another job cannot confirm this job.
         return SlurmAccountingResult()
     if parent_row is None:
         # Prefer first non-step row if present, else first row.
@@ -784,12 +785,12 @@ def _query_sacct_accounting(
             ssh_opts=ssh_opts,
             check=False,
         )
-        if r.returncode != 0 or not (r.stdout or "").strip():
-            return SlurmAccountingResult()
-        result = parse_sacct_output(r.stdout, job_id=job_id)
-        if result.state not in _ACTIVE_SQUEUE_STATES or idx == attempts - 1:
-            return result
-        time.sleep(settle_delay_s)
+        if r.returncode == 0 and r.stdout:
+            result = parse_sacct_output(r.stdout, job_id=job_id)
+            if result.state in _TERMINAL_STATES:
+                return result
+        if idx + 1 < attempts:
+            time.sleep(settle_delay_s)
     return result
 
 
@@ -1028,7 +1029,7 @@ def run(
     )
     raw_job_id = (submit.stdout or "").strip().splitlines()
     if not raw_job_id or not raw_job_id[0].strip():
-        raise RuntimeError(f"sbatch returned empty job ID (stderr: {submit.stderr.strip()})")
+        raise FinalizationError(f"sbatch returned empty job ID (stderr: {submit.stderr.strip()})")
     slurm_job_id = raw_job_id[0].strip().split(";", 1)[0]
 
     out_path = (repo_root / outputs_dir).resolve()
@@ -1051,74 +1052,96 @@ def run(
         "remote_log_path": log_path,
         "metadata_only": metadata_only,
     }
-    _write_receipt(out_path, receipt)
-    monitor.event("queued")
+    # Once sbatch accepted the job, only a confirmed compute failure can
+    # justify another submission. Preserve the job ID through every local error.
+    try:
+        _write_receipt(out_path, receipt)
+        monitor.event("queued")
+        if effective_detach:
+            print(
+                f"[runplz slurm] submitted job {slurm_job_id} ({run_id}); "
+                f"track with runplz status {outputs_dir} and collect with "
+                f"runplz collect {outputs_dir}."
+            )
+            return receipt
 
-    if effective_detach:
-        print(
-            f"[runplz slurm] submitted job {slurm_job_id} ({run_id}); "
-            f"track with `runplz status {outputs_dir}` and collect with "
-            f"`runplz collect {outputs_dir}`."
+        acct = _wait_for_job(
+            slurm_job_id, log_path, effective_host, ssh_opts, config.poll_interval_s
         )
-        return receipt
+    except Exception as exc:
+        raise FinalizationError(
+            f"Cannot confirm Slurm job {slurm_job_id}. Check its status before retrying. {exc}"
+        ) from exc
 
+    def collect_result(_error):
+        receipt.update(slurm_state=acct.state, exit_code=acct.exit_code, metrics=acct.to_metrics())
+        _write_receipt(out_path, receipt)
+        try:
+            _sync_outputs_back(
+                remote_out,
+                out_path,
+                host=effective_host,
+                ssh_opts=ssh_opts,
+                metadata_only=metadata_only,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Slurm job {slurm_job_id} output sync failed. Retry with runplz collect "
+                f"--outputs-dir {shlex.quote(str(out_path))}. {exc}"
+            ) from exc
+        receipt["metrics"] = merge_metrics(read_run_metrics(out_path), acct.to_metrics())
+        _write_receipt(out_path, receipt)
+
+    with on_completion(collect_result):
+        if acct.state != "COMPLETED" or acct.exit_code != 0:
+            raise classify_failure(
+                f"Slurm job {slurm_job_id} ({run_id}) ended with state={acct.state} "
+                f"exit_code={acct.exit_code}.",
+                exit_code=acct.exit_code,
+                backend="slurm",
+                backend_state=acct.state,
+            )
+    return None
+
+
+def _wait_for_job(slurm_job_id, log_path, host, ssh_opts, poll_interval_s) -> SlurmAccountingResult:
+    """Require terminal evidence, allowing accounting to lag the queue."""
     offset = 0
     observed_running = False
     while True:
         chunk, offset = _read_cluster_log_chunk(
-            log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts
+            log_path, offset=offset, host=host, ssh_opts=ssh_opts
         )
         if chunk:
             sys.stdout.write(chunk)
             sys.stdout.flush()
-        state = _query_squeue_state(slurm_job_id, host=effective_host, ssh_opts=ssh_opts)
+        state = _query_squeue_state(slurm_job_id, host=host, ssh_opts=ssh_opts)
         if state == "RUNNING" and not observed_running:
             monitor.event("running", allocated=True)
             observed_running = True
-        if state is None or state in _TERMINAL_STATES:
+        if state in (None, "UNKNOWN") or state in _TERMINAL_STATES:
             break
-        time.sleep(config.poll_interval_s)
+        time.sleep(poll_interval_s)
 
     monitor.event("publishing", teardown="released" if state in _TERMINAL_STATES else "unknown")
     # Final log flush after job leaves the queue.
-    chunk, offset = _read_cluster_log_chunk(
-        log_path, offset=offset, host=effective_host, ssh_opts=ssh_opts
-    )
+    chunk, offset = _read_cluster_log_chunk(log_path, offset=offset, host=host, ssh_opts=ssh_opts)
     if chunk:
         sys.stdout.write(chunk)
         sys.stdout.flush()
 
     acct = _query_sacct_accounting(
         slurm_job_id,
-        host=effective_host,
+        host=host,
         ssh_opts=ssh_opts,
-        settle_delay_s=min(0.5, float(config.poll_interval_s)),
+        settle_delay_s=min(0.5, float(poll_interval_s)),
     )
-    final_state, exit_code = acct.state, acct.exit_code
-    _sync_outputs_back(
-        remote_out,
-        out_path,
-        host=effective_host,
-        ssh_opts=ssh_opts,
-        metadata_only=metadata_only,
-    )
-    bootstrap_metrics = read_run_metrics(out_path)
-    merged_metrics = merge_metrics(bootstrap_metrics, acct.to_metrics())
-    receipt["slurm_state"] = final_state
-    receipt["exit_code"] = exit_code
-    receipt["metrics"] = merged_metrics
-    # Re-persist receipt with finalized sacct + bootstrap telemetry on both success and failure.
-    _write_receipt(out_path, receipt)
-
-    if final_state not in ("COMPLETED", "UNKNOWN") or exit_code != 0:
-        raise classify_failure(
-            f"Slurm job {slurm_job_id} ({run_id}) ended with state={final_state} "
-            f"exit_code={exit_code}.",
-            exit_code=exit_code,
-            backend="slurm",
-            backend_state=final_state,
-        )
-    return None
+    if state in _TERMINAL_STATES and state != "COMPLETED":
+        if acct.state not in _TERMINAL_STATES or acct.state == "COMPLETED":
+            return replace(acct, state=state, exit_code=acct.exit_code or 1)
+    if acct.state not in _TERMINAL_STATES:
+        raise RuntimeError(f"squeue={state or 'empty'}, sacct={acct.state}")
+    return acct
 
 
 def parse_squeue_rows(
@@ -1175,9 +1198,11 @@ def _probe_status(receipt: dict) -> tuple[BackendStatus, Optional[SlurmAccountin
     host = receipt.get("host")
     ssh_opts = SshOptions(identity_file=receipt.get("ssh_key_path"), port=receipt.get("port"))
     qstate = _query_squeue_state(job_id, host=host, ssh_opts=ssh_opts)
-    if qstate is not None:
+    if qstate is not None and qstate != "UNKNOWN":
         return BackendStatus(qstate), None
     acct = _query_sacct_accounting(job_id, host=host, ssh_opts=ssh_opts)
+    if acct.state == "UNKNOWN":
+        return BackendStatus("UNKNOWN"), None
     return BackendStatus(acct.state, acct.exit_code), acct
 
 

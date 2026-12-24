@@ -48,11 +48,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 
 from runplz import monitor
 from runplz.backends.listing import JobRecord
 from runplz.config import resolve_backend_config
+from runplz.errors import FinalizationError, classify_failure
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
 _ENTRYPOINT_TEMPLATE = '''\
@@ -131,9 +133,9 @@ secrets = (
     secrets=secrets,
 )
 def runner():
+    out = _CONTAINER_ENV["RUNPLZ_OUT"]
+    os.makedirs(out, exist_ok=True)
     if _DETACHED_RECEIPT:
-        out = _CONTAINER_ENV["RUNPLZ_OUT"]
-        os.makedirs(out, exist_ok=True)
         code = None
         try:
             code = subprocess.run(["python", "-m", "runplz._bootstrap"]).returncode
@@ -152,7 +154,6 @@ def runner():
                     raise
                 print("[runner] volume commit also failed", file=sys.stderr)
         return code
-    os.makedirs("/out", exist_ok=True)
     subprocess.run(
         ["python", "-m", "runplz._bootstrap"],
         check=True,
@@ -437,7 +438,12 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             host_out, app.name, function.name, modal_out_volume_name
         )
         run_id = receipt["run_id"]
-        container_env["RUNPLZ_OUT"] = "/out" + receipt["remote_path"]
+    elif modal_out_volume_name is not None:
+        run_id = uuid.uuid4().hex
+    if run_id:
+        # Named volumes outlive an invocation. The worker and the downloader
+        # must agree on exactly one attempt's subtree.
+        container_env["RUNPLZ_OUT"] = f"/out/runplz/{run_id}"
         container_env["RUNPLZ_RUN_ID"] = run_id
 
     blob_path = ""
@@ -495,8 +501,6 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
                     flush=True,
                 )
             elif exc.returncode in (137, 124):
-                from runplz.errors import classify_failure
-
                 raise classify_failure(
                     f"Modal run for {function.name!r} exited with code {exc.returncode}.",
                     exit_code=exc.returncode,
@@ -526,12 +530,15 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
                 flush=True,
             )
             return receipt
-        if out_on_volume:
+        try:
             if modal_out_volume_name is not None:
-                _download_volume(modal_out_volume_name, host_out)
-        else:
-            _check_output_blob_size(blob_path)
-            _extract_tar(blob_path, host_out)
+                remote = container_env["RUNPLZ_OUT"].removeprefix("/out")
+                _download_volume(modal_out_volume_name, host_out, remote)
+            elif not out_on_volume:
+                _check_output_blob_size(blob_path)
+                _extract_tar(blob_path, host_out)
+        except Exception as exc:
+            raise FinalizationError(f"Modal job completed but collection failed: {exc}") from exc
     finally:
         for path in (entry_file.name, blob_path):
             if path:
@@ -607,28 +614,37 @@ def _prepare_modal_volumes(volumes: dict, *, fn_name: str):
     return modal_mounts, staged_or_published, modal_out_volume_name, out_on_volume
 
 
-def _download_volume(volume_name: str, host_out) -> None:
-    """Copy a volume's contents into the local outputs directory.
-
-    Shells to `modal volume get` for the same reason the rest of this backend
-    shells to `modal run`: it keeps the core dependency-free and matches the
-    CLI the user already authenticated. Modal commits the volume when the
-    function exits, so by here the contents are final.
-    """
-    os.makedirs(host_out, exist_ok=True)
-    print(f"+ modal volume get {volume_name} / -> {host_out}", flush=True)
-    r = subprocess.run(
-        [*_modal_cli_prefix(), "volume", "get", "--force", volume_name, "/", str(host_out)],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"`modal volume get {volume_name}` failed (rc={r.returncode}): "
-            f"{(r.stderr or '').strip()[:300]}\n"
-            f"The run itself succeeded and the outputs are still in the volume — "
-            f"fetch them with `modal volume get {volume_name} / {host_out}`."
+def _download_volume(volume_name: str, host_out, remote: str) -> None:
+    """Fetch one attempt. Modal CLI versions differ in their directory layout."""
+    root = Path(host_out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    print(f"+ modal volume get {volume_name} {remote} -> {root}", flush=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".modal-") as tmp:
+        result = subprocess.run(
+            [*_modal_cli_prefix(), "volume", "get", "--force", volume_name, remote, tmp],
+            capture_output=True,
+            text=True,
         )
+        if result.returncode:
+            fetch = shlex.join(["modal", "volume", "get", volume_name, remote, str(root)])
+            raise RuntimeError(
+                f"Modal download failed (rc={result.returncode}): "
+                f"{(result.stderr or '').strip()[:300]}. "
+                f"Outputs are still in the volume. Fetch them with {fetch}."
+            )
+        # CLI versions may include the remote directory name under an
+        # existing destination. Never infer the layout from prior local runs.
+        stage = Path(tmp)
+        for candidate in (stage / remote.lstrip("/"), stage / Path(remote).name, stage):
+            if candidate.is_dir():
+                break
+        for source in candidate.rglob("*"):
+            if source.is_file():
+                target = root / source.relative_to(candidate)
+                if target.resolve() != target:
+                    raise ValueError(f"Refusing symlink destination: {target}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.replace(target)
 
 
 # Modal function return values are capped at ~256 MB. We return outputs as
