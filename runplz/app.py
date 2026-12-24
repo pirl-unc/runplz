@@ -815,12 +815,12 @@ class Function:
                         raise ValueError(
                             "Retry output directory changed during the previous attempt."
                         )
-                    archived = retry_output.with_name(
-                        f"{retry_output.name}.attempt-{attempt - 1}-{uuid.uuid4().hex}"
-                    )
-                    retry_output.rename(archived)
                     if invocation.pool:
-                        invocation.pool.record_archive(retry_output, archived)
+                        invocation.pool.archive_attempt(retry_output, attempt - 1)
+                    else:
+                        from runplz.storage.runtime import archive_attempt_output
+
+                        archive_attempt_output(retry_output, attempt - 1)
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)

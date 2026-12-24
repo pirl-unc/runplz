@@ -126,19 +126,24 @@ An accessible empty directory is a valid zero-file transfer.
 `runplz.storage.https.InputCache` binds a single input to its resolved
 local path or named storage configuration. Rotating credentials preserves
 the key. Changing a mount mapping, endpoint or relative path's working
-directory can select a different entry. **Refill single-input caches once
-online after upgrading to 5.25.2** before depending on offline reuse.
-Earlier entries cannot prove that their ranges came from one version.
+directory can select a different entry.
 
-In 5.25.3, fetch S3, R2 and B2 inputs without pinned digests online once
-before using them offline. Older cache entries could contain mixed ranges.
-After upgrading to 5.25.6, refill GCS inputs without pinned digests
-online once as well. Older entries could combine different generations.
-In 5.25.9, refresh HTTP, HTTPS, S3, R2, B2 and GCS inputs without pinned
-digests online before offline use. Runplz checks the total size declared by
-each range against the original metadata and later responses. The S3
-version ID `null` can change in place. An unbudgeted fetch reads it in one
-stream and never resumes a partial from that version.
+**Before going offline**, refill affected cache entries once online.
+An upgrade can skip older entries whose origin or byte ranges cannot be
+verified. Apply every row that matches your previous
+version.
+
+| Upgrading from | Inputs to refresh |
+|---|---|
+| Before 5.25.2 | All single-input entries |
+| Before 5.25.8 | S3, R2 and B2 references configured through the environment |
+| Before 5.25.9 | HTTP, HTTPS, S3, R2, B2 and GCS references without a pinned digest |
+
+Runplz checks the total size declared by each range against the original
+metadata and later responses. The S3 version ID `null` can change in place.
+An unbudgeted fetch reads it in one stream and never resumes a partial
+from that version.
+
 A partial download resumes only when its version, total size, byte count
 and SHA-256 of the saved prefix match the checkpoint. Older partials
 without this checksum restart. Each range must match the selected version and
@@ -146,6 +151,12 @@ cover the requested bytes for a known-length file. An HTTPS response with
 no declared length streams directly into the cache staging area on a
 fresh, unbudgeted fetch. To detect changes beyond the guarantees of a
 server's validators, supply a SHA-256 digest.
+
+With `https_profile(..., allow_full_fallback=True)`, a fresh unbudgeted
+cache fill or copy uses a single streaming GET. A verified partial still
+resumes by range. If the server stops serving ranges, Runplz discards the
+prefix and streams the whole object once. The transfer count includes any
+ranges downloaded during that attempt. The default remains strict.
 
 `max_bytes_this_attempt` limits a single-reference fetch. When a server
 ignores a range request, a budgeted HTTPS fetch refuses full fallback even
