@@ -209,6 +209,10 @@ def _raise_for_http_status(status: int, url: str) -> None:
     raise StorageIntegrityError(f"Unexpected HTTP {status} response for {safe}.")
 
 
+class _RangeIgnored(StorageUnsupportedError):
+    """A server returned a full object to a strict range request."""
+
+
 class HttpsStorageProvider(StorageProvider):
     """Read-only HTTPS/HTTP storage provider with strict bounded-range validation."""
 
@@ -246,6 +250,9 @@ class HttpsStorageProvider(StorageProvider):
 
     def _opts(self, profile: Optional[StorageProfile]) -> dict[str, str]:
         return dict(profile.options) if profile is not None else {}
+
+    def _prefer_stream(self, profile: Optional[StorageProfile]) -> bool:
+        return self._opts(profile).get("allow_full_fallback") == "true"
 
     def _validate_url(self, ref: StorageRef, profile: Optional[StorageProfile]) -> str:
         opts = self._opts(profile)
@@ -384,11 +391,8 @@ class HttpsStorageProvider(StorageProvider):
         if length == 0:
             return io.BytesIO(b"")
 
-        opts = self._opts(profile)
         fallback_ok = (
-            allow_full_fallback
-            if allow_full_fallback is not None
-            else (opts.get("allow_full_fallback") == "true")
+            self._prefer_stream(profile) if allow_full_fallback is None else allow_full_fallback
         )
         headers: dict[str, str] = {}
         ranged = offset > 0 or length is not None
@@ -416,17 +420,24 @@ class HttpsStorageProvider(StorageProvider):
 
             if ranged and resp.status == 200:
                 if not fallback_ok:
-                    raise StorageUnsupportedError(
+                    raise _RangeIgnored(
                         f"Server ignored Range request and returned 200 OK for "
                         f"{redact_uri(final_url)} (aborted with 0 bytes consumed; pass "
                         "allow_full_fallback=True to explicitly authorize full download)."
                     )
-                # Explicit full fallback: still enforce max_bytes if set
-                full = self._read_bounded(
-                    resp, expected_len=None, max_bytes=max_bytes, url=final_url
-                )
-                sliced = full[offset:] if length is None else full[offset : offset + length]
-                return io.BytesIO(sliced)
+                # An explicit slice may skip a large prefix. Retain only the requested bytes.
+                total = self._whole_size(resp)
+                end = offset + length if length is not None else None
+                data = bytearray()
+                pos = 0
+                for chunk in self._body_chunks(
+                    resp, expected_len=total, max_bytes=max_bytes, url=final_url
+                ):
+                    start = max(0, offset - pos)
+                    stop = len(chunk) if end is None else max(0, end - pos)
+                    data.extend(chunk[start:stop])
+                    pos += len(chunk)
+                return RangeReader(bytes(data), pos)
 
             if ranged:
                 if resp.status != 206:
@@ -456,12 +467,22 @@ class HttpsStorageProvider(StorageProvider):
 
             if resp.status != 200:
                 _raise_for_http_status(resp.status, final_url)
-            raw_cl = resp.header("Content-Length")
-            expected_cl = int(raw_cl) if raw_cl is not None and raw_cl.isdigit() else None
+            expected_cl = self._whole_size(resp)
             data = self._read_bounded(
                 resp, expected_len=expected_cl, max_bytes=max_bytes, url=final_url
             )
             return io.BytesIO(data)
+
+    @staticmethod
+    def _whole_size(resp: HttpStreamResponse) -> Optional[int]:
+        if resp.header("Content-Range") is not None:
+            raise StorageIntegrityError("Unexpected Content-Range on a full HTTP response.")
+        raw = resp.header("Content-Length")
+        if raw is None:
+            return None
+        if not raw.isascii() or not raw.isdecimal():
+            raise StorageIntegrityError("Invalid HTTP Content-Length.")
+        return int(raw)
 
     def _read_bounded(
         self,
@@ -525,8 +546,7 @@ class HttpsStorageProvider(StorageProvider):
         with self._response("GET", ref, profile) as (resp, final_url):
             if resp.status != 200:
                 _raise_for_http_status(resp.status, final_url)
-            raw = resp.header("Content-Length")
-            length = int(raw) if raw is not None and raw.isdigit() else None
+            length = self._whole_size(resp)
             chunks = self._body_chunks(resp, expected_len=length, max_bytes=None, url=final_url)
             staged, digest = write_stream_atomic(
                 chunks,
@@ -980,15 +1000,32 @@ class InputCache:
         source = replace(ref, version=ref.version or info.version, digest=ref.digest or info.digest)
         version = pinned_version(source.version)
         resumed = entry.resume_offset(version, info.size)
-        # A single streaming request also avoids stitching together ranges
-        # when the provider cannot bind reads to an immutable version.
-        if budget is None and (not version or (info.size is None and not resumed)):
-            transfer = provider.materialize(source, entry.part, overwrite=True, profile=profile)
-            digest = transfer.digest or compute_sha256_file(entry.part)
-        else:
-            self._download_ranges(entry, source, provider, profile, info.size, resumed, budget)
+        # A whole-file fallback belongs to the transfer, never to each chunk.
+        stream = provider._prefer_stream(profile)
+        use_ranges = (
+            budget is not None
+            or resumed > 0
+            or (version is not None and info.size is not None and not stream)
+        )
+        discarded = 0
+        if use_ranges:
+            try:
+                self._download_ranges(entry, source, provider, profile, info.size, resumed, budget)
+            except _RangeIgnored:
+                if budget is not None or not stream:
+                    raise
+                # The server stopped supporting range reads during resume.
+                discarded = entry.part.stat().st_size - resumed
+                entry.discard_partial()
+                resumed = 0
+                use_ranges = False
+
+        if use_ranges:
             digest = compute_sha256_file(entry.part)
             verify_digest_value("sha256:" + entry.hasher.hexdigest(), digest, label="cache staging")
+        else:
+            transfer = provider.materialize(source, entry.part, overwrite=True, profile=profile)
+            digest = transfer.digest or compute_sha256_file(entry.part)
         size = entry.part.stat().st_size
         if info.size is not None and size != info.size:
             raise StorageIntegrityError(f"Wrong size for {redact_uri(ref.uri)}.")
@@ -1000,7 +1037,7 @@ class InputCache:
             digest=digest,
             size=size,
             from_cache=False,
-            bytes_transferred=size - resumed,
+            bytes_transferred=discarded + size - resumed,
             resumed_from_bytes=resumed,
             source_uri=redact_uri(ref.uri),
         )
@@ -1029,14 +1066,14 @@ class InputCache:
                     step = min(step, remaining)
                 if offset and not version and not source.digest:
                     raise StorageUnsupportedError("Multiple ranges need a version or digest.")
-                if budget is not None and isinstance(provider, HttpsStorageProvider):
+                if isinstance(provider, HttpsStorageProvider):
                     reader = provider.open_read(
                         source,
                         offset=offset,
                         length=step,
                         profile=profile,
                         allow_full_fallback=False,
-                        max_bytes=step,
+                        max_bytes=step if budget is not None else None,
                     )
                 else:
                     reader = provider.open_read(source, offset=offset, length=step, profile=profile)

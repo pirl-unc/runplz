@@ -1094,7 +1094,7 @@ flags. Use offline reproductions, real local files and injected transports.
 - [x] 5.25.9 — #422, #423. Share the immutable-version rule and compare
   ranged responses with the expected whole size before any commit.
   Check resumed and fresh downloads and copies. Avoid reusing unsafe hits.
-- [ ] 5.25.10 — #429. Allow a single streaming full download if a server
+- [x] 5.25.10 — #429. Allow a single streaming full download if a server
   ignores Range and fallback is enabled. Bound memory, preserve byte
   budgets and verify version, size and digest before publishing.
 
@@ -1122,3 +1122,11 @@ The 12 new tests reproduced the mixed S3 null version, contradictory
 totals on a second range and resume, and replacement of a local file.
 All 150 targeted cases passed. The shared reader keeps the declared total
 for cache and copy verification without changing the provider signature.
+
+### 5.25.10 review
+
+Eight of the first 11 cases reproduced repeated transfers or unsafe
+fallback behavior. The final 16 cases pass in a 397-test selection.
+For 8,388,609 bytes, cache GETs fell from nine to one and copy GETs from
+two to one. Tests include loss of range support partway through resume,
+truncation, changed versions, excess content and a digest mismatch.

@@ -701,7 +701,11 @@ class StorageRef:
             staged = Path(directory) / "payload"
             # Without an identity, even two well-formed ranges may be from
             # different objects. Materialize the response in a single stream.
-            if size is None or (not source.digest and not pinned_version(source.version)):
+            if (
+                size is None
+                or src_prov._prefer_stream(src_prof)
+                or (not source.digest and not pinned_version(source.version))
+            ):
                 result = src_prov.materialize(source, staged, profile=src_prof)
                 if size is not None and staged.stat().st_size != size:
                     raise StorageIntegrityError(f"Wrong size for {redact_uri(source.uri)}.")
@@ -864,6 +868,10 @@ class StorageProvider(ABC):
 
     name: str
     schemes: tuple[str, ...]
+
+    def _prefer_stream(self, profile: Optional[StorageProfile]) -> bool:
+        """Whether a fresh whole-file transfer should avoid issuing multiple ranges."""
+        return False
 
     def _location_identity(
         self, ref: StorageRef, profile: Optional[StorageProfile]
