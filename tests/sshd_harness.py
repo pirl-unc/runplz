@@ -10,11 +10,15 @@ known_hosts, config, pid, log. Nothing touches ~/.ssh, and the daemon binds to
 127.0.0.1 on an ephemeral port so it is not reachable off the machine.
 """
 
+import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import time
+import uuid
+import warnings
 from pathlib import Path
 
 SSHD_CANDIDATES = ("/usr/sbin/sshd", "/usr/local/sbin/sshd", "sshd")
@@ -40,6 +44,7 @@ def _keygen(path: Path) -> None:
         ["ssh-keygen", "-q", "-t", "ed25519", "-f", str(path), "-N", ""],
         check=True,
         capture_output=True,
+        timeout=15,
     )
 
 
@@ -102,21 +107,24 @@ class LocalSshd:
         self._await_ready()
         return self
 
-    def _await_ready(self, attempts: int = 40) -> None:
+    def _await_ready(self, attempts: int = 40, *, deadline=None) -> None:
         for _ in range(attempts):
-            if self.probe():
+            remaining = 20 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("SSH readiness timed out")
+            if self.probe(timeout=min(20, remaining)):
                 return
             time.sleep(0.25)
         log_path = self.root / "sshd.log"
         log = log_path.read_text() if log_path.exists() else "(no log)"
         raise RuntimeError(f"sshd on port {self.port} never became reachable:\n{log}")
 
-    def probe(self) -> bool:
+    def probe(self, timeout=20) -> bool:
         try:
             proc = subprocess.run(
                 ["ssh", *self.ssh_args(), self.target, "true"],
                 capture_output=True,
-                timeout=20,
+                timeout=timeout,
             )
         except Exception:
             return False
@@ -202,38 +210,63 @@ CMD ["sleep", "infinity"]
 """
 
 
+def docker_command(*args, timeout):
+    """Keep a stuck Docker credential helper inside the command's deadline."""
+    step = f"docker {args[0]}"
+    if timeout <= 0:
+        raise RuntimeError(f"{step} timed out before startup")
+    proc = subprocess.Popen(
+        ["docker", *args],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # The helper may keep the pipes open after the CLI exits.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate(timeout=5)
+        raise RuntimeError(f"{step} timed out after {timeout:.1f}s") from exc
+    if proc.returncode:
+        raise RuntimeError(f"{step} failed ({proc.returncode}): {err.strip()[-1000:]}")
+    return out.strip()
+
+
 def docker_available() -> bool:
     if shutil.which("docker") is None:
         return False
     try:
-        return subprocess.run(["docker", "info"], capture_output=True, timeout=30).returncode == 0
-    except Exception:
+        docker_command("info", timeout=15)
+        return True
+    except (OSError, RuntimeError):
         return False
 
 
 class DockerSshd:
     """A Debian container running sshd, addressed like LocalSshd."""
 
+    STARTUP_SECONDS = 180
+    _SSHD_PID = "/run/sshd.pid"
+
     def __init__(self, root: Path):
         self.root = root
         self.identity = root / "id"
         self.known_hosts = root / "known_hosts"
-        self._image = None
-        self._container = None
+        self._name = "runplz-sshd-" + uuid.uuid4().hex
+        self._started = False
         self.host = "127.0.0.1"
         self.port = None
-        self.target = "root@127.0.0.1"
+        self.target = f"root@{self.host}"
 
     def start(self) -> "DockerSshd":
-        from testcontainers.core.container import DockerContainer
-        from testcontainers.core.image import DockerImage
-
-        if self._container is None:
-            # Guarded like LocalSshd.start: `ssh-keygen -f <existing>` prompts
-            # before overwriting, and with no tty that is a non-zero exit — so
-            # an unguarded keygen turns the second start() into a hard failure.
-            # Only reachable now that fault tests restore the daemon by calling
-            # start() again.
+        deadline = time.monotonic() + self.STARTUP_SECONDS
+        if not self._started:
             if not self.identity.exists():
                 _keygen(self.identity)
             context = self.root / "ctx"
@@ -241,31 +274,34 @@ class DockerSshd:
             (context / "Dockerfile").write_text(DOCKERFILE)
             (context / "authorized_keys").write_bytes((self.root / "id.pub").read_bytes())
             self.identity.chmod(0o600)
-
-            self._image = DockerImage(path=str(context), tag="runplz-e2e-sshd:test").build()
-            self._container = DockerContainer(str(self._image)).with_exposed_ports(22).start()
-            self.host = self._container.get_container_host_ip()
-            self.port = int(self._container.get_exposed_port(22))
-            # The container's only account is root. `SshOptions` cannot express
-            # a user, so it has to ride in the target -- and the harness probe
-            # must use the same address, or it will report a healthy box that
-            # the code under test cannot reach.
-            self.target = f"root@{self.host}"
-        # Idempotent like LocalSshd.start: a fault test kills the daemon and
-        # calls start() to restore it, and must get the same endpoint back.
-        self._start_sshd()
-        self._await_ready()
+            docker_command(
+                "build", "-t", self._name, str(context), timeout=deadline - time.monotonic()
+            )
+            docker_command(
+                "run",
+                "--detach",
+                "--rm",
+                "--name",
+                self._name,
+                "--publish",
+                "127.0.0.1::22",
+                self._name,
+                timeout=deadline - time.monotonic(),
+            )
+            endpoint = docker_command(
+                "port", self._name, "22/tcp", timeout=deadline - time.monotonic()
+            )
+            self.port = int(endpoint.rsplit(":", 1)[1])
+            self._started = True
+        # Fault tests restart the daemon on the same published port.
+        self._sh(
+            f"/usr/sbin/sshd -e -o PidFile={self._SSHD_PID}", timeout=deadline - time.monotonic()
+        )
+        self._await_ready(deadline=deadline)
         return self
 
-    _SSHD_PID = "/run/sshd.pid"
-
-    def _sh(self, script: str):
-        """Run a shell snippet inside the container."""
-        return self._container.exec(["sh", "-c", script])
-
-    def _start_sshd(self) -> None:
-        # No -D: sshd daemonizes, so this exec returns once it is listening.
-        self._sh(f"/usr/sbin/sshd -e -o PidFile={self._SSHD_PID}")
+    def _sh(self, script: str, *, timeout=15):
+        return docker_command("exec", self._name, "sh", "-c", script, timeout=timeout)
 
     def refuse_connections(self) -> None:
         """Stop accepting connections while keeping the endpoint addressable.
@@ -290,30 +326,16 @@ class DockerSshd:
     _await_ready = LocalSshd._await_ready
     probe = LocalSshd.probe
     ssh_options = LocalSshd.ssh_options
-
-    def ssh_args(self) -> list:
-        return [
-            "-i",
-            str(self.identity),
-            "-p",
-            str(self.port),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "IdentitiesOnly=yes",
-        ]
+    ssh_args = LocalSshd.ssh_args
 
     def stop(self) -> None:
-        for resource in (self._container, self._image):
+        # A timed out run may have started the container before returning its ID.
+        for args in (("rm", "-f", self._name), ("image", "rm", self._name)):
             try:
-                if resource is not None:
-                    resource.stop()
-            except Exception:
+                docker_command(*args, timeout=10)
+            except (OSError, RuntimeError):
                 pass
+        self._started = False
 
 
 MODES = ("auto", "local", "docker")
@@ -341,10 +363,32 @@ def select_backend(root: Path, mode: str = "auto"):
         if not docker_available():
             return None, "--e2e-remote=docker but no Docker daemon is reachable"
         return DockerSshd(root), None
-    if platform.system() != "Linux" and docker_available():
+    local = find_sshd()
+    if (not local or platform.system() != "Linux") and docker_available():
         return DockerSshd(root), None
-    if find_sshd():
+    if local:
         return LocalSshd(root), None
-    if docker_available():
-        return DockerSshd(root), None
     return None, "neither an sshd binary nor a Docker daemon is available"
+
+
+def start_backend(root: Path, mode: str):
+    """Clean partial starts and fall back only when the caller requested auto."""
+    server, reason = select_backend(root, mode)
+    if server is None:
+        raise RuntimeError(reason)
+    try:
+        server.start()
+    except Exception as exc:
+        server.stop()
+        if mode != "auto" or not isinstance(server, DockerSshd) or not find_sshd():
+            raise
+        warnings.warn(
+            f"Docker SSH setup failed ({exc}). Using local sshd.", RuntimeWarning, stacklevel=2
+        )
+        server = LocalSshd(root)
+        try:
+            server.start()
+        except Exception:
+            server.stop()
+            raise
+    return server

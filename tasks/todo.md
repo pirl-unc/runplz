@@ -1017,10 +1017,18 @@ checkpoint identity. Release checks are tracked on the PR.
 
 ### 5.25.5 — SSH integration setup
 
-- [ ] #405. Give Docker setup and teardown bounded subprocesses with step
+- [x] #405. Give Docker setup and teardown bounded subprocesses with step
   diagnostics and unique resources. Keep explicit Docker strict. Permit
   a visible localhost fallback in auto mode. Simulate a stalled helper
   offline and keep CI exercising both real SSH backends.
+
+#### Review
+
+The twelve harness and script tests pass. A fixture starts a blocking
+helper under a mock Docker executable with a 200 ms deadline. Separate
+tests cover cleanup after a partial start and auto versus explicit mode.
+Docker uses a unique local image and a loopback-only port per session.
+The Linux container job exercises the real CLI on CI.
 
 ### 5.25.6 — Transfer integrity and publication identity
 
