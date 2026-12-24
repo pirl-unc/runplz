@@ -38,11 +38,12 @@ import time
 import uuid
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
 
-from runplz import accelerators, monitor, performance
+from runplz import _outputs, accelerators, monitor, performance
 from runplz.backends import registry
 from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
@@ -821,6 +822,7 @@ class Function:
                         from runplz.storage.runtime import archive_attempt_output
 
                         archive_attempt_output(retry_output, attempt - 1)
+                    retry_output.mkdir()
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
@@ -989,6 +991,8 @@ class Function:
         state = _SpawnState()
         invocation = monitor.Invocation(self)
         state.invocation = invocation
+        if not invocation.dry_run:
+            spawn_out_rel, spawn_out_abs = _outputs.fresh_child(spawn_out_rel, spawn_out_abs)
 
         def _run_spawn() -> Any:
             from runplz.metrics import read_receipt_metrics
@@ -1175,6 +1179,8 @@ class Function:
             from runplz.metrics import read_receipt_metrics
 
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
+            if not invocations[idx].dry_run:
+                shard_out_rel, shard_out_abs = _outputs.fresh_child(shard_out_rel, shard_out_abs)
             shard_policy = policy
             if policy.checkpoint_uri is not None:
                 from runplz.storage.types import StorageRef
@@ -1658,14 +1664,6 @@ class App:
         _attempt: int = 1,
         _invocation: Optional[monitor.Invocation] = None,
     ):
-        from runplz.metrics import (
-            clear_run_metrics,
-            merge_metrics,
-            read_run_metrics,
-            update_receipt_metrics,
-        )
-        from runplz.storage.runtime import clear_rpc_result, read_rpc_result
-
         module, repo_root, function = self._validate_dispatch_target(function)
         call_kwargs = (
             dict(backend_kwargs_override)
@@ -1715,6 +1713,48 @@ class App:
             function = function.with_options(
                 env={**function.env, "RUNPLZ_PERFORMANCE_ID": invocation.identity["invocation_id"]}
             )
+        ownership = (
+            nullcontext(resolved_out)
+            if dry_run or detached or invocation.pool
+            else _outputs.attached_output(resolved_out)
+        )
+        with ownership as owned:
+            if owned != resolved_out:
+                call_kwargs["outputs_dir"] = str(owned)
+            return self._run_attempt(
+                module,
+                function,
+                args,
+                kwargs,
+                call_kwargs,
+                owned,
+                invocation,
+                _attempt,
+                detached,
+                dry_run,
+            )
+
+    def _run_attempt(
+        self,
+        module,
+        function,
+        args,
+        kwargs,
+        call_kwargs,
+        resolved_out,
+        invocation,
+        _attempt,
+        detached,
+        dry_run,
+    ):
+        from runplz.metrics import (
+            clear_run_metrics,
+            merge_metrics,
+            read_run_metrics,
+            update_receipt_metrics,
+        )
+        from runplz.storage.runtime import clear_rpc_result, read_rpc_result
+
         if not detached and not dry_run:
             clear_rpc_result(resolved_out)
             clear_run_metrics(resolved_out)

@@ -85,6 +85,16 @@ A restore error stops the attempt before user code or upload can run.
 Sync rejects names that would change in storage, including trailing
 whitespace and backslashes. Colab respects the configured Drive mount.
 
+Each attached call owns its output while running and collecting its result.
+Overlapping `remote()` calls use a fresh `concurrent-*` child when the root
+is busy. The launcher prints that path. For `map`, `starmap` and `spawn`,
+a previously used subdirectory gets a fresh sibling with a unique suffix.
+Read `outputs_dir` on the shard or future for its actual location.
+
+With local Docker and `outputs=`, each attempt publishes from a fresh
+`/out` mount. Its files then move to the requested collection directory,
+preserving unrelated files already there. Mount input volumes elsewhere.
+
 Use a dedicated subdirectory for each spawned or mapped job. A retry
 keeps the failed directory beside it with an `.attempt-N-<id>` suffix.
 Allow disk space for those attempts. Dot paths and symlink aliases are
