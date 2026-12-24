@@ -73,6 +73,12 @@ Every remote run exports its unique `RUNPLZ_RUN_ID` in the environment, inherite
 
 Over 1,950 offline tests run across Python 3.10 / 3.11 / 3.12 with a 95% coverage floor and a billed-CLI guard (`tests/conftest.py`) that blocks unmocked calls to `brev`, `gcloud`, `aws`, `ssh`, `rsync`, `modal`, `colab`, and `wrangler`. Tiers include unit tests, stub-CLI cloud lifecycle tests (`test_e2e_fake_cloud.py`), real loopback/Docker `sshd` tests (`test_e2e_localhost.py`), and botocore EC2 shape catalogue verification (`test_cloud_catalogue.py`).
 
+The SSH test harness uses the Docker CLI for its optional Linux endpoint.
+Docker setup has a 180-second deadline covering the image build, container
+startup and SSH readiness. The port binds to loopback. Auto mode warns and
+tries a local sshd after Docker startup failure. Explicit
+`--e2e-remote=docker` fails the test if Docker cannot start the endpoint.
+
 ## Upgrading from 4.x to 5.0
 
 `v5.0.0` trims accumulated API surface and removes overdue 3.x deprecation shims:

@@ -461,26 +461,13 @@ def sshd_server(request, tmp_path_factory):
     loudly if it cannot start; CI cannot go green after silently testing zero
     SSH behavior.
     """
-    from sshd_harness import select_backend
+    from sshd_harness import start_backend
 
     mode = request.config.getoption("--e2e-remote")
-    root = tmp_path_factory.mktemp("sshd")
     try:
-        server, unavailable = select_backend(root, mode)
+        server = start_backend(tmp_path_factory.mktemp("sshd"), mode)
     except Exception as exc:
-        message = f"could not initialize SSH test backend: {exc}"
-        if mode == "auto":
-            _skip_environment(message)
-        pytest.fail(message)
-    if server is None:
-        if mode == "auto":
-            _skip_environment(unavailable)
-        pytest.fail(unavailable)
-    try:
-        server.start()
-    except Exception as exc:
-        server.stop()
-        message = f"could not start {type(server).__name__}: {exc}"
+        message = f"could not start SSH test backend: {exc}"
         if mode == "auto":
             _skip_environment(message)
         pytest.fail(message)
