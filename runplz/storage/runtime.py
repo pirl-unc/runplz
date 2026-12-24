@@ -58,7 +58,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from runplz.storage.errors import StorageConfigError
+from runplz.storage.collection import validate_local_files
+from runplz.storage.errors import StorageConfigError, StorageConflictError, StorageNotFoundError
 from runplz.storage.publication import OutputDestination, PublicationReceipt
 from runplz.storage.registry import (
     get_profile,
@@ -67,7 +68,7 @@ from runplz.storage.registry import (
     register_profile,
     resolve_provider,
 )
-from runplz.storage.types import StorageProfile, StorageRef, VolumeSpec
+from runplz.storage.types import ObjectInfo, StorageProfile, StorageRef, VolumeSpec
 from runplz.storage.volumes import ResolvedVolume
 
 ENV_STORAGE_PROFILES = "RUNPLZ_STORAGE_PROFILES"
@@ -896,39 +897,62 @@ def sync_dir_from_uri(raw_target: Any, local_dir: Path) -> int:
     Missing remote prefixes are treated cleanly as empty (0 files restored) so
     attempt 1 starts without error.
     """
-    from runplz.storage.errors import StorageNotFoundError
+    state, _ = _restore_directory(raw_target, local_dir)
+    return len(state)
 
+
+def _signature(path: Path) -> tuple[int, ...]:
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+
+
+def _write_condition(info: ObjectInfo) -> Optional[str]:
+    # S3 If-Match takes the quoted entity tag, not the object version ID.
+    if info.ref.scheme in ("s3", "r2", "b2"):
+        return json.dumps(info.etag.strip('"')) if info.etag else None
+    return info.version
+
+
+def _restore_directory(raw_target: Any, local_dir: Path):
     ref = coerce_sync_ref(raw_target)
     if ref.scheme in ("gs", "s3", "b2", "r2"):
-        # Object stores filter by string prefix, not by directory membership.
         ref = replace(ref, kind="prefix")
     provider, profile = resolve_provider(ref)
     local_dir.mkdir(parents=True, exist_ok=True)
     token: Optional[str] = None
-    restored = 0
+    tokens: set[str] = set()
+    files: list[tuple[str, ObjectInfo]] = []
     while True:
         try:
             page = provider.list(ref, token=token, profile=profile)
         except StorageNotFoundError:
-            return restored
+            if token is not None:
+                raise
+            break
         for entry in page.entries:
             if entry.is_dir:
                 continue
             rel = _relative_entry_path(ref, entry.ref)
-            if not rel or rel.startswith(".runplz/"):
-                continue
-            dest = (local_dir / rel).resolve()
-            try:
-                dest.relative_to(local_dir.resolve())
-            except ValueError:
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            provider.materialize(entry.ref, dest, overwrite=True, profile=profile)
-            restored += 1
-        if not page.truncated or not page.next_token:
+            if rel and not rel.startswith(".runplz/"):
+                _child_sync_ref(ref, rel)
+                files.append((rel, entry))
+        if not page.truncated:
             break
         token = page.next_token
-    return restored
+        if not token or token in tokens:
+            raise StorageConfigError("Missing or repeated checkpoint continuation token.")
+        tokens.add(token)
+
+    validate_local_files(local_dir, (rel for rel, _ in files))
+    state: dict[str, tuple[int, ...]] = {}
+    versions: dict[str, Optional[str]] = {}
+    for rel, entry in files:
+        dest = local_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        provider.materialize(entry.ref, dest, overwrite=True, profile=profile)
+        state[rel] = _signature(dest)
+        versions[rel] = _write_condition(entry)
+    return state, versions
 
 
 def _matches_sync_patterns(rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -946,6 +970,10 @@ def sync_dir_to_uri(
     state: Optional[dict[str, tuple[int, ...]]] = None,
 ) -> int:
     """Incrementally upload new/changed files in ``local_dir`` to ``raw_target`` (#273, #274)."""
+    return _sync_directory(local_dir, raw_target, include, state, None)
+
+
+def _sync_directory(local_dir, raw_target, include, state, versions) -> int:
     if not local_dir.is_dir():
         return 0
     ref = coerce_sync_ref(raw_target)
@@ -965,15 +993,29 @@ def sync_dir_to_uri(
             if not _matches_sync_patterns(rel, include):
                 continue
             try:
-                st = path.stat()
+                sig = _signature(path)
             except OSError:
                 continue
-            sig = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
             if state is not None and state.get(rel) == sig:
                 continue
             pending.append((path, rel, sig, _child_sync_ref(ref, rel)))
+    guarded = versions is not None and provider.capabilities(profile).conditional_write
     for path, rel, sig, dest_ref in pending:
-        provider.put(dest_ref, path, overwrite=True, profile=profile)
+        if guarded:
+            expected = versions.get(rel)
+            if rel in versions and not expected:
+                raise StorageConflictError(f"Missing version for restored checkpoint {rel!r}.")
+            info = provider.put(
+                dest_ref,
+                path,
+                overwrite=expected is not None,
+                if_match=expected,
+                if_none_match=expected is None,
+                profile=profile,
+            )
+            versions[rel] = _write_condition(info)
+        else:
+            provider.put(dest_ref, path, overwrite=True, profile=profile)
         if state is not None:
             state[rel] = sig
     return len(pending)
@@ -997,18 +1039,22 @@ class PeriodicDirSyncer:
         self.include = tuple(include)
         self.label = label
         self._state: dict[str, tuple[int, ...]] = {}
+        self._versions: Optional[dict[str, Optional[str]]] = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    def restore(self) -> int:
+        """Restore checkpoints and establish the baseline for all later flushes."""
+        with self._lock:
+            self._state, self._versions = _restore_directory(self.target, self.local_dir)
+            return len(self._state)
+
     def flush(self) -> int:
         with self._lock:
             try:
-                return sync_dir_to_uri(
-                    self.local_dir,
-                    self.target,
-                    include=self.include,
-                    state=self._state,
+                return _sync_directory(
+                    self.local_dir, self.target, self.include, self._state, self._versions
                 )
             except Exception as exc:  # noqa: BLE001 - best-effort durability sync
                 print(

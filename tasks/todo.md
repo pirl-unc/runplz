@@ -1262,7 +1262,7 @@ a listing becomes files, and a path becomes an action on a specific job.
   preserve explicit failure and uncertain states, and prevent resubmission
   on backend collection errors. Give attached Modal volumes a path per
   attempt. Keep process outcomes separate from callable metrics.
-- [ ] 5.25.17 #454 #455 #456. Validate whole listings and local path
+- [x] 5.25.17 #454 #455 #456. Validate whole listings and local path
   uniqueness before materialization. Only sync changed checkpoint files
   and protect concurrent updates using provider versions where supported.
 - [ ] 5.25.18 #449 #450 #453 #459. Pin handles to a job and provider,
@@ -1279,3 +1279,7 @@ Shared dispatch checks reject all ten owned fields and leave tuning keys availab
 ### 5.25.16 review
 
 195 focused tests passed, including delayed and missing accounting, terminal failures, one submission on collection failure, distinct Modal volume paths for overlapping calls and map shards, and required versus optional publication outcomes.
+
+### 5.25.17 review
+
+118 focused tests passed. Invalid listings stop before downloads, bootstrap and final sync. Collection and restore share filesystem preflight. Unchanged checkpoints produce zero writes. Changes use conditional writes when supported and conflicts follow the existing sync warning policy.

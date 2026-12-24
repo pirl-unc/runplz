@@ -54,7 +54,9 @@ from runplz.storage.collection import (
     CollectionEntry,
     CollectionFilter,
     build_collection_filter,
+    paths_alias,
     preflight_collection,
+    validate_local_files,
 )
 from runplz.storage.errors import (
     StorageConfigError,
@@ -795,28 +797,6 @@ def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationS
         raise StorageConfigError("OutputDestination names must be unique.")
 
 
-def _aliases(left: Path, right: Path) -> bool:
-    """Ask the destination filesystem only when two spellings could collide."""
-    parent = Path(left.anchor)
-    for a, b in zip(left.parts[1:], right.parts[1:]):
-        if a != b:
-            if (parent / a).exists() or (parent / b).exists():
-                try:
-                    if not (parent / a).samefile(parent / b):
-                        return False
-                except FileNotFoundError:
-                    return False
-            else:
-                # Probe absent spellings on the same filesystem without creating either target.
-                existing = next(p for p in (parent, *parent.parents) if p.is_dir())
-                with tempfile.TemporaryDirectory(dir=existing) as scratch:
-                    (Path(scratch) / a).touch()
-                    if not (Path(scratch) / b).exists():
-                        return False
-        parent /= a
-    return True
-
-
 def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
     """Reserve every payload and commit marker, including omitted retry destinations."""
     owners: dict[tuple[tuple[str, Optional[str]], str], list[tuple[str, str]]] = {}
@@ -843,7 +823,7 @@ def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
             )
             matches = owners.setdefault(key, [])
             for previous, name in matches:
-                if previous == location or _aliases(Path(previous), Path(location)):
+                if previous == location or paths_alias(Path(previous), Path(location)):
                     raise StorageConfigError(
                         f"Destinations {name!r} and {plan.name!r} share a payload or manifest "
                         f"at {path!r}."
@@ -1172,16 +1152,15 @@ def collect_from_receipt(
     if dry_run:
         return receipt
 
+    selected = [pf for pf in dest_status.files if filt.matches(pf.path)]
+    validate_local_files(out_root, (pf.path for pf in selected))
     out_root.mkdir(parents=True, exist_ok=True)
-    for pf in dest_status.files:
-        if not filt.matches(pf.path):
-            continue
+    for pf in selected:
         ref = parse_ref(
             pf.uri, profile=pf.profile, kind="file", digest=pf.sha256, version=pf.version
         )
         provider, prof = resolve_provider(ref)
-        target = (out_root / pf.path).resolve()
-        target.relative_to(out_root)
+        target = out_root / pf.path
         provider.materialize(ref, target, overwrite=True, verify_digest=True, profile=prof)
 
     new_local_status = (
