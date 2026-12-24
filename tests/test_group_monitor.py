@@ -220,7 +220,12 @@ def test_detached_receipt_and_refresh(state, tmp_path):
         (
             json.dumps(
                 dict(
-                    schema_version=2, compute_status="succeeded", delivery_ok=True, destinations=[]
+                    schema_version=2,
+                    run_id="id",
+                    attempt_id="detached",
+                    compute_status="succeeded",
+                    delivery_ok=True,
+                    destinations=[],
                 )
             ),
             "succeeded",
@@ -231,7 +236,14 @@ def test_detached_receipt_and_refresh(state, tmp_path):
         assert monitor.group_status("batch")["jobs"][0]["state"] == expected
     pub.write_text(
         json.dumps(
-            dict(schema_version=2, compute_status="failed", delivery_ok=False, destinations=[])
+            dict(
+                schema_version=2,
+                run_id="id",
+                attempt_id="detached",
+                compute_status="failed",
+                delivery_ok=False,
+                destinations=[],
+            )
         )
     )
     monitor.observe(out, publication=True)

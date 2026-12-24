@@ -1042,6 +1042,7 @@ class Function:
         state.invocation = invocation
         if not invocation.dry_run:
             spawn_out_rel, spawn_out_abs = output_paths.fresh_child(spawn_out_rel, spawn_out_abs)
+        spawn_out_rel = str(Path(base_out) / spawn_out_rel)
 
         def _run_spawn() -> Any:
             from runplz.metrics import read_receipt_metrics
@@ -1231,6 +1232,7 @@ class Function:
                 shard_out_rel, shard_out_abs = output_paths.fresh_child(
                     shard_out_rel, shard_out_abs
                 )
+            shard_out_rel = str(Path(base_out) / shard_out_rel)
             shard_policy = policy
             if policy.checkpoint_uri is not None:
                 from runplz.storage.types import StorageRef
@@ -1799,6 +1801,9 @@ class App:
             if owned != resolved_out:
                 call_kwargs["outputs_dir"] = str(owned)
             if not detached and not dry_run:
+                from runplz.receipts import begin_attempt
+
+                begin_attempt(owned, invocation.identity, _attempt)
                 clear_rpc_result(owned)
                 clear_run_metrics(owned)
             invocation.start(owned, _attempt)
@@ -1830,9 +1835,15 @@ def _shard_output(repo: Path, base: str, subdir: str) -> tuple[str, Path]:
     child = PurePosixPath(subdir.strip().replace("\\", "/"))
     root = (repo / base).resolve()
     path = root / child
-    if not child.parts or child.is_absolute() or ".." in child.parts or path.resolve() != path:
+    if (
+        not child.parts
+        or child.is_absolute()
+        or ".." in child.parts
+        or ".runplz" in child.parts
+        or path.resolve() != path
+    ):
         raise ValueError(f"Shard output subdirectory must be a safe relative path: {subdir!r}.")
-    return str(Path(base) / child), path
+    return str(child), path
 
 
 def _ensure_json_safe(args, kwargs, *, label="Function.remote(...)"):

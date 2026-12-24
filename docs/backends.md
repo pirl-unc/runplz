@@ -91,6 +91,17 @@ and Slurm use the same structured probes for `poll()` and `runplz status`.
 Paths, job names and diagnostic text cannot determine job success.
 `wait()` preserves reported exit codes when classifying failures.
 
+A saved handle stays bound to the job you attached to. If the directory
+now identifies a different job, attach again to operate on that job.
+When an attached call reuses an output directory, previous receipts move
+to `.runplz/history/<id>-<attempt>/.runplz/`. To recover a prior publication,
+point `runplz collect --outputs-dir` at the enclosing `<id>-<attempt>`
+directory. The original working files remain in place.
+
+Local jobs record a provisional state before starting. If the final
+receipt write fails, polling can still show the last known in-progress
+state. Check the launcher error before deciding whether to retry.
+
 For attached jobs, each dispatch merges worker metrics with scheduler
 accounting written during that attempt. Reusing an output directory
 does not carry over the previous attempt's exit code or resource peaks.
@@ -295,6 +306,11 @@ Provisions an ephemeral EC2 instance via `aws ec2 run-instances` with `--client-
 
 `ModalConfig(detach=False, exclude=())`. Generates a per-invocation Python entrypoint and shells to `modal run`. For outputs > 256 MB or `--detach`, mount a Modal Volume at `/out` (`volumes={"/out": "my-vol"}`) and write to `$RUNPLZ_OUT`. Track and fetch detached runs with `runplz status` and `runplz collect`.
 
+Each attempt on a named Modal output volume uses its own
+`/out/runplz/<run-id>` directory. Use `$RUNPLZ_OUT` for files you want
+collected. If the download fails, the error includes a command to
+retrieve that directory without launching compute again.
+
 ## `ColabConfig`
 
 Runs on Google Colab CPU / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`v5e1`, `v6e1`) runtimes via `google-colab-cli`. Supports `auth="oauth2"|"adc"`, `high_mem`, `tpu`, `mount_drive`, `fuse_mode="auto"|"mount"|"stage"`, `on_finish="stop"|"leave"`, `detach=True`, and `dry_run`.
@@ -307,6 +323,12 @@ Runs on Google Colab CPU / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`v5e1`,
 Runs CPU-only containerized jobs (up to 4 vCPU, 12 GiB RAM, 20 GB disk per microVM) on Cloudflare Containers via `wrangler`. Supports `instance_type`, `on_finish="destroy"|"sleep"`, `keep_worker`, `detach=True` (with R2 `/out` bucket), `r2_mount_mode="auto"|"worker"|"fuse"`, and `dry_run`.
 
 ## `SlurmConfig`
+
+Attached runs require terminal accounting for success. If accounting
+remains unavailable after bounded retries, inspect the submitted job ID
+before starting another job. A queue failure still counts as a failure.
+Once compute succeeds, a collection error can be retried separately with
+`runplz collect --outputs-dir <path>`.
 
 Submits jobs via `sbatch` either directly on a Slurm login node (`host=None`) or remotely over SSH (`host="login.cluster.edu"` or `--host ...`), running inside rootless Apptainer/Singularity (default), Docker, or bare host Python.
 

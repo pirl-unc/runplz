@@ -81,6 +81,7 @@ def test_persistent_local_failure_with_broad_retry_policy(task, tmp_path, monkey
         meta = app.repo_root / outputs_dir / ".runplz"
         meta.mkdir(exist_ok=True)
         if failure == "path":
+            (meta / "run.json").unlink()
             (meta / "run.json").mkdir(exist_ok=True)
         else:
             (meta / "result.json").write_text(

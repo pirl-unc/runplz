@@ -190,9 +190,15 @@ def _signature(path):
         return None
 
 
-def _published(path):
+def _published(path, manifest=None):
+    from runplz.receipts import owns_publication
+
     try:
         receipt = json.loads(path.read_text())
+        if manifest is not None and not owns_publication(
+            manifest, receipt.get("run_id"), receipt.get("attempt_id")
+        ):
+            return {}
         if receipt["schema_version"] != 2 or type(receipt["delivery_ok"]) is not bool:
             return {}
         size = sum(
@@ -202,6 +208,7 @@ def _published(path):
             for f in d["files"]
         )
         return dict(
+            publication=[receipt.get("run_id"), receipt.get("attempt_id")],
             compute=receipt["compute_status"],
             delivery="succeeded" if receipt["delivery_ok"] else "failed",
             published_bytes=size,
@@ -394,8 +401,10 @@ class Invocation:
             k: metrics.get(k)
             for k in ("elapsed_seconds", "peak_vram_mb", "cpu_total_seconds", "max_rss_mb")
         }
+        publication = None
         if self.inspect_publication and self.signature != _signature(self.pub):
             fields.update(_published(self.pub))
+            publication = fields.pop("publication", None)
         if self.cancelled.is_set():
             result = "cancelled"
             fields["reason"] = "cancelled"
@@ -421,7 +430,10 @@ class Invocation:
                 r for r in self.channel.read()["events"] if r["attempt_id"] == self.channel.stream
             ]
         self.attempts.append(attempt)
-        return {**self.row, "history": self.attempts}
+        execution = {**self.row, "history": self.attempts}
+        if not detached:
+            execution["publication"] = publication
+        return execution
 
 
 @contextmanager
@@ -515,7 +527,10 @@ def observe(
 ):
     """Merge subsequent observations from an explicit status or collection command."""
     try:
-        raw = json.loads((Path(out) / ".runplz/run.json").read_text())["execution"]
+        from runplz import receipts
+
+        manifest = receipts.read(Path(out) / ".runplz/run.json")
+        raw = manifest["execution"]
         row = _safe(raw)
     except (ValueError, OSError, KeyError, AttributeError, TypeError):
         return
@@ -532,7 +547,7 @@ def observe(
         if teardown == "released":
             row["released_at"] = time.time()
     if publication:
-        observed = _published(Path(out) / ".runplz/publication.json")
+        observed = _published(Path(out) / ".runplz/publication.json", manifest)
         if not observed:
             return
         row.update(observed)

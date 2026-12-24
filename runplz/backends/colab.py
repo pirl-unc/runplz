@@ -48,7 +48,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
-from runplz import monitor
+from runplz import monitor, receipts
 from runplz.backends.listing import JobRecord
 from runplz.backends.status import BackendStatus
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
@@ -2014,7 +2014,7 @@ def _read_receipt(outputs_dir: Path) -> dict[str, Any]:
     path = outputs_dir / ".runplz" / "run.json"
     if not path.is_file():
         raise RuntimeError(f"No Colab run receipt found at {path}.")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = receipts.read(path)
     if not isinstance(data, dict) or data.get("backend") != "colab":
         raise RuntimeError(f"Manifest at {path} is not a Colab run receipt.")
     return data

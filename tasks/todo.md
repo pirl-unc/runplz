@@ -1265,10 +1265,10 @@ a listing becomes files, and a path becomes an action on a specific job.
 - [x] 5.25.17 #454 #455 #456. Validate whole listings and local path
   uniqueness before materialization. Only sync changed checkpoint files
   and protect concurrent updates using provider versions where supported.
-- [ ] 5.25.18 #449 #450 #453 #459. Pin handles to a job and provider,
+- [x] 5.25.18 #449 #450 #453 #459. Pin handles to a job and provider,
   tie collection to current receipts, and establish ownership before work.
   Reserve directory subtrees across retries without moving another job.
-- [ ] Repeat the offline reproductions and review public behavior. Run
+- [x] Repeat the offline reproductions and review public behavior. Run
   format, lint and full tests per PR, then CI, clean-main deployment,
   package verification and the final tracker review. Never launch live jobs.
 
@@ -1283,3 +1283,9 @@ Shared dispatch checks reject all ten owned fields and leave tuning keys availab
 ### 5.25.17 review
 
 118 focused tests passed. Invalid listings stop before downloads, bootstrap and final sync. Collection and restore share filesystem preflight. Unchanged checkpoints produce zero writes. Changes use conditional writes when supported and conflicts follow the existing sync warning policy.
+
+### 5.25.18 review
+
+602 focused tests passed, including both nested start orders, retention of the earlier run for explicit recovery, a failed local receipt write, and job substitution at the backend read for poll, wait, collect and kill. Existing public signatures were checked against 5.25.14.
+
+All 16 original offline reproductions passed against the combined source. The first three PRs passed their local and remote checks. The final PR repeats those gates, including the documented recovery behavior, before the release is checked against the published wheel.
