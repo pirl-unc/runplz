@@ -65,9 +65,9 @@ from runplz.storage.errors import (
 from runplz.storage.registry import parse_ref, resolve_provider
 from runplz.storage.types import (
     ObjectInfo,
-    StorageProfile,
     StorageRef,
     compute_sha256_bytes,
+    profile_identity,
     redact_uri,
     stream_object,
     verify_digest_value,
@@ -135,9 +135,7 @@ class OutputDestination:
         root = self.target
         if self.isolate_runs:
             root = root.join("runs", run_id, "attempts", attempt_id, kind="prefix")
-        if root.scheme in ("file", "local"):
-            root = replace(root, location=str(Path(root.location).expanduser().resolve()))
-        return root
+        return root.resolved()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -427,27 +425,6 @@ def detect_destination_overlaps(
     return tuple(overlaps)
 
 
-def _profile_identity(profile: Optional[StorageProfile]) -> Optional[str]:
-    """Bind a retry to storage configuration, independent of credentials and transfer tuning."""
-    if profile is None:
-        return None
-    # Include the declared mapping, not the active worker's local mount path.
-    fields = (
-        "provider",
-        "scheme",
-        "endpoint",
-        "account_id",
-        "project",
-        "region",
-        "zone",
-        "addressing_style",
-    )
-    locations = {"roots_json", "default_root", "host", "port", "user", "remote_root"}
-    identity = {key: getattr(profile, key) for key in fields}
-    identity["options"] = {k: v for k, v in profile.options if k in locations}
-    return compute_sha256_bytes(json.dumps(identity, sort_keys=True).encode())
-
-
 def _reserved_output(rel: str) -> bool:
     return rel.partition("/")[0].casefold() in (".runplz", MANIFEST_FILENAME)
 
@@ -590,6 +567,8 @@ def _matching_manifest(ref, provider, profile, payload, limit, *, shared_retry):
         raise StorageConflictError(f"Conflicting manifest at {redact_uri(ref.uri)}.")
     # An idempotent publication to a shared prefix can span attempts of one run.
     ignore = {"published_at", "rebuilt_from"}
+    if "compute_exit_code" not in current:  # Manifests through 5.25.1 omitted it.
+        ignore.add("compute_exit_code")
     if shared_retry and current.get("attempt_id"):
         ignore.add("attempt_id")
     if {k: v for k, v in current.items() if k not in ignore} != {
@@ -646,6 +625,7 @@ def _publish_one_destination(
     run_id: str,
     attempt_id: str,
     compute_status: str,
+    compute_exit_code: Optional[int],
     max_workers: int,
     resuming: bool = False,
     rebuilt_from: Union[str, list[str], None] = None,
@@ -659,7 +639,7 @@ def _publish_one_destination(
     provider, profile = resolve_provider(root)
     if (
         redact_uri(root.uri) != status.target_uri
-        or _profile_identity(profile) != status.profile_identity
+        or profile_identity(profile) != status.profile_identity
     ):
         raise StorageConflictError(f"Destination changed before transfer for {dest.name!r}.")
     results: dict[str, tuple[PublishedFile, int, int]] = {}
@@ -714,6 +694,7 @@ def _publish_one_destination(
             "destination": dest.name,
             "complete": True,
             "compute_status": compute_status,
+            "compute_exit_code": compute_exit_code,
             "volume_id": dest.volume_id,
             "published_at": datetime.now(timezone.utc).isoformat(),
             "total_bytes": sum(item.size for item in inventory),
@@ -788,7 +769,7 @@ def _plan_destinations(
                 grace_seconds=dest.grace_seconds,
                 target_uri=redact_uri(root.uri),
                 target_profile=root.profile,
-                profile_identity=_profile_identity(resolve_provider(root)[1]),
+                profile_identity=profile_identity(resolve_provider(root)[1]),
                 volume_id=dest.volume_id,
                 isolate_runs=dest.isolate_runs,
                 selection=selection,
@@ -807,6 +788,22 @@ def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationS
     names = [d.name for d in destinations]
     if len(names) != len(set(names)):
         raise StorageConfigError("OutputDestination names must be unique.")
+
+
+def _validate_manifest_targets(plans: Sequence[DestinationStatus]) -> None:
+    """Each destination needs its own commit marker, even for disjoint selections."""
+    owners: dict[tuple[str, Optional[str]], str] = {}
+    for plan in plans:
+        uri = plan.target_uri.rstrip("/")
+        if uri.startswith(("file://", "local://")):
+            key = ("file://" + uri.partition("://")[2], None)
+        else:
+            key = (uri, plan.profile_identity)
+        if key in owners:
+            raise StorageConfigError(
+                f"Destinations {owners[key]!r} and {plan.name!r} share a publication manifest."
+            )
+        owners[key] = plan.name
 
 
 def publish_outputs(
@@ -835,6 +832,7 @@ def publish_outputs(
 
     with telemetry.measure() as stats:
         plans = _plan_destinations(files, destinations, rid, aid, ephemeral_worker)
+        _validate_manifest_targets(plans)
         statuses: list[DestinationStatus] = []
         for dest, plan in zip(destinations, plans):
             if plan.error is not None:
@@ -862,6 +860,7 @@ def publish_outputs(
                     run_id=rid,
                     attempt_id=aid,
                     compute_status=compute_status,
+                    compute_exit_code=compute_exit_code,
                     max_workers=max_workers,
                 )
             )
@@ -935,6 +934,7 @@ def _validate_retry(
 ) -> None:
     _validate_names(destinations)
     _validate_names(receipt.destinations)
+    _validate_manifest_targets(receipt.destinations)
     statuses = {s.name: s for s in receipt.destinations}
     for dest in destinations:
         old = statuses.get(dest.name)
@@ -948,7 +948,7 @@ def _validate_retry(
         if (
             old.target_uri != redact_uri(root.uri)
             or old.target_profile != root.profile
-            or old.profile_identity != _profile_identity(resolve_provider(root)[1])
+            or old.profile_identity != profile_identity(resolve_provider(root)[1])
             or old.volume_id != dest.volume_id
             or old.isolate_runs != dest.isolate_runs
             or old.selection != dest.selection_filter
@@ -1060,6 +1060,7 @@ def resume_publication(
                 run_id=receipt.run_id,
                 attempt_id=receipt.attempt_id,
                 compute_status=receipt.compute_status,
+                compute_exit_code=receipt.compute_exit_code,
                 max_workers=max_workers,
                 resuming=True,
                 rebuilt_from=rebuilt_from,

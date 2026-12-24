@@ -13,6 +13,7 @@ __all__ = [
     "MaterializeResult",
     "SyncResult",
     "StorageProfile",
+    "profile_identity",
     "StorageRef",
     "VolumeSpec",
     "StorageProvider",
@@ -33,6 +34,7 @@ __all__ = [
 
 import hashlib
 import io
+import json
 import re
 import tempfile
 import threading
@@ -344,6 +346,27 @@ def _normalize_location(scheme: str, raw_location: str, kind: str) -> str:
     return joined
 
 
+def profile_identity(profile: Optional[StorageProfile]) -> Optional[str]:
+    """Identify the storage location independently of credentials and transfer tuning."""
+    if profile is None:
+        return None
+    # Include the declared mapping, not the active worker's local mount path.
+    fields = (
+        "provider",
+        "scheme",
+        "endpoint",
+        "account_id",
+        "project",
+        "region",
+        "zone",
+        "addressing_style",
+    )
+    locations = {"roots_json", "default_root", "host", "port", "user", "remote_root"}
+    identity = {key: getattr(profile, key) for key in fields}
+    identity["options"] = {k: v for k, v in profile.options if k in locations}
+    return compute_sha256_bytes(json.dumps(identity, sort_keys=True).encode())
+
+
 @dataclass(frozen=True)
 class StorageRef:
     """Serializable reference to a file, prefix, host path, or named native volume."""
@@ -380,6 +403,12 @@ class StorageRef:
         if self.digest is not None:
             algo, hex_val = parse_digest(self.digest)
             object.__setattr__(self, "digest", f"{algo}:{hex_val}")
+
+    def resolved(self) -> "StorageRef":
+        """Bind local references to their absolute path before comparing or reusing them."""
+        if self.scheme in ("file", "local"):
+            return replace(self, location=str(Path(self.location).expanduser().resolve()))
+        return self
 
     @property
     def uri(self) -> str:
@@ -644,10 +673,7 @@ class StorageRef:
             raise StorageConfigError(
                 f"conflict must be one of {VALID_CONFLICT_POLICIES}; got {conflict!r}."
             )
-        root = PurePosixPath(self.location)
-        if self.scheme in ("file", "local"):
-            # The local provider lists absolute paths even for relative inputs.
-            root = Path(self.location).expanduser().resolve()
+        root = PurePosixPath(self.resolved().location)
         copied: list[ObjectInfo] = []
         skipped: list[str] = []
         total_bytes = 0

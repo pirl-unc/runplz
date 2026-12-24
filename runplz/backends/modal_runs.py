@@ -18,6 +18,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from runplz.backends.status import BackendStatus
 from runplz.storage.collection import (
     CollectionEntry,
     CollectionFilter,
@@ -26,7 +27,7 @@ from runplz.storage.collection import (
     preflight_collection,
 )
 
-__all__ = ["prepare_run", "record_launch", "status", "collect"]
+__all__ = ["prepare_run", "record_launch", "poll_status", "status", "collect"]
 
 _PROBE_TIMEOUT = 20
 _STATES = {"succeeded", "failed", "pending", "expired", "unconfirmed"}
@@ -192,7 +193,7 @@ def _probe(receipt):
     try:
         code = call.get(timeout=0)
     except modal.exception.FunctionTimeoutError:
-        return {"state": "failed", "detail": "Modal function timeout"}
+        return {"state": "failed", "timed_out": True, "detail": "Modal function timeout"}
     except modal.exception.OutputExpiredError:
         return {"state": "expired", "detail": "Result expired; completion unknown"}
     except modal.exception.RemoteError as exc:
@@ -371,27 +372,34 @@ def _print_identity(receipt):
         print(f"stop: modal app stop {receipt['app_id']}")
 
 
-def status(outputs_dir):
-    """Print a bounded, nonblocking status check of a saved Modal run."""
-    receipt = _read(outputs_dir)
-    _print_identity(receipt)
+def poll_status(outputs_dir: Path) -> BackendStatus:
+    """Probe a saved Modal call without printing CLI diagnostics."""
     try:
         result = _bounded_worker("probe", outputs_dir, timeout=_PROBE_TIMEOUT)
     except RuntimeError as exc:
-        print(f"state: unknown\n{exc}")
+        return BackendStatus("unknown", detail=str(exc))
+    state = "timed_out" if result.get("timed_out") else result["state"]
+    return BackendStatus(state, result.get("exit_code"), result.get("detail", ""))
+
+
+def status(outputs_dir):
+    """Print a bounded, nonblocking status check of a saved Modal run."""
+    _print_identity(_read(outputs_dir))
+    result = poll_status(outputs_dir)
+    print(f"state: {result.state}")
+    if result.exit_code is not None:
+        print(f"exit code: {result.exit_code}")
+    if result.detail:
+        print(result.detail)
+    if result.state == "unknown":
         return 2
-    print(f"state: {result['state']}")
-    if "exit_code" in result:
-        print(f"exit code: {result['exit_code']}")
-    if "detail" in result:
-        print(result["detail"])
     from runplz.metrics import format_metrics_summary, read_receipt_metrics
 
     summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
     if summary:
         print(f"metrics: {summary}")
     print(f"collect: runplz collect --outputs-dir {shlex.quote(str(outputs_dir))}")
-    return 2 if result["state"] in {"expired", "unconfirmed"} else 0
+    return 2 if result.state in {"expired", "unconfirmed"} else 0
 
 
 def collect(

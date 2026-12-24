@@ -18,6 +18,7 @@ Authentication is owned by `google-colab-cli` (`--auth=oauth2` or
 __all__ = [
     "run",
     "list_jobs",
+    "poll_status",
     "status",
     "tail",
     "kill",
@@ -49,6 +50,7 @@ from typing import Any, Optional, Sequence
 
 from runplz import monitor
 from runplz.backends.listing import JobRecord
+from runplz.backends.status import BackendStatus
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
 SESSION_PREFIX = "runplz-"
@@ -2067,30 +2069,38 @@ def _probe_remote_state(base_cmd: list[str], session: str) -> Optional[dict[str,
     return None
 
 
+def _probe_status(receipt: dict) -> BackendStatus:
+    state = _probe_remote_state(_base_cmd_from_receipt(receipt), str(receipt["session"]))
+    if state is None:
+        return BackendStatus("unknown", detail="unreachable or stopped")
+    worker = state.get("receipt")
+    if isinstance(worker, dict):
+        code = int(worker.get("exit_code", 1))
+        return BackendStatus("completed" if code == 0 else "failed", code)
+    if state.get("alive") and not state.get("done"):
+        return BackendStatus("running")
+    return BackendStatus("unknown", detail="exited (no receipt)")
+
+
+def poll_status(outputs_dir: Path) -> BackendStatus:
+    """Probe the Colab worker and its result receipt."""
+    return _probe_status(_read_receipt(outputs_dir))
+
+
 def status(outputs_dir: Path) -> int:
     """Print live status for a detached Google Colab run."""
     receipt = _read_receipt(outputs_dir)
-    session = str(receipt["session"])
-    base_cmd = _base_cmd_from_receipt(receipt)
-    state = _probe_remote_state(base_cmd, session)
-    if state is None:
-        print(f"colab session {session}: unreachable or stopped")
-        return 0
-    worker_receipt = state.get("receipt")
-    if state.get("done") or isinstance(worker_receipt, dict):
-        code = int(worker_receipt.get("exit_code", 1)) if isinstance(worker_receipt, dict) else 0
-        label = "completed" if code == 0 else "failed"
-        print(f"colab session {session}: {label} (exit={code})")
+    result = _probe_status(receipt)
+    label = result.detail or result.state
+    if result.exit_code is not None:
+        label += f" (exit={result.exit_code})"
+    print(f"colab session {receipt['session']}: {label}")
+    if result.exit_code is not None:
         from runplz.metrics import format_metrics_summary, read_receipt_metrics
 
         summary = format_metrics_summary(read_receipt_metrics(outputs_dir))
         if summary:
             print(f"metrics: {summary}")
-        return 0
-    if state.get("alive"):
-        print(f"colab session {session}: running")
-        return 0
-    print(f"colab session {session}: exited (no receipt)")
     return 0
 
 

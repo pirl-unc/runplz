@@ -102,6 +102,7 @@ def classify_failure(
     backend_state: Optional[str] = None,
     oom_killed: Optional[bool] = None,
     stderr: str = "",
+    infer_from_text: bool = True,
 ) -> RuntimeError:
     """Return the most specific typed exception for a backend job failure.
 
@@ -109,7 +110,7 @@ def classify_failure(
     so non-OOM/non-timeout errors never trigger unintended resource escalation.
     """
     state_norm = (backend_state or "").strip().upper()
-    haystack = f"{message}\n{stderr}".lower()
+    haystack = f"{message}\n{stderr}".lower() if infer_from_text else ""
 
     if (
         oom_killed is True

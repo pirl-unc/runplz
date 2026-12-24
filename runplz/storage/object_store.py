@@ -852,6 +852,19 @@ def _extract_sha256_from_headers(resp: HttpResponse) -> Optional[str]:
     return None
 
 
+def _whole_object_size(resp: HttpResponse, url: str) -> Optional[int]:
+    """Reject partial responses and provide the byte count required for commit."""
+    _raise_for_http_status(resp, method="GET", url=url)
+    if resp.status != 200 or resp.header("Content-Range") is not None:
+        raise StorageIntegrityError(f"Expected a whole object for {redact_uri(url)}.")
+    length = resp.header("Content-Length")
+    if length is None:
+        return None
+    if not length.isascii() or not length.isdecimal():
+        raise StorageIntegrityError(f"Invalid Content-Length for {redact_uri(url)}.")
+    return int(length)
+
+
 def _validate_range_response(
     resp: HttpResponse, *, offset: int, length: Optional[int], url: str
 ) -> bytes:
@@ -1281,8 +1294,10 @@ class S3CompatibleProvider(StorageProvider):
         if is_range:
             data = _validate_range_response(resp, offset=offset, length=length, url=url)
         else:
-            _raise_for_http_status(resp, method="GET", url=url)
+            size = _whole_object_size(resp, url)
             data = resp.body
+            if size is not None and len(data) != size:
+                raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
         return io.BytesIO(data)
 
     def materialize(
@@ -1327,20 +1342,20 @@ class S3CompatibleProvider(StorageProvider):
             status, resp_headers, chunk_iter = self._stream_transport(
                 "GET", url, req_headers, _HTTP_TIMEOUT_S
             )
-            if not (200 <= status < 300):
-                err_body = b"".join(chunk_iter)
-                _raise_for_http_status(
-                    HttpResponse(status=status, headers=resp_headers, body=err_body),
-                    method="GET",
-                    url=url,
+            try:
+                response = HttpResponse(status, resp_headers, b"")
+                staged, actual = write_stream_atomic(
+                    chunk_iter,
+                    dest_resolved,
+                    overwrite=overwrite,
+                    expected_digest=expected,
+                    expected_size=_whole_object_size(response, url),
+                    label=ref.uri,
                 )
-            staged, actual = write_stream_atomic(
-                chunk_iter,
-                dest_resolved,
-                overwrite=overwrite,
-                expected_digest=expected,
-                label=ref.uri,
-            )
+            finally:
+                close = getattr(chunk_iter, "close", None)
+                if close is not None:
+                    close()
         else:
             with self.open_read(ref, profile=profile) as reader:
                 staged, actual = write_stream_atomic(

@@ -83,6 +83,14 @@ lifecycle.
 
 `local_nvme_gb` exposes fast ephemeral scratch via `$RUNPLZ_SCRATCH` (automatically created by `runplz.bootstrap`). On GCP it attaches `ceil(local_nvme_gb / 375)` `--local-ssd=interface=NVME` partitions (snapped to valid GCE counts 1..8, 16, 24); on GCP/AWS/Brev/SSH `prepare_local_nvme_scratch()` formats/mounts unmounted local NVMe drives (RAID-0 when multiple + `mdadm`) at `/mnt/runplz-scratch` and bind-mounts `/scratch` into Docker containers.
 
+## Checking a detached job
+
+Use `runplz.reattach("out").poll()` to read the state, exit code and
+diagnostics without printing the CLI report. Modal, Cloudflare, Colab
+and Slurm use the same structured probes for `poll()` and `runplz status`.
+Paths, job names and diagnostic text cannot determine job success.
+`wait()` preserves reported exit codes when classifying failures.
+
 ## `local`
 
 Runs `docker build` + `docker run` on your machine, auto-detecting NVIDIA runtime via `docker info`. Pass `--no-build` (CLI) or `app.bind("local", build=False)` to reuse the last tagged image. Concurrent `.map()` / `.spawn()` calls share a per-`(repo, tag)` build lock.
@@ -228,6 +236,12 @@ publication, even if the VM has gone away. For several named destinations, pass
 The launcher keeps connection and VM identity data under
 `${XDG_STATE_HOME:-~/.local/state}/runplz/gcp`. Use the same account and output
 directory for follow-up commands. Use a different `--outputs-dir` for each concurrent job.
+
+After teardown, status and reattachment use committed manifests to recover
+the compute outcome. At least one manifest must be available and every
+required destination must have one. Missing optional outputs appear in
+the diagnostics. If evidence is insufficient, reattachment reports the
+VM state and cannot confirm successful completion.
 
 Before self-deletion the guest checks the current detached attempt's publication
 receipt for every required destination. A failed computation can still publish

@@ -65,6 +65,7 @@ from runplz.backends.ssh_common import (
     SshOptions,
     run_on_provisioned_vm,
 )
+from runplz.backends.status import BackendStatus
 from runplz.config import resolve_backend_config
 from runplz.storage.runtime import function_local_nvme_gb, function_outputs
 
@@ -102,6 +103,7 @@ __all__ = [
     "local_ssd_count_for",
     "apply_on_finish",
     "list_jobs",
+    "publication_status",
     "status",
     "load_launch",
     "recover_publication",
@@ -1984,6 +1986,30 @@ def instance_state(meta: dict) -> str:
     return str(info["status"]).upper()
 
 
+def publication_status(launch: dict) -> tuple[BackendStatus, list]:
+    """Recover a job outcome only when durable receipts cover all required outputs."""
+    delivered = []
+    messages = []
+    missing_required = False
+    for output in launch["outputs"]:
+        name = output["name"]
+        try:
+            receipt = recover_publication(launch, name)
+        except (OSError, RuntimeError, ValueError) as exc:
+            missing_required |= output.get("required", True)
+            messages.append(f"publication {name}: unavailable ({exc})")
+        else:
+            delivered.append(receipt)
+            messages.append(f"publication {name}: complete (compute {receipt.compute_status})")
+    detail = "\n".join(messages)
+    if not delivered or missing_required:
+        return BackendStatus("unknown", detail=detail), delivered
+    for receipt in delivered:
+        if receipt.compute_status != "succeeded" or receipt.compute_exit_code:
+            return BackendStatus("failed", receipt.compute_exit_code, detail), delivered
+    return BackendStatus("succeeded", 0, detail), delivered
+
+
 def status(outputs_dir: Path) -> int:
     """Report live SSH status, falling back to GCE state after teardown."""
     launch = load_launch(outputs_dir)
@@ -2018,20 +2044,11 @@ def status(outputs_dir: Path) -> int:
             "Persistent disk retained. Restart the verified instance to use "
             "runplz collect --vm-local. Disk charges may continue."
         )
-    delivered = []
-    for output in launch["outputs"]:
-        name = output["name"]
-        try:
-            receipt = recover_publication(launch, name)
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"publication {name}: unavailable ({exc})")
-        else:
-            print(f"publication {name}: complete (compute {receipt.compute_status})")
-            delivered.append(receipt)
-    if delivered and len(delivered) == len(launch["outputs"]):
-        outcome = (
-            "succeeded" if all(r.compute_status == "succeeded" for r in delivered) else "failed"
-        )
+    result, delivered = publication_status(launch)
+    if result.detail:
+        print(result.detail)
+    if result.state != "unknown":
+        outcome = result.state
         monitor.observe(
             outputs_dir,
             outcome,
@@ -2120,13 +2137,23 @@ def recover_publication(launch: dict, destination: Optional[str]):
     with provider.open_read(ref, profile=profile) as stream:
         data = json.load(stream)
     if (
-        data.get("run_id") != run_id
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
         or data.get("attempt_id") != "detached"
+        or not isinstance(data.get("files"), list)
+        or not isinstance(data.get("compute_status"), str)
+        or not isinstance(data.get("published_at"), str)
+        or (
+            data.get("compute_exit_code") is not None and type(data["compute_exit_code"]) is not int
+        )
         or data.get("destination") != name
         or data.get("complete") is not True
     ):
         raise RuntimeError("No completed publication for the current GCP run.")
-    files = tuple(PublishedFile.from_dict(f) for f in data["files"])
+    try:
+        files = tuple(PublishedFile.from_dict(f) for f in data["files"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Invalid published file record.") from exc
     for f in files:
         if (
             f.path.startswith(("/", ".runplz/"))
