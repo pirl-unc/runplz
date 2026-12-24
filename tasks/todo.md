@@ -1180,7 +1180,7 @@ the shared boundary. Release the following changes in dependency order.
   arguments and prepared Docker image at submission. Bind arguments and
   validate RPC dictionaries before work starts. Exercise rebinding,
   interleaved builds, mixed dictionary keys and invalid batches.
-- [ ] 5.25.13 (#438, #440). Separate backend failure from postprocessing.
+- [x] 5.25.13 (#438, #440). Separate backend failure from postprocessing.
   Preserve primary errors and monotonic resource requests. Count calls on
   write failures and check caps below, equal to and above the current floor.
 - [ ] 5.25.14 (#441). Wait on completion callbacks with one deadline.
@@ -1205,3 +1205,12 @@ cases exercise these races, unbindable calls and loss of nested keys.
 The new tests also cover Python call shapes and a malformed build ID.
 Existing public method signatures remain unchanged. Local reuse now
 requires an inspectable image. RPC dictionaries require string keys.
+
+### 5.25.13 review
+
+Four original failures reproduced. The focused suite passed 324 tests.
+A launcher receipt gets one additional atomic write on I/O failure.
+A persistent failure is terminal even with broad retry policies. A
+simultaneous backend error stays primary. Memory escalation now follows
+the same increase-only rule as disk escalation. Tested the real filesystem
+conflict, bad result decoding and caps below, at and above the request.

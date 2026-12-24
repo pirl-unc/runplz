@@ -31,6 +31,7 @@ from pathlib import Path
 from runplz import monitor, output_paths
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
+from runplz.errors import on_completion
 from runplz.storage.runtime import (
     build_bootstrap_env,
     function_local_nvme_gb,
@@ -165,7 +166,20 @@ def run(
 
     _print_cmd(cmd)
     run_env = {**os.environ, **secret_env} if secret_env else None
-    try:
+
+    def collect(error):
+        try:
+            if error is None and stage_ctx is not None and stage_ctx.publish_targets:
+                publish_volumes_after_run(stage_ctx)
+        finally:
+            if stage_ctx is not None:
+                stage_ctx.cleanup()
+            if scratch_host is not None:
+                shutil.rmtree(scratch_host, ignore_errors=True)
+            if mount != host_out:
+                output_paths.collect_attempt(mount, host_out)
+
+    with on_completion(collect):
         try:
             monitor.event("running")
             subprocess.run(cmd, check=True, env=run_env)
@@ -179,15 +193,6 @@ def run(
                     backend="local",
                 ) from exc
             raise
-        if stage_ctx is not None and stage_ctx.publish_targets:
-            publish_volumes_after_run(stage_ctx)
-    finally:
-        if stage_ctx is not None:
-            stage_ctx.cleanup()
-        if scratch_host is not None:
-            shutil.rmtree(scratch_host, ignore_errors=True)
-        if mount != host_out:
-            output_paths.collect_attempt(mount, host_out)
 
 
 def _image_id(value: str) -> str:

@@ -113,6 +113,13 @@ rejected before dispatch.
 Checkpoint restore lists only descendants of the configured directory.
 Final sync also detects files replaced with the same size and modification time.
 
+A retry never reduces a resource minimum. A cap at or below the current
+request leaves that request unchanged. If local receipt persistence fails,
+Runplz retries the atomic write once. If the backend succeeded but finalization
+still fails, `runplz.errors.FinalizationError` reports the problem without
+launching the job again, even with `on=(Exception,)`. If both steps fail,
+the original job error controls retry behavior.
+
 ### Typed failure hierarchy
 
 All backends classify failures into four subclasses of `RuntimeError` (so default retries automatically catch them without duplicating per-backend logic):

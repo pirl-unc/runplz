@@ -61,7 +61,14 @@ from runplz.config import (
     resolve_backend_config,
     validate_backend_config_overrides,
 )
-from runplz.errors import DiskFullError, JobTimeoutError, OutOfMemoryError, PreemptedError
+from runplz.errors import (
+    DiskFullError,
+    FinalizationError,
+    JobTimeoutError,
+    OutOfMemoryError,
+    PreemptedError,
+    on_completion,
+)
 from runplz.image import Image
 
 _DEFAULT_MAP_MAX_CONCURRENCY = 32
@@ -209,7 +216,9 @@ class Retries:
 def _retryable(exc, retry_types):
     from runplz.workers import WorkerLost
 
-    if isinstance(exc, (WorkerLost, ProvisioningError, concurrent.futures.CancelledError)):
+    if isinstance(
+        exc, (FinalizationError, WorkerLost, ProvisioningError, concurrent.futures.CancelledError)
+    ):
         return False
     if isinstance(exc, CloudCliError) and exc.kind in ("quota", "validation"):
         return False
@@ -687,7 +696,7 @@ class Function:
             next_mem = round(float(current_fn.min_memory) * float(policy.memory_multiplier), 4)
             if policy.max_memory is not None:
                 next_mem = min(next_mem, float(policy.max_memory))
-            if next_mem == current_fn.min_memory:
+            if next_mem <= current_fn.min_memory:
                 return current_fn
             return current_fn.with_options(min_memory=next_mem)
 
@@ -1745,51 +1754,8 @@ class App:
             function = function.with_options(
                 env={**function.env, "RUNPLZ_PERFORMANCE_ID": invocation.identity["invocation_id"]}
             )
-        ownership = (
-            nullcontext(resolved_out)
-            if dry_run or detached or invocation.pool
-            else output_paths.attached_output(resolved_out)
-        )
-        with ownership as owned:
-            if owned != resolved_out:
-                call_kwargs["outputs_dir"] = str(owned)
-            return self._run_attempt(
-                module,
-                function,
-                args,
-                kwargs,
-                call_kwargs,
-                owned,
-                invocation,
-                _attempt,
-                detached,
-                dry_run,
-            )
-
-    def _run_attempt(
-        self,
-        module,
-        function,
-        args,
-        kwargs,
-        call_kwargs,
-        resolved_out,
-        invocation,
-        _attempt,
-        detached,
-        dry_run,
-    ):
-        from runplz.metrics import (
-            clear_run_metrics,
-            merge_metrics,
-            read_run_metrics,
-            update_receipt_metrics,
-        )
+        from runplz.metrics import clear_run_metrics
         from runplz.storage.runtime import clear_rpc_result, read_rpc_result
-
-        if not detached and not dry_run:
-            clear_rpc_result(resolved_out)
-            clear_run_metrics(resolved_out)
 
         if detached or dry_run:
             invocation.channel.status = "unsupported"
@@ -1808,59 +1774,39 @@ class App:
             if ids["stage"]:
                 fields["RUNPLZ_STAGE"] = ids["stage"]
             function = function.with_options(env={**function.env, **fields})
-        started_mono = time.monotonic()
-        invocation.start(resolved_out, _attempt)
-        run_exc: Optional[BaseException] = None
-        try:
-            ret = module.run(self, function, args, kwargs, **call_kwargs)
-        except CapacityExhausted as exc:
-            run_exc = exc
-            if _attempt > 1:
-                # An earlier job attempt might already have executed user code.
-                raise ProvisioningError(
-                    f"Capacity exhausted on job attempt {_attempt}: {exc}"
-                ) from exc
-            raise
-        except BaseException as exc:
-            run_exc = exc
-            raise
-        finally:
-            metrics = read_run_metrics(resolved_out) or {} if not detached and not dry_run else {}
-            execution = invocation.finish(detached, run_exc, metrics)
-            if function.workload is not None and not dry_run and not detached:
-                # Accelerator requirements have already been compiled to concrete placements.
-                count = (
-                    function.accelerator.count
-                    if function.accelerator
-                    else (function.min_gpus if function.gpu or function.min_gpu_memory else 0)
-                )
-                execution["performance_sample"] = performance.observe(
-                    function.workload, execution, metrics, expected_count=count
-                )
-            if not dry_run and detached and run_exc is None:
-                from runplz.metrics import record_execution
-
-                record_execution(resolved_out, execution)
+        ownership = (
+            nullcontext(resolved_out)
+            if dry_run or detached or invocation.pool
+            else output_paths.attached_output(resolved_out)
+        )
+        with ownership as owned:
+            if owned != resolved_out:
+                call_kwargs["outputs_dir"] = str(owned)
             if not detached and not dry_run:
-                elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
-                if resolved_out.is_dir():
-                    fallback = {
-                        "elapsed_seconds": elapsed_s,
-                        "backend_state": "succeeded" if run_exc is None else "failed",
-                    }
-                    update_receipt_metrics(
-                        resolved_out,
-                        merge_metrics(fallback, metrics, {"attempts": _attempt}),
-                        backend=self._backend,
-                        function=function.name,
-                        execution=execution,
-                        reuse_receipt=invocation.has_new_receipt(),
-                    )
+                clear_rpc_result(owned)
+                clear_run_metrics(owned)
+            invocation.start(owned, _attempt)
 
-        if detached or dry_run or ret is not None:
-            return ret
-        found, decoded = read_rpc_result(resolved_out)
-        return decoded if found else None
+            def record(error):
+                invocation.record(function, owned, detached, error)
+
+            with on_completion(record):
+                try:
+                    ret = module.run(self, function, args, kwargs, **call_kwargs)
+                except CapacityExhausted as exc:
+                    if _attempt > 1:
+                        # Earlier attempts might already have executed user code.
+                        raise ProvisioningError(
+                            f"Capacity exhausted on job attempt {_attempt}: {exc}"
+                        ) from exc
+                    raise
+            if detached or dry_run or ret is not None:
+                return ret
+            try:
+                found, decoded = read_rpc_result(owned)
+            except Exception as exc:
+                raise FinalizationError(f"Job completed but result decoding failed: {exc}") from exc
+            return decoded if found else None
 
 
 def _shard_output(repo: Path, base: str, subdir: str) -> tuple[str, Path]:
