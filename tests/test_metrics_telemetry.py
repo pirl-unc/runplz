@@ -104,7 +104,7 @@ def test_parse_sacct_output_multistep_oom_and_units():
     # Empty / legacy 2-column rows still parse cleanly.
     assert slurm.parse_sacct_output("").state == "UNKNOWN"
     legacy = slurm.parse_sacct_output("TIMEOUT|0:15\n")
-    assert legacy.state == "TIMEOUT" and legacy.exit_code == 0
+    assert legacy.state == "TIMEOUT" and legacy.exit_code == 143
 
 
 def test_metrics_merge_probe_vram_and_summary(tmp_path):
@@ -514,7 +514,7 @@ def test_metrics_and_sacct_defensive_edge_cases(tmp_path):
     assert (
         slurm.parse_sacct_output("888|COMPLETED|0:0|5||00:00:04|1|1G|n1\nshort\n").alloc_cpus == 1
     )
-    assert slurm.parse_sacct_output("888|COMPLETED|0:0\n", job_id="999").state == "COMPLETED"
+    assert slurm.parse_sacct_output("888|COMPLETED|0:0\n", job_id="999").state == "UNKNOWN"
 
     responses = [
         _completed(stdout="900|COMPLETING|0:0|4||00:00:04|1|1G|n1\n"),
