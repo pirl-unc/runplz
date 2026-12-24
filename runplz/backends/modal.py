@@ -430,8 +430,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
                 "Detached Modal runs require volumes={'/out': 'volume-name'} "
                 "with no nested /out mounts; outputs must persist for later collection."
             )
-        if "RUNPLZ_OUT" in function.env:
-            raise ValueError("Detached Modal runs set RUNPLZ_OUT to their own run-specific path.")
+
         from runplz.backends.modal_runs import prepare_run
 
         receipt_path, receipt = prepare_run(

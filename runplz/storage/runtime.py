@@ -330,6 +330,32 @@ def function_local_nvme_gb(function: Any) -> Optional[float]:
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+# These are the worker's call envelope. Other RUNPLZ_* settings (for
+# example telemetry and checkpoint options) remain configurable.
+_DISPATCH_FIELDS = frozenset(
+    {
+        "RUNPLZ_SCRIPT",
+        "RUNPLZ_FUNCTION",
+        "RUNPLZ_ARGS",
+        "RUNPLZ_KWARGS",
+        "RUNPLZ_OUT",
+        "RUNPLZ_SCRATCH",
+        ENV_RUN_ID,
+        ENV_STORAGE_PROFILES,
+        ENV_VOLUMES,
+        ENV_OUTPUTS,
+    }
+)
+
+
+def _check_dispatch_fields(fn_name: str, names: Iterable[str]) -> None:
+    for key in names:
+        if str(key) in _DISPATCH_FIELDS:
+            raise ValueError(
+                f"{fn_name}: {key} is reserved for dispatch. Remove it from env or secrets."
+            )
+
+
 def normalize_secrets(
     fn_name: str,
     secrets: Any,
@@ -337,6 +363,8 @@ def normalize_secrets(
     env_keys: Iterable[str] = (),
 ) -> tuple[str, ...]:
     """Validate ``@app.function(secrets=...)`` key names (never secret values)."""
+    env_set = set(env_keys)
+    _check_dispatch_fields(fn_name, env_set)
     if secrets is None:
         return ()
     if isinstance(secrets, (str, bytes)) or not isinstance(secrets, (list, tuple, set, frozenset)):
@@ -344,7 +372,7 @@ def normalize_secrets(
             f"@app.function({fn_name}): secrets must be a sequence/set of env var names "
             f"(e.g. ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')); got {type(secrets).__name__}."
         )
-    env_set = set(env_keys)
+    _check_dispatch_fields(fn_name, secrets)
     seen: list[str] = []
     seen_set: set[str] = set()
     for raw in secrets:
@@ -630,6 +658,7 @@ def resolve_dispatch_secrets(
     fn_name = str(getattr(function, "name", "function"))
     source = os.environ if environ is None else environ
     explicit_names = function_secrets(function)
+    _check_dispatch_fields(fn_name, explicit_names)
     resolved = resolve_runtime_secrets(explicit_names, fn_name=fn_name, environ=source)
 
     raw_env = getattr(function, "env", None)
@@ -639,6 +668,7 @@ def resolve_dispatch_secrets(
     def _forward_if_present(var: str) -> bool:
         if not var or var in resolved or var in user_env_keys:
             return var in resolved
+        _check_dispatch_fields(fn_name, (var,))
         val = source.get(var, "")
         if val:
             resolved[var] = val
@@ -719,6 +749,7 @@ def build_bootstrap_env(
     storage_schemes: Iterable[str] = (),
 ) -> dict[str, str]:
     """Assemble the canonical ``runplz._bootstrap`` environment dict for any backend."""
+    _check_dispatch_fields(function_name, user_env or {})
     env: dict[str, str] = {
         "RUNPLZ_OUT": out_path,
         "RUNPLZ_SCRIPT": script_path,

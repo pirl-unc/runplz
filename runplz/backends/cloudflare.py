@@ -1138,10 +1138,6 @@ def run(
                 "(e.g. volumes={'/out': 'my-r2-bucket'} or storage.volume('r2://my-r2-bucket', "
                 "access='rw')) with no nested /out mounts."
             )
-        if "RUNPLZ_OUT" in function.env:
-            raise ValueError(
-                "Detached Cloudflare runs set RUNPLZ_OUT to their own run-specific path."
-            )
 
     from runplz.storage.runtime import (
         build_bootstrap_env,
