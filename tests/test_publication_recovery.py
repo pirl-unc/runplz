@@ -442,3 +442,59 @@ def test_resume_checks_omitted_manifest_and_legacy_exit_code(pair, tmp_path):
     marker.write_text(json.dumps(data))
     assert resume_publication(receipt, [target], out_dir=pair).delivery_ok
     assert "compute_exit_code" not in json.loads(marker.read_text())
+
+
+@pytest.mark.parametrize("collide", [True, False])
+def test_nested_publication_layout(tmp_path, pair, collide):
+    (pair / "nested").mkdir()
+    (pair / "nested/payload").write_bytes(b"outer")
+    store = tmp_path / "store"
+    first = destination("outer", store, include=("nested/payload",), conflict_policy="overwrite")
+    inside = store / ("nested" if collide else "other")
+    second = destination(
+        "inner", inside, include=("payload",), exclude=("nested/*",), conflict_policy="overwrite"
+    )
+    if collide:
+        with pytest.raises(storage.StorageConfigError, match="outer.*inner"):
+            publish_outputs(pair, [first, second])
+        assert not store.exists()
+    else:
+        receipt = publish_outputs(pair, [first, second])
+        assert receipt.delivery_ok
+        assert resume_publication(receipt, [first, second]) == receipt
+        # A subset retry must account for the omitted destination's payload.
+        old = replace(
+            receipt.destinations[1],
+            target_uri=storage.ref(store / "nested", kind="prefix").uri,
+            status="failed",
+        )
+        ambiguous = replace(receipt, destinations=(receipt.destinations[0], old))
+        with pytest.raises(storage.StorageConfigError, match="outer.*inner"):
+            resume_publication(
+                ambiguous,
+                [replace(second, target=storage.ref(store / "nested", kind="prefix"))],
+                out_dir=pair,
+            )
+        assert (store / "nested/payload").read_bytes() == b"outer"
+
+
+def test_shared_aliases_rejected_before_writing(pair, tmp_path):
+    root = tmp_path / "mapped"
+    root.mkdir()
+    profile = storage.shared_filesystem_profile("aliases", roots={}, default_root=str(root))
+    storage.register_profile(profile)
+    try:
+        specs = [
+            destination(
+                name,
+                storage.ref(f"shared://{name}/results/", profile=profile.name),
+                include=(pattern,),
+                conflict_policy="overwrite",
+            )
+            for name, pattern in (("one", "payload"), ("two", "*.idx"))
+        ]
+        with pytest.raises(storage.StorageConfigError, match="manifest"):
+            publish_outputs(pair, specs)
+        assert not list(root.iterdir())
+    finally:
+        storage.unregister_profile(profile.name)

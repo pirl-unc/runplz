@@ -312,11 +312,12 @@ def update_receipt_metrics(
     backend: Optional[str] = None,
     function: Optional[str] = None,
     execution: Optional[dict] = None,
+    reuse_receipt: bool = True,
 ) -> dict[str, Any]:
     """Merge ``metrics`` into ``<outputs_dir>/.runplz/run.json`` and persist atomically."""
     receipt_path = Path(outputs_dir) / RECEIPT_RELPATH
     receipt: dict[str, Any] = {}
-    if receipt_path.is_file():
+    if reuse_receipt and receipt_path.is_file():
         try:
             loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -324,23 +325,22 @@ def update_receipt_metrics(
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             receipt = {}
 
-    if not receipt:
-        receipt = {"schema_version": 1}
-        if backend:
-            receipt["backend"] = backend
-        if function:
-            receipt["function"] = function
-    else:
-        if backend and "backend" not in receipt:
-            receipt["backend"] = backend
-        if function and "function" not in receipt:
-            receipt["function"] = function
+    receipt.setdefault("schema_version", 1)
+    if backend:
+        receipt.setdefault("backend", backend)
+    if function:
+        receipt.setdefault("function", function)
 
     existing = receipt.get("metrics") if isinstance(receipt.get("metrics"), Mapping) else None
-    merged = merge_metrics(existing, metrics)
-    if execution:
-        for field in ("hardware", "performance_id", "callable_seconds"):
-            if field not in metrics:
+    if execution is None:
+        merged = merge_metrics(existing, metrics)
+    else:
+        # Current scheduler accounting takes precedence over worker estimates.
+        merged = merge_metrics(metrics, existing)
+        for field in ("hardware", "performance_id", "callable_seconds", "attempts"):
+            if field in metrics:
+                merged[field] = metrics[field]
+            else:
                 merged.pop(field, None)
         receipt["execution"] = execution
     receipt["metrics"] = merged

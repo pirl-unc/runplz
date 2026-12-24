@@ -86,6 +86,7 @@ from runplz.storage.types import (
     StorageRef,
     compute_sha256_bytes,
     compute_sha256_file,
+    parse_content_range,
     read_payload_bytes,
     redact_uri,
     verify_digest_value,
@@ -772,6 +773,37 @@ def _inspect_upload_source(
     return len(raw), compute_sha256_bytes(raw), lambda: io.BytesIO(raw), True
 
 
+def _verified_blocks(reader: BinaryIO, size: int, digest: str, block_size: int) -> Iterator[bytes]:
+    """Hash each submitted block once, in order, before retries or parallel dispatch."""
+    hasher = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = bytes(reader.read(min(block_size, remaining)))
+        if not chunk or len(chunk) > remaining:
+            raise StorageIntegrityError("Source size changed during upload.")
+        hasher.update(chunk)
+        remaining -= len(chunk)
+        if remaining:
+            yield chunk
+    # Check the last block before yielding it. Some uploads commit with that block.
+    if reader.read(1):
+        raise StorageIntegrityError("Source grew during upload.")
+    verify_digest_value(digest, "sha256:" + hasher.hexdigest(), label="upload source")
+    if size:
+        yield chunk
+
+
+def _upload_payload(
+    open_reader: Callable[[], BinaryIO], owns_reader: bool, size: int, digest: str
+) -> bytes:
+    reader = open_reader()
+    try:
+        return b"".join(_verified_blocks(reader, size, digest, size))
+    finally:
+        if owns_reader:
+            reader.close()
+
+
 def _effective_part_size(total_size: int, part_size: int) -> int:
     min_for_limit = (total_size + _S3_MAX_PARTS - 1) // _S3_MAX_PARTS
     return max(part_size, min_for_limit)
@@ -852,17 +884,52 @@ def _extract_sha256_from_headers(resp: HttpResponse) -> Optional[str]:
     return None
 
 
-def _whole_object_size(resp: HttpResponse, url: str) -> Optional[int]:
-    """Reject partial responses and provide the byte count required for commit."""
-    _raise_for_http_status(resp, method="GET", url=url)
-    if resp.status != 200 or resp.header("Content-Range") is not None:
-        raise StorageIntegrityError(f"Expected a whole object for {redact_uri(url)}.")
+def _s3_result_etag(resp: HttpResponse, operation: str, url: str) -> str:
+    """CompleteMultipartUpload and CopyObject may return an XML error with HTTP 200."""
+    method = "POST" if operation == "CompleteMultipartUpload" else "PUT"
+    _raise_for_http_status(resp, method=method, url=url)
+    etag = resp.header("etag")
+    if resp.body.strip():
+        try:
+            result = ET.fromstring(resp.body.lstrip())
+        except ET.ParseError as exc:
+            raise StorageIntegrityError(f"Malformed {operation} response.") from exc
+        if result.tag.split("}")[-1] != operation + "Result":
+            code = result.findtext("{*}Code") or "unexpected result"
+            raise StorageIntegrityError(f"{operation} failed for {redact_uri(url)} ({code}).")
+        etag = result.findtext("{*}ETag") or etag
+    # Some compatible services return the ETag in a header only.
+    value = (etag or "").strip().strip('"')
+    if not value:
+        raise StorageIntegrityError(f"Missing {operation} ETag for {redact_uri(url)}.")
+    return value
+
+
+def _s3_version(resp: HttpResponse, ref: StorageRef) -> Optional[str]:
+    actual = resp.header("x-amz-version-id")
+    if ref.version is not None and actual is not None and actual != ref.version:
+        raise StorageConflictError(
+            f"Version mismatch for {ref.uri}: expected {ref.version!r}, got {actual!r}."
+        )
+    return actual
+
+
+def _response_size(resp: HttpResponse, url: str) -> Optional[int]:
     length = resp.header("Content-Length")
     if length is None:
         return None
     if not length.isascii() or not length.isdecimal():
         raise StorageIntegrityError(f"Invalid Content-Length for {redact_uri(url)}.")
     return int(length)
+
+
+def _whole_object_size(resp: HttpResponse, url: str, ref: StorageRef) -> Optional[int]:
+    """Reject partial responses and provide the byte count required for commit."""
+    _raise_for_http_status(resp, method="GET", url=url)
+    if resp.status != 200 or resp.header("Content-Range") is not None:
+        raise StorageIntegrityError(f"Expected a whole object for {redact_uri(url)}.")
+    _s3_version(resp, ref)
+    return _response_size(resp, url)
 
 
 def _validate_range_response(
@@ -874,30 +941,23 @@ def _validate_range_response(
         )
     if resp.status != 206:
         _raise_for_http_status(resp, method="GET", url=url)
-    content_range = resp.header("content-range")
-    if content_range:
-        # Format: "bytes start-end/total"
-        parts = content_range.split()
-        if len(parts) == 2 and parts[0].lower() == "bytes":
-            span = parts[1].split("/", 1)[0]
-            if "-" in span:
-                start_s, end_s = span.split("-", 1)
-                if start_s.isdigit() and end_s.isdigit():
-                    start_v, end_v = int(start_s), int(end_s)
-                    if start_v != offset:
-                        raise StorageIntegrityError(
-                            f"Range response started at byte {start_v}, expected {offset}."
-                        )
-                    expected_len = end_v - start_v + 1
-                    if len(resp.body) != expected_len:
-                        raise StorageIntegrityError(
-                            f"Range response length {len(resp.body)} did not match "
-                            f"Content-Range span ({expected_len})."
-                        )
-    if length is not None and len(resp.body) > length:
+        raise StorageIntegrityError(f"Expected a 206 range response for {redact_uri(url)}.")
+    count = len(resp.body)
+    if length is not None and count > length:
         raise StorageIntegrityError(
-            f"Range response returned {len(resp.body)} bytes, exceeding requested length {length}."
+            f"Range response returned {count} bytes, exceeding requested length {length}."
         )
+    start, end, total = parse_content_range(resp.header("content-range"))
+    if start != offset:
+        raise StorageIntegrityError(f"Range response started at byte {start}, expected {offset}.")
+    if count != end - start + 1:
+        raise StorageIntegrityError(
+            f"Range response length {count} did not match Content-Range span."
+        )
+    if _response_size(resp, url) not in (None, count):
+        raise StorageIntegrityError("Range response did not match Content-Length.")
+    if count != length and end + 1 != total:
+        raise StorageIntegrityError("Range response ended before the requested boundary.")
     return resp.body
 
 
@@ -1169,15 +1229,10 @@ class S3CompatibleProvider(StorageProvider):
         url, region = self._object_url(ref, profile, query=query)
         resp = self._request("HEAD", url, scheme=ref.scheme, region=region, profile=profile)
         _raise_for_http_status(resp, method="HEAD", url=url)
-        size_raw = resp.header("content-length")
-        size = int(size_raw) if size_raw and size_raw.isdigit() else None
-        version = resp.header("x-amz-version-id")
+        size = _response_size(resp, url)
+        version = _s3_version(resp, ref)
         etag = (resp.header("etag") or "").strip('"') or None
         digest = _extract_sha256_from_headers(resp)
-        if ref.version is not None and version is not None and version != ref.version:
-            raise StorageConflictError(
-                f"Version mismatch for {ref.uri}: expected {ref.version!r}, got {version!r}."
-            )
         if ref.digest is not None and digest is not None:
             verify_digest_value(ref.digest, digest, label=ref.uri)
         return ObjectInfo(
@@ -1293,8 +1348,9 @@ class S3CompatibleProvider(StorageProvider):
         )
         if is_range:
             data = _validate_range_response(resp, offset=offset, length=length, url=url)
+            _s3_version(resp, ref)
         else:
-            size = _whole_object_size(resp, url)
+            size = _whole_object_size(resp, url, ref)
             data = resp.body
             if size is not None and len(data) != size:
                 raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
@@ -1349,7 +1405,7 @@ class S3CompatibleProvider(StorageProvider):
                     dest_resolved,
                     overwrite=overwrite,
                     expected_digest=expected,
-                    expected_size=_whole_object_size(response, url),
+                    expected_size=_whole_object_size(response, url, ref),
                     label=ref.uri,
                 )
             finally:
@@ -1445,45 +1501,33 @@ class S3CompatibleProvider(StorageProvider):
             if part_resp is None:
                 assert last_exc is not None
                 raise last_exc
-            etag = (part_resp.header("etag") or f'"part-{part_num}"').strip('"')
+            etag = (part_resp.header("etag") or "").strip('"')
+            if not etag:
+                raise StorageIntegrityError(f"Missing ETag for upload part {part_num}.")
             return part_num, etag
 
-        reader = open_reader()
+        reader = None
         try:
+            reader = open_reader()
+            blocks = _verified_blocks(reader, total_size, actual_digest, part_size)
             if max_concurrency <= 1:
-                part_num = 1
-                while True:
-                    chunk = reader.read(part_size)
-                    if not chunk:
-                        break
-                    uploaded_parts.append(_upload_part(part_num, chunk))
-                    part_num += 1
+                uploaded_parts = [_upload_part(num, chunk) for num, chunk in enumerate(blocks, 1)]
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as pool:
                     pending: set[concurrent.futures.Future[tuple[int, str]]] = set()
-                    part_num = 1
-                    eof = False
                     try:
-                        while not eof or pending:
-                            while not eof and len(pending) < max_concurrency:
-                                chunk = reader.read(part_size)
-                                if not chunk:
-                                    eof = True
-                                    break
-                                pending.add(pool.submit(_upload_part, part_num, chunk))
-                                part_num += 1
-                            if not pending:
-                                break
-                            done, pending = concurrent.futures.wait(
-                                pending, return_when=concurrent.futures.FIRST_COMPLETED
-                            )
-                            for fut in done:
-                                uploaded_parts.append(fut.result())
-                    except BaseException:
+                        for num, chunk in enumerate(blocks, 1):
+                            pending.add(pool.submit(_upload_part, num, chunk))
+                            if len(pending) >= max_concurrency:
+                                done, pending = concurrent.futures.wait(
+                                    pending, return_when=concurrent.futures.FIRST_COMPLETED
+                                )
+                                uploaded_parts.extend(fut.result() for fut in done)
+                        uploaded_parts.extend(fut.result() for fut in pending)
+                    finally:
                         for fut in pending:
                             fut.cancel()
-                        raise
-                uploaded_parts.sort(key=lambda item: item[0])
+                uploaded_parts.sort()
 
             parts_xml = "".join(
                 f"<Part><PartNumber>{num}</PartNumber>"
@@ -1511,18 +1555,8 @@ class S3CompatibleProvider(StorageProvider):
                 headers=comp_headers,
                 body=complete_body,
             )
-            _raise_for_http_status(comp_resp, method="POST", url=comp_url)
+            final_etag = _s3_result_etag(comp_resp, "CompleteMultipartUpload", comp_url)
             version = comp_resp.header("x-amz-version-id")
-            final_etag = (comp_resp.header("etag") or "").strip('"') or None
-            if not final_etag and comp_resp.body:
-                try:
-                    comp_root = ET.fromstring(comp_resp.body)
-                    for elem in comp_root.iter():
-                        if elem.tag.split("}")[-1] == "ETag" and elem.text:
-                            final_etag = elem.text.strip().strip('"')
-                            break
-                except ET.ParseError:
-                    pass
             return ObjectInfo(
                 ref=StorageRef(
                     scheme=ref.scheme,
@@ -1554,7 +1588,7 @@ class S3CompatibleProvider(StorageProvider):
                 pass
             raise
         finally:
-            if owns_reader:
+            if reader is not None and owns_reader:
                 reader.close()
 
     def put(
@@ -1595,12 +1629,7 @@ class S3CompatibleProvider(StorageProvider):
                 if_none_match=if_none_match,
                 profile=profile,
             )
-        reader = open_reader()
-        try:
-            payload = reader.read()
-        finally:
-            if owns_reader:
-                reader.close()
+        payload = _upload_payload(open_reader, owns_reader, total_size, actual_digest)
         url, region = self._object_url(ref, profile)
         headers: dict[str, str] = {
             "Content-Length": str(len(payload)),
@@ -1695,7 +1724,7 @@ class S3CompatibleProvider(StorageProvider):
             headers=headers,
             body=b"",
         )
-        _raise_for_http_status(resp, method="PUT", url=url)
+        _s3_result_etag(resp, "CopyObject", url)
         return self.stat(dest, profile=dst_profile)
 
 
@@ -2554,13 +2583,17 @@ class GCSProvider(StorageProvider):
         final_resp: Optional[HttpResponse] = None
         try:
             offset = 0
+            # Composite slices are independently verified against their server MD5.
+            blocks = _verified_blocks(reader, total_size, actual_digest, chunk_size)
             while offset < total_size:
                 check_cancelled(cancel)
                 if component:
                     check_cancelled(component[2])
-                chunk = reader.read(min(chunk_size, total_size - offset))
-                if not chunk:
-                    break
+                    chunk = reader.read(min(chunk_size, total_size - offset))
+                    if not chunk:
+                        raise StorageIntegrityError("Source changed during component upload.")
+                else:
+                    chunk = next(blocks)
                 end = offset + len(chunk) - 1
                 is_final = (offset + len(chunk)) >= total_size
                 put_headers = {
@@ -2721,12 +2754,7 @@ class GCSProvider(StorageProvider):
                     profile=profile,
                 )
         with budget.stream(max(1, total_size), None):
-            reader = open_reader()
-            try:
-                payload = reader.read()
-            finally:
-                if owns_reader:
-                    reader.close()
+            payload = _upload_payload(open_reader, owns_reader, total_size, actual_digest)
             bucket, key = _split_bucket_key(ref)
             params: dict[str, str] = {"uploadType": "media", "name": key}
             if if_none_match or not overwrite:

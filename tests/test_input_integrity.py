@@ -187,3 +187,87 @@ def test_changed_total_invalidates_partial_with_same_last_modified(tmp_path, mon
     result = cache.fetch(ref)
     assert result.resumed_from_bytes == 0 and result.path.read_bytes() == payload
     assert requests == ["bytes=0-2", "bytes=0-3"]
+
+
+@pytest.mark.parametrize("damage", [True, False])
+def test_checkpoint_verifies_prefix(tmp_path, monkeypatch, damage):
+    payload = b"abcdefgh"
+
+    def transport(method, url, headers, timeout):
+        if method == "HEAD":
+            return HttpStreamResponse(200, {"ETag": "v1", "Content-Length": "8"}, io.BytesIO())
+        start, end = map(int, headers["Range"].split("=")[1].split("-"))
+        hdr = {"ETag": "v1", "Content-Range": f"bytes {start}-{end}/8"}
+        return HttpStreamResponse(206, hdr, io.BytesIO(payload[start : end + 1]))
+
+    use_http(monkeypatch, transport)
+    cache = InputCache(tmp_path, chunk_size=2)
+    ref = storage.ref(URL)
+    with pytest.raises(storage.StorageTransientError):
+        cache.fetch(ref, max_bytes_this_attempt=4)
+    if damage:
+        next(tmp_path.rglob("*.part")).write_bytes(b"ZZZZ")
+    result = cache.fetch(ref)
+    assert result.resumed_from_bytes == (0 if damage else 4)
+    assert result.path.read_bytes() == payload
+    assert cache.fetch(ref, offline=True).path.read_bytes() == payload
+
+
+def test_mirror_budget_before_io(tmp_path, monkeypatch):
+    from runplz.storage.https import MirrorSet
+    from runplz.storage.types import compute_sha256_bytes
+
+    calls = []
+
+    def transport(*args):
+        calls.append("GET")
+        return HttpStreamResponse(200, {"Content-Length": "8"}, io.BytesIO(b"abcdefgh"))
+
+    use_http(monkeypatch, transport)
+    mirrors = MirrorSet((storage.ref(URL),), digest=compute_sha256_bytes(b"abcdefgh"))
+    cache = InputCache(tmp_path)
+    with pytest.raises(storage.StorageUnsupportedError):
+        cache.fetch(mirrors, max_bytes_this_attempt=1)
+    assert not calls
+    assert cache.fetch(mirrors).size == 8
+    assert cache.fetch(mirrors, max_bytes_this_attempt=0).from_cache
+    assert calls == ["GET"]
+
+
+def test_lengthless_copy_streams_and_verifies(tmp_path, monkeypatch):
+    from runplz.storage.types import compute_sha256_bytes
+
+    size = 8 * 1024**2
+
+    class Body:
+        remaining = size
+
+        def read(self, n):
+            assert 0 < n <= 65536
+            count = min(self.remaining, n)
+            self.remaining -= count
+            return b"x" * count
+
+        def close(self):
+            pass
+
+    ref = storage.ref(URL)
+    dest = storage.ref(tmp_path / "result")
+    orig = storage.resolve_provider(ref)[0]
+    provider = HttpsStorageProvider(
+        transport=lambda *args: HttpStreamResponse(200, {"ETag": "v1"}, Body())
+    )
+    storage.register_provider(provider, replace=True)
+    try:
+        tracemalloc.start()
+        try:
+            result = ref.copy_to(dest)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert result.size == size and peak < size // 2
+        with pytest.raises(storage.StorageIntegrityError):
+            storage.ref(ref, digest=compute_sha256_bytes(b"bad")).copy_to(dest, overwrite=True)
+        assert dest.stat().digest == result.digest
+    finally:
+        storage.register_provider(orig, replace=True)

@@ -275,6 +275,11 @@ class WorkerPathProvider(StorageProvider):
     def __init__(self) -> None:
         self._local = LocalStorageProvider()
 
+    def resolve_local_path(
+        self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
+    ) -> Path:
+        return Path(self._as_local_ref(ref).location).resolve()
+
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         del profile
         return ProviderCapabilities(
@@ -423,6 +428,11 @@ class SharedFilesystemProvider(StorageProvider):
     def __init__(self, *, default_roots: Optional[dict[str, str]] = None) -> None:
         self._local = LocalStorageProvider()
         self._default_roots: dict[str, str] = dict(default_roots or {})
+
+    def resolve_local_path(
+        self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
+    ) -> Path:
+        return self.resolve_worker_path(ref, profile=profile)[1]
 
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         is_ro = bool(profile and dict(profile.options).get("read_only") == "true")

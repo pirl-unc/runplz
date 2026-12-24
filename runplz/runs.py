@@ -1138,9 +1138,18 @@ class DetachedRun:
 
         if backend == "local" and not self.host_override and not self.run_id_override:
             rc = (run_metrics or {}).get("exit_code")
-            if type(rc) is int:
-                state, exit_code = ("succeeded" if rc == 0 else "failed"), rc
-            else:
+            exit_code = rc if type(rc) is int else None
+            execution = manifest.get("execution")
+            observed = execution.get("state") if isinstance(execution, dict) else None
+            observed = observed or (run_metrics or {}).get("backend_state")
+            if exit_code or observed == "failed":
+                state = "failed"
+            elif observed in {"cancelled", "stopped"}:
+                state = "stopped"
+            elif observed in {"running", "queued", "provisioning", "retrying", "publishing"}:
+                state = "running"
+            elif observed == "succeeded" or exit_code == 0 or not observed:
+                # Legacy local receipts were emitted only on completion.
                 state = "succeeded"
         elif (
             backend == "gcp"

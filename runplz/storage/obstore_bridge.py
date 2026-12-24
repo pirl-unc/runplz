@@ -21,8 +21,9 @@ __all__ = [
 ]
 
 import importlib
-import io
 import os
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, BinaryIO, Optional, Union
 
@@ -35,7 +36,7 @@ from runplz.storage.errors import (
     StorageTransientError,
     StorageUnsupportedError,
 )
-from runplz.storage.local import write_stream_atomic
+from runplz.storage.local import LocalStorageProvider, write_stream_atomic
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -43,7 +44,6 @@ from runplz.storage.types import (
     StorageProfile,
     StorageRef,
     compute_sha256_bytes,
-    compute_sha256_file,
     redact_uri,
     verify_digest_value,
 )
@@ -342,29 +342,6 @@ class ObstoreAdapter:
         if_none_match: bool = False,
         expected_digest: Optional[str] = None,
     ) -> ObjectInfo:
-        if isinstance(data, Path):
-            actual_digest = compute_sha256_file(data)
-            total_size = data.stat().st_size
-            payload: Any = data
-        elif isinstance(data, (bytes, bytearray)):
-            raw = bytes(data)
-            actual_digest = compute_sha256_bytes(raw)
-            total_size = len(raw)
-            payload = raw
-        elif hasattr(data, "read"):
-            raw = data.read()
-            if isinstance(raw, str):
-                raw = raw.encode("utf-8")
-            raw_bytes = bytes(raw)
-            actual_digest = compute_sha256_bytes(raw_bytes)
-            total_size = len(raw_bytes)
-            payload = io.BytesIO(raw_bytes)
-        else:
-            raise StorageConfigError(f"Unsupported upload payload type: {type(data).__name__}.")
-
-        if expected_digest is not None:
-            verify_digest_value(expected_digest, actual_digest, label=ref.uri)
-
         put_kwargs: dict[str, Any] = {}
         if if_match is not None:
             put_kwargs["mode"] = {"update": {"e_tag": if_match}}
@@ -373,10 +350,46 @@ class ObstoreAdapter:
         else:
             put_kwargs["mode"] = "overwrite"
 
-        try:
-            result = dict(self.store.put(key, payload, **put_kwargs) or {})
-        except Exception as exc:
-            raise map_obstore_error(exc, uri=ref.uri) from exc
+        with ExitStack() as resources:
+            if isinstance(data, (bytes, bytearray)):
+                payload: Any = bytes(data)
+                actual_digest = compute_sha256_bytes(payload)
+                total_size = len(payload)
+                if expected_digest is not None:
+                    verify_digest_value(expected_digest, actual_digest, label=ref.uri)
+            elif isinstance(data, Path) or hasattr(data, "read"):
+                # obstore reopens paths internally. Give it a private snapshot of
+                # the exact bytes verified, even if the caller replaces the path.
+                directory = resources.enter_context(tempfile.TemporaryDirectory())
+                payload = Path(directory) / "payload"
+                if isinstance(data, Path):
+                    info = LocalStorageProvider().put(
+                        StorageRef(scheme="file", location=str(payload)),
+                        data,
+                        expected_digest=expected_digest,
+                    )
+                    assert info.size is not None and info.digest is not None
+                    total_size, actual_digest = info.size, info.digest
+                else:
+
+                    def chunks():
+                        while block := data.read(_STREAM_CHUNK_BYTES):
+                            yield block.encode() if isinstance(block, str) else block
+
+                    staged, actual_digest = write_stream_atomic(
+                        chunks(),
+                        payload,
+                        overwrite=False,
+                        expected_digest=expected_digest,
+                        label=ref.uri,
+                    )
+                    total_size = staged.st_size
+            else:
+                raise StorageConfigError(f"Unsupported upload payload type: {type(data).__name__}.")
+            try:
+                result = dict(self.store.put(key, payload, **put_kwargs) or {})
+            except Exception as exc:
+                raise map_obstore_error(exc, uri=ref.uri) from exc
 
         etag = result.get("e_tag") or result.get("etag")
         if isinstance(etag, str):

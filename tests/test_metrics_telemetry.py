@@ -530,3 +530,69 @@ def test_metrics_and_sacct_defensive_edge_cases(tmp_path):
             "900", host=None, ssh_opts=slurm.SshOptions(), settle_delay_s=0.01
         )
     assert acct.state == "COMPLETED" and acct.max_rss_mb == 256.0
+
+
+@pytest.fixture
+def local_job(tmp_path):
+    script = tmp_path / "job.py"
+    script.write_text("# test")
+    app = App("attempts")
+
+    @app.function(image=Image.from_registry("python:3.11-slim"))
+    def task():
+        return 1
+
+    task.module_file = str(script)
+    app.bind("local", outputs_dir="out", repo_root=tmp_path)
+    return task, tmp_path / "out"
+
+
+def test_reattach_failed_build(local_job, monkeypatch):
+    from runplz.backends import local
+
+    task, out = local_job
+
+    def fail(*args):
+        raise subprocess.CalledProcessError(7, ["docker", "build"])
+
+    monkeypatch.setattr(local, "_build_image", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        task.remote()
+    handle = runs.reattach(out)
+    assert handle.poll()["state"] == "failed"
+    with pytest.raises(RuntimeError):
+        handle.wait(timeout_s=0)
+
+
+@pytest.mark.parametrize("first", [0, 137])
+def test_reused_output_takes_current_metrics(local_job, monkeypatch, first):
+    from runplz.backends import local
+
+    task, out = local_job
+    codes = iter([first, 137 - first])
+
+    def run(*args, **kwargs):
+        code = next(codes)
+        write_run_metrics(
+            out,
+            {
+                "exit_code": code,
+                "max_rss_mb": 200 if code == first else 10,
+                "backend_state": "failed" if code else "succeeded",
+            },
+        )
+        if code:
+            raise subprocess.CalledProcessError(code, ["docker", "run"])
+        return 1
+
+    monkeypatch.setattr(local, "run", run)
+    for code in (first, 137 - first):
+        if code:
+            with pytest.raises(subprocess.CalledProcessError):
+                task.remote()
+        else:
+            assert task.remote() == 1
+        result = runs.reattach(out).poll()
+        assert result["exit_code"] == code
+        assert result["state"] == ("failed" if code else "succeeded")
+        assert result["metrics"]["max_rss_mb"] == (200 if code == first else 10)

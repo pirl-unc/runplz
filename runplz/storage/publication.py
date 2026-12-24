@@ -790,20 +790,25 @@ def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationS
         raise StorageConfigError("OutputDestination names must be unique.")
 
 
-def _validate_manifest_targets(plans: Sequence[DestinationStatus]) -> None:
-    """Each destination needs its own commit marker, even for disjoint selections."""
+def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
+    """Reserve every payload and commit marker, including omitted retry destinations."""
     owners: dict[tuple[str, Optional[str]], str] = {}
     for plan in plans:
-        uri = plan.target_uri.rstrip("/")
-        if uri.startswith(("file://", "local://")):
-            key = ("file://" + uri.partition("://")[2], None)
-        else:
-            key = (uri, plan.profile_identity)
-        if key in owners:
-            raise StorageConfigError(
-                f"Destinations {owners[key]!r} and {plan.name!r} share a publication manifest."
-            )
-        owners[key] = plan.name
+        root = parse_ref(plan.target_uri, profile=plan.target_profile, kind="prefix")
+        provider, profile = resolve_provider(root)
+        local_root = provider.resolve_local_path(root, profile=profile)
+        entries = plan.inventory if plan.inventory is not None else plan.files
+        for path in (MANIFEST_FILENAME, *(item.path for item in entries)):
+            if local_root is not None:
+                key = (str((local_root / path).resolve()), None)
+            else:
+                key = (root.join(path).uri, plan.profile_identity)
+            if key in owners:
+                raise StorageConfigError(
+                    f"Destinations {owners[key]!r} and {plan.name!r} share a payload or manifest "
+                    f"at {path!r}."
+                )
+            owners[key] = plan.name
 
 
 def publish_outputs(
@@ -832,7 +837,7 @@ def publish_outputs(
 
     with telemetry.measure() as stats:
         plans = _plan_destinations(files, destinations, rid, aid, ephemeral_worker)
-        _validate_manifest_targets(plans)
+        _validate_output_layout(plans)
         statuses: list[DestinationStatus] = []
         for dest, plan in zip(destinations, plans):
             if plan.error is not None:
@@ -934,7 +939,7 @@ def _validate_retry(
 ) -> None:
     _validate_names(destinations)
     _validate_names(receipt.destinations)
-    _validate_manifest_targets(receipt.destinations)
+    _validate_output_layout(receipt.destinations)
     statuses = {s.name: s for s in receipt.destinations}
     for dest in destinations:
         old = statuses.get(dest.name)

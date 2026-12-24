@@ -48,9 +48,11 @@ Runplz. Republishing a directory skips both and writes a new manifest last.
 Nested files with the same name are ordinary artifacts. Filenames containing
 `#`, `?` or literal percent escapes survive a receipt round trip.
 
-Each destination needs a distinct manifest path, even when its filters
-select disjoint files. Runplz rejects duplicate attempt prefixes before
-publication and checks all recorded destinations on retry. New manifests
+Each selected file and manifest needs its own path. Runplz checks the
+entire layout before the first write, including destinations omitted from
+a retry. Local, worker and shared filesystem paths are compared on the
+publishing worker after resolving mount mappings and symlinks. Nested
+destinations are fine when their files and manifests remain distinct. New manifests
 retain the compute exit code for recovery after the worker exits.
 
 Use the original destination specifications. You can retry a subset by
@@ -98,6 +100,9 @@ For HTTP and HTTPS, use the exact version from `stat()` to pin a read.
 The final response must include the matching ETag or, when the server
 provides no ETag, the matching Last-Modified value. Whole-object S3
 downloads also reject partial responses and mismatched declared lengths.
+S3 range reads require a valid Content-Range and reject a conflicting
+response version. Cross-provider copies of lengthless HTTPS responses
+stream into a temporary file before upload.
 
 An SFTP directory sync fails if its source is missing or unreadable.
 An accessible empty directory is a valid zero-file transfer.
@@ -111,12 +116,32 @@ directory can select a different entry. **Refill single-input caches once
 online after upgrading to 5.25.2** before depending on offline reuse.
 Earlier entries cannot prove that their ranges came from one version.
 
-A partial download resumes only when its version, total size and saved
-byte count still match. Each range must match the selected version and
+In 5.25.3, fetch S3, R2 and B2 inputs without pinned digests online once
+before using them offline. Older cache entries could contain mixed ranges.
+A partial download resumes only when its version, total size, byte count
+and SHA-256 of the saved prefix match the checkpoint. Older partials
+without this checksum restart. Each range must match the selected version and
 cover the requested bytes for a known-length file. An HTTPS response with
 no declared length streams directly into the cache staging area on a
 fresh, unbudgeted fetch. To detect changes beyond the guarantees of a
 server's validators, supply a SHA-256 digest.
+
+`max_bytes_this_attempt` limits a single-reference fetch. A verified
+`MirrorSet` cache hit needs no transfer. On a miss, a budgeted mirror
+fetch raises `StorageUnsupportedError` before contacting any mirror
+because the transfer API cannot count bytes spent on failed mirrors.
+
+## Upload verification
+
+The standard S3 driver checks the ordered upload bytes against the
+preflight size and SHA-256 before completing multipart uploads. Part
+retries reuse the same bytes. It checks multipart completion and copy
+responses for XML errors even on HTTP 200. A rejected upload cannot
+produce a successful publication manifest.
+
+The optional obstore adapter uploads paths and streams from a private
+verified snapshot. Allow temporary disk space for one copy per active
+upload. The adapter removes each snapshot after success or failure.
 
 ## Conditional SSH and SFTP writes
 
