@@ -792,17 +792,23 @@ def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationS
 
 def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
     """Reserve every payload and commit marker, including omitted retry destinations."""
-    owners: dict[tuple[str, Optional[str]], str] = {}
+    owners: dict[tuple[tuple[str, Optional[str]], str], str] = {}
     for plan in plans:
         root = parse_ref(plan.target_uri, profile=plan.target_profile, kind="prefix")
         provider, profile = resolve_provider(root)
         local_root = provider.resolve_local_path(root, profile=profile)
+        namespace = (
+            ("file", None)
+            if local_root is not None
+            else provider.publication_namespace(root, profile=profile)
+        )
         entries = plan.inventory if plan.inventory is not None else plan.files
         for path in (MANIFEST_FILENAME, *(item.path for item in entries)):
             if local_root is not None:
-                key = (str((local_root / path).resolve()), None)
+                location = str((local_root / path).resolve())
             else:
-                key = (root.join(path).uri, plan.profile_identity)
+                location = root.join(path).location
+            key = (namespace, location)
             if key in owners:
                 raise StorageConfigError(
                     f"Destinations {owners[key]!r} and {plan.name!r} share a payload or manifest "

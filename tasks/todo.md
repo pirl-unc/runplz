@@ -1032,19 +1032,27 @@ The Linux container job exercises the real CLI on CI.
 
 ### 5.25.6 — Transfer integrity and publication identity
 
-- [ ] #408, #411. Route copies without a stable identity through a single
+- [x] #408, #411. Route copies without a stable identity through a single
   bounded stream. Verify pinned digests before changing a destination and
   preserve write conditions, cleanup and bounded memory.
-- [ ] #409, #410. Share GCS response checks across streams and buffered
+- [x] #409, #410. Share GCS response checks across streams and buffered
   reads. Reject contradictory generations and incomplete objects before
   commit. Invalidate prior unverified cache entries.
-- [ ] #412. Follow GCS rewrite continuations to a confirmed completion,
+- [x] #412. Follow GCS rewrite continuations to a confirmed completion,
   preserve preconditions and reject invalid or stalled responses.
-- [ ] #413. Compare canonical provider locations across publication plans
+- [x] #413. Compare canonical provider locations across publication plans
   including manifests, payloads and retries. Keep configuration identity
   checks for retry and preserve independent storage endpoints.
-- [ ] #415. Enforce transfer limits before unsafe reads. Verify behavior
+- [x] #415. Enforce transfer limits before unsafe reads. Verify behavior
   when an HTTP server ignores Range and ensure verified hits work offline.
+
+#### Review
+
+The 331 targeted tests passed, including all 33 new transfer cases and
+an optional obstore copy check. Twenty-two of the first thirty cases
+failed on the previous tree. Valid requests preserve conditions and
+invalid responses leave old files intact. The cache key changes for
+digest-free GCS references and staged copy costs are documented.
 
 For each release, update docs and version, run format, lint and the full
 test script, check CI, merge the tested tree and run deploy.sh from clean

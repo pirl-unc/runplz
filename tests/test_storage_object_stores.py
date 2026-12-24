@@ -262,7 +262,22 @@ class _FakeGCSTransport:
                 "etag": f"etag-{gen}",
                 "sha256": src["sha256"],
             }
-            return HttpResponse(200, {}, json.dumps({"done": True}).encode())
+            return HttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "done": True,
+                        "resource": {
+                            "bucket": db,
+                            "name": dk,
+                            "size": str(len(src["data"])),
+                            "generation": gen,
+                            "etag": f"etag-{gen}",
+                        },
+                    }
+                ).encode(),
+            )
 
         # List: /storage/v1/b/{bucket}/o
         if method == "GET" and len(parts) == 5 and parts[4] == "o":

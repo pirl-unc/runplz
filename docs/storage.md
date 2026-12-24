@@ -79,6 +79,13 @@ when the full original selection is verified. A retry can reuse matching
 files under `fail` and `skip_verified`. Only `conflict_policy="overwrite"`
 permits replacing different content or a conflicting manifest.
 
+Object-store destinations that share a service endpoint and object key
+must use separate payload and manifest paths, even if the profiles differ
+in project or signing settings. Retry still checks the original profile.
+
+GCS rewrites follow continuation tokens through completion and report the
+returned generation. For digest-pinned S3 and GCS copies, Runplz verifies a
+staged file before writing, including copies within one account.
 Cross-provider copies use temporary disk space for one verified file per
 active transfer. Lower `max_workers` or set `TMPDIR` on the recovery host
 when scratch space is limited. Local transfers stage beside the destination
@@ -101,8 +108,9 @@ The final response must include the matching ETag or, when the server
 provides no ETag, the matching Last-Modified value. Whole-object S3
 downloads also reject partial responses and mismatched declared lengths.
 S3 range reads require a valid Content-Range and reject a conflicting
-response version. Cross-provider copies of lengthless HTTPS responses
-stream into a temporary file before upload.
+response version. GCS checks generation headers and the declared
+download size before committing. Copies without a stable source version
+or digest use a single streaming download, including when the size is known.
 
 An SFTP directory sync fails if its source is missing or unreadable.
 An accessible empty directory is a valid zero-file transfer.
@@ -118,6 +126,8 @@ Earlier entries cannot prove that their ranges came from one version.
 
 In 5.25.3, fetch S3, R2 and B2 inputs without pinned digests online once
 before using them offline. Older cache entries could contain mixed ranges.
+After upgrading to 5.25.6, refill GCS inputs without pinned digests
+online once as well. Older entries could combine different generations.
 A partial download resumes only when its version, total size, byte count
 and SHA-256 of the saved prefix match the checkpoint. Older partials
 without this checksum restart. Each range must match the selected version and
@@ -126,7 +136,10 @@ no declared length streams directly into the cache staging area on a
 fresh, unbudgeted fetch. To detect changes beyond the guarantees of a
 server's validators, supply a SHA-256 digest.
 
-`max_bytes_this_attempt` limits a single-reference fetch. A verified
+`max_bytes_this_attempt` limits a single-reference fetch. When a server
+ignores a range request, a budgeted HTTPS fetch refuses full fallback even
+when enabled on the profile. Standard S3 and GCS range reads check the
+response status before consuming any data. A verified
 `MirrorSet` cache hit needs no transfer. On a miss, a budgeted mirror
 fetch raises `StorageUnsupportedError` before contacting any mirror
 because the transfer API cannot count bytes spent on failed mirrors.
