@@ -1,5 +1,7 @@
 """Ownership of attached output paths on the launcher."""
 
+__all__ = ["fresh_child", "attached_output", "collect_attempt"]
+
 import fcntl
 import os
 import sys

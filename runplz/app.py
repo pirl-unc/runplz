@@ -43,7 +43,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Union
 
-from runplz import _outputs, accelerators, monitor, performance
+from runplz import accelerators, monitor, output_paths, performance
 from runplz.backends import registry
 from runplz.backends.provisioning import CapacityExhausted, CloudCliError, ProvisioningError
 from runplz.config import (
@@ -992,7 +992,7 @@ class Function:
         invocation = monitor.Invocation(self)
         state.invocation = invocation
         if not invocation.dry_run:
-            spawn_out_rel, spawn_out_abs = _outputs.fresh_child(spawn_out_rel, spawn_out_abs)
+            spawn_out_rel, spawn_out_abs = output_paths.fresh_child(spawn_out_rel, spawn_out_abs)
 
         def _run_spawn() -> Any:
             from runplz.metrics import read_receipt_metrics
@@ -1180,7 +1180,9 @@ class Function:
 
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
             if not invocations[idx].dry_run:
-                shard_out_rel, shard_out_abs = _outputs.fresh_child(shard_out_rel, shard_out_abs)
+                shard_out_rel, shard_out_abs = output_paths.fresh_child(
+                    shard_out_rel, shard_out_abs
+                )
             shard_policy = policy
             if policy.checkpoint_uri is not None:
                 from runplz.storage.types import StorageRef
@@ -1716,7 +1718,7 @@ class App:
         ownership = (
             nullcontext(resolved_out)
             if dry_run or detached or invocation.pool
-            else _outputs.attached_output(resolved_out)
+            else output_paths.attached_output(resolved_out)
         )
         with ownership as owned:
             if owned != resolved_out:

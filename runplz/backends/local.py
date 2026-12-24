@@ -27,7 +27,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from runplz import _outputs, monitor
+from runplz import monitor, output_paths
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
 from runplz.storage.runtime import (
@@ -191,7 +191,7 @@ def run(
         if scratch_host is not None:
             shutil.rmtree(scratch_host, ignore_errors=True)
         if mount != host_out:
-            _outputs.collect_attempt(mount, host_out)
+            output_paths.collect_attempt(mount, host_out)
 
 
 def _build_image(image, repo: Path, tag: str):
