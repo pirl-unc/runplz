@@ -27,7 +27,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from runplz import monitor
+from runplz import monitor, output_paths
 from runplz.backends import docker
 from runplz.backends.listing import JobRecord
 from runplz.storage.runtime import (
@@ -106,10 +106,14 @@ def run(
     )
 
     resolved_volumes = resolve_volumes("local", raw_volumes, fn_name=function.name)
-    stage_ctx = stage_volumes_for_run(resolved_volumes) if resolved_volumes else None
     out_mounted_explicitly = any(rv.target == "/out" for rv in resolved_volumes)
     workspace_mounted_explicitly = any(rv.target == "/workspace" for rv in resolved_volumes)
     outputs = function_outputs(function)
+    if outputs and out_mounted_explicitly:
+        raise ValueError(
+            "Local publication needs a private /out. Mount the volume at another path."
+        )
+    stage_ctx = stage_volumes_for_run(resolved_volumes) if resolved_volumes else None
     run_id = (
         stage_ctx.run_id if stage_ctx is not None else (uuid.uuid4().hex[:12] if outputs else None)
     )
@@ -142,8 +146,11 @@ def run(
     ]
     if function.image.dockerfile is None and not workspace_mounted_explicitly:
         cmd += ["-v", f"{repo}:/workspace"]
+    # The publisher inventories all of /out. A collection directory can also
+    # contain previous runs, other jobs and their receipts.
+    mount = Path(tempfile.mkdtemp(dir=host_out, prefix=".attempt-")) if outputs else host_out
     if not out_mounted_explicitly:
-        cmd += ["-v", f"{host_out}:/out"]
+        cmd += ["-v", f"{mount}:/out"]
     if scratch_host is not None:
         cmd += ["-v", f"{scratch_host}:/scratch:rw"]
     if stage_ctx is not None:
@@ -183,6 +190,8 @@ def run(
             stage_ctx.cleanup()
         if scratch_host is not None:
             shutil.rmtree(scratch_host, ignore_errors=True)
+        if mount != host_out:
+            output_paths.collect_attempt(mount, host_out)
 
 
 def _build_image(image, repo: Path, tag: str):

@@ -1140,3 +1140,59 @@ truncation, changed versions, excess content and a digest mismatch.
 The compatibility test reproduced AttributeError before the fix. The
 original method now archives the failed directory and updates the index
 under the pool lock. Both retry paths use the same rename operation.
+
+## 5.25.10 core review
+
+- [x] Compare documented behavior with dispatch, retry, worker and result-handling code.
+- [x] Exercise valid inputs and counterexamples on the published wheel with local
+  temporary files, deterministic coordination and a fake backend. No real jobs.
+- [x] Check existing issues, file confirmed failures with controls, then prioritize
+  shared fixes that keep the current API readable. Keep production files unchanged.
+
+### Review findings
+
+Reproduced eight bugs and one preflight gap on the 5.25.10 wheel after
+checking its SHA-256 against the published release metadata. Used temporary
+local destinations, fake backend calls and simulated Docker commands.
+No real jobs were submitted. Verified the titles, bodies and open state of
+pirl-unc/runplz#435 through #443.
+
+- Prioritize private attempt directories and result ownership (#435, #436).
+- Capture the binding, validated inputs and prepared image at submission
+  (#437, #439, #442, #443). Keep the public call methods unchanged.
+- Separate job retries from receipt persistence and preserve resource
+  minimums (#438, #440). Treat cancellation as completion in gather (#441).
+
+Review only. No production changes, PR or release.
+
+## Core reliability releases
+
+Keep the public App and Function methods and the usual collection paths.
+Exercise each counterexample offline against the prior behavior, then test
+the shared boundary. Release the following changes in dependency order.
+
+- [x] 5.25.11 (#435, #436). Give attached jobs exclusive output ownership.
+  Use fresh directories for overlapping calls and reused shards. Keep a
+  private source for each local publication attempt and collect into the
+  requested path without clearing it. Test overlaps, retry, stale files,
+  public receipts, dry runs and unrelated sentinels.
+- [ ] 5.25.12 (#437, #439, #442, #443). Capture the bound app, function,
+  arguments and prepared Docker image at submission. Bind arguments and
+  validate RPC dictionaries before work starts. Exercise rebinding,
+  interleaved builds, mixed dictionary keys and invalid batches.
+- [ ] 5.25.13 (#438, #440). Separate backend failure from postprocessing.
+  Preserve primary errors and monotonic resource requests. Count calls on
+  write failures and check caps below, equal to and above the current floor.
+- [ ] 5.25.14 (#441). Wait on completion callbacks with one deadline.
+  Cover queued cancellation before and during gather, live siblings,
+  ordering, duplicates and ordinary timeout behavior.
+- [ ] Per change run format, lint, tests and CI. Merge via PR, deploy
+  from clean main, check the tagged artifacts and review open issues.
+
+### 5.25.11 review
+
+Four cases failed before the change. The same three event-controlled
+overlaps and local publication retry now pass with independent results
+and receipts, a current-only publication and an intact sentinel. All
+105 focused tests passed. Collection preserves prior files and requires
+a separate mount for input volumes when publishing locally.
