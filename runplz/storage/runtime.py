@@ -24,6 +24,7 @@ __all__ = [
     "write_rpc_result",
     "read_rpc_result",
     "clear_rpc_result",
+    "archive_attempt_output",
     "normalize_outputs",
     "validate_outputs",
     "function_outputs",
@@ -52,6 +53,7 @@ import re
 import sys
 import tempfile
 import threading
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
@@ -179,6 +181,11 @@ def read_rpc_result(outputs_dir: Union[str, Path]) -> tuple[bool, Any]:
     if not isinstance(raw, dict) or raw.get("serializable") is not True or "value" not in raw:
         return False, None
     return True, decode_rpc_value(raw["value"])
+
+
+def archive_attempt_output(path: Path, attempt: int) -> Path:
+    """Move failed output aside without deleting its contents."""
+    return path.rename(path.with_name(f"{path.name}.attempt-{attempt}-{uuid.uuid4().hex}"))
 
 
 def clear_rpc_result(outputs_dir: Union[str, Path]) -> None:

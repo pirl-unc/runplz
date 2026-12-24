@@ -173,10 +173,13 @@ class WorkerPool:
         with self._lock:
             self._warming.discard(future)
 
-    def record_archive(self, path, archived):
-        """Keep the pool's output index in sync after a retry."""
+    def archive_attempt(self, path, attempt):
+        """Preserve the failed output and keep the pool's output index in sync."""
+        from runplz.storage.runtime import archive_attempt_output
+
         with self._lock:
-            self.outputs[self.outputs.index(path)] = archived
+            index = self.outputs.index(path)
+            self.outputs[index] = archive_attempt_output(path, attempt)
 
     def __exit__(self, *exc):
         with self._lock:

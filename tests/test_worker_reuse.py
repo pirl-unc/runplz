@@ -461,3 +461,16 @@ def test_gcp_driver_check_before_staging(vm, monkeypatch, warm):
     assert not vm.calls and not ssh.rsync_up.called and not ssh.ensure_docker.called
     assert verify.call_args.args[2] == 595 and 0 < verify.call_args.kwargs["timeout_s"] <= 60
     assert "--image-project=ubuntu-os-accelerator-images" in vm.creates[0]
+
+
+def test_archive_attempt_preserves_pool_contract(tmp_path):
+    pool = workers.WorkerPool(App("archive"), WorkerReuse(120, 30))
+    path = tmp_path / "shard"
+    path.mkdir()
+    (path / "partial").write_bytes(b"saved")
+    pool.outputs.append(path)
+    pool.archive_attempt(path=path, attempt=1)
+    (archived,) = pool.outputs
+    assert archived.name.startswith("shard.attempt-1-")
+    assert not path.exists()
+    assert (archived / "partial").read_bytes() == b"saved"

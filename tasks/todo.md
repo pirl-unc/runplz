@@ -1130,3 +1130,13 @@ fallback behavior. The final 16 cases pass in a 397-test selection.
 For 8,388,609 bytes, cache GETs fell from nine to one and copy GETs from
 two to one. Tests include loss of range support partway through resume,
 truncation, changed versions, excess content and a digest mismatch.
+
+### Compatibility follow-up
+
+- [x] #434. Restore WorkerPool.archive_attempt(path, attempt), share the
+  archive operation between both retry paths and compare signatures with
+  5.25.6. Test the method with real local files before shipping 5.25.10.
+
+The compatibility test reproduced AttributeError before the fix. The
+original method now archives the failed directory and updates the index
+under the pool lock. Both retry paths use the same rename operation.
