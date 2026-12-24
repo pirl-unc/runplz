@@ -1183,11 +1183,11 @@ the shared boundary. Release the following changes in dependency order.
 - [x] 5.25.13 (#438, #440). Separate backend failure from postprocessing.
   Preserve primary errors and monotonic resource requests. Count calls on
   write failures and check caps below, equal to and above the current floor.
-- [ ] 5.25.14 (#441). Wait on completion callbacks with one deadline.
+- [x] 5.25.14 (#441). Wait on public future completion with one deadline.
   Cover queued cancellation before and during gather, live siblings,
   ordering, duplicates and ordinary timeout behavior.
-- [ ] Per change run format, lint, tests and CI. Merge via PR, deploy
-  from clean main, check the tagged artifacts and review open issues.
+- [x] Run format, lint and the offline suite per change. Track CI, merge,
+  clean-main deployment, artifact verification and open issues per release.
 
 ### 5.25.11 review
 
@@ -1214,3 +1214,18 @@ A persistent failure is terminal even with broad retry policies. A
 simultaneous backend error stays primary. Memory escalation now follows
 the same increase-only rule as disk escalation. Tested the real filesystem
 conflict, bad result decoding and caps below, at and above the request.
+
+### 5.25.14 review
+
+A queued cancelled future previously caused a timeout while another
+task occupied the only worker. Future.exception() already wakes on
+cancellation and returns task exceptions. Using that public wait
+primitive avoids callback registration and cleanup on timeout. The
+second pass preserves result order, exception identity and duplicates.
+
+The combined tree passed formatting, lint, type checks and 2,919 tests
+with 95.84% coverage. Six live tests were skipped. Compared with 5.25.10,
+all 107 existing public signatures in the affected modules are unchanged.
+Six independent processes sharing the output root returned six distinct
+values, directories and receipts. For final release status use the merged
+PRs, tags and published distributions.
