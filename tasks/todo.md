@@ -1057,3 +1057,55 @@ digest-free GCS references and staged copy costs are documented.
 For each release, update docs and version, run format, lint and the full
 test script, check CI, merge the tested tree and run deploy.sh from clean
 main. Verify both PyPI files and the tag. Record release gates on each PR.
+
+## 5.25.6 follow-up review
+
+- [x] Compare documented guarantees with publication retry, checkpoint dispatch and storage behavior.
+- [x] Exercise counterexamples off cloud with small disposable fixtures and positive controls. Verify any issue against the released package.
+- [x] Check for duplicates in the tracker, file confirmed bugs and summarize severity, scope and limits.
+
+This is an audit only. Keep the main checkout unchanged. Test failures should demonstrate user-visible behavior on valid inputs and separate the source of the failure from the symptoms.
+
+#### Review
+
+Filed #420–429 against the PyPI wheel after checking its digest. The most
+urgent work is to prevent cleanup of shared job directories, bind storage
+operations to effective endpoints, and isolate checkpoint staging. The
+other findings concern range consistency, filesystem name equivalence,
+Drive mounts and repeated fallback downloads. Simulated providers, local
+files and Colab dry runs kept all tests offline. Cleanup was intercepted.
+No production changes were requested for this review.
+
+## Reliability wave starting at 5.25.6
+
+Keep the current public methods and options. Put invariants at the point
+where the program has enough information to enforce them. No new user
+flags. Use offline reproductions, real local files and injected transports.
+
+- [x] 5.25.7 — #426, #421, #427, #428. Validate attempt directories once
+  for spawn, map and starmap. Permit cleanup only in a dedicated child.
+  Give managed checkpoints a fresh restore area. Leave explicit worker
+  directories under caller control. Resolve Drive at the effective mount.
+  Reject ambiguous sync paths before the first write or state change.
+- [ ] 5.25.8 — #420, #425, #424. Resolve the effective storage service
+  consistently for cache entries, retries and retention. Compare local
+  destination aliases according to the actual filesystem. Test both kinds
+  of case sensitivity and a changed endpoint with no live cloud requests.
+- [ ] 5.25.9 — #422, #423. Share the immutable-version rule and compare
+  ranged responses with the expected whole size before any commit.
+  Check resumed and fresh downloads and copies. Avoid reusing unsafe hits.
+- [ ] 5.25.10 — #429. Allow a single streaming full download if a server
+  ignores Range and fallback is enabled. Bound memory, preserve byte
+  budgets and verify version, size and digest before publishing.
+
+For each PR, reproduce failures, verify controls and prior behavior, update
+docs and version, run format, lint, tests and CI. Merge only the tested
+tree. Deploy from clean main. Verify tags, PyPI artifacts and the remaining
+issue queue. Record the results on each PR and summarize below.
+
+
+### 5.25.7 review
+
+All 17 new regression cases failed on 5.25.6. All 227 focused cases
+passed with the changes. The retry test also checks that failed output is
+preserved. Restore errors now stop the attempt before sync starts.

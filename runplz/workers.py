@@ -173,10 +173,8 @@ class WorkerPool:
         with self._lock:
             self._warming.discard(future)
 
-    def archive_attempt(self, path, attempt):
-        """Preserve a failed shard's receipt and output instead of clearing it for retry."""
-        archived = path.with_name(path.name + f".attempt-{attempt}-{uuid.uuid4().hex}")
-        path.rename(archived)
+    def record_archive(self, path, archived):
+        """Keep the pool's output index in sync after a retry."""
         with self._lock:
             self.outputs[self.outputs.index(path)] = archived
 

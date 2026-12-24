@@ -821,24 +821,9 @@ def coerce_sync_ref(raw: Any, *, drive_mount_point: Optional[str] = None) -> Sto
 
 
 def _child_sync_ref(base_ref: StorageRef, rel_posix: str) -> StorageRef:
-    clean_rel = rel_posix.lstrip("/")
-    if base_ref.scheme in ("file", "local"):
-        dest_path = str(Path(base_ref.location) / clean_rel)
-        return StorageRef(
-            scheme=base_ref.scheme,
-            location=dest_path,
-            provider=base_ref.provider,
-            profile=base_ref.profile,
-            kind="file",
-        )
-    base_loc = base_ref.location.rstrip("/")
-    return StorageRef(
-        scheme=base_ref.scheme,
-        location=f"{base_loc}/{clean_rel}" if base_loc else clean_rel,
-        provider=base_ref.provider,
-        profile=base_ref.profile,
-        kind="file",
-    )
+    if "\\" in rel_posix or rel_posix.rstrip() != rel_posix:
+        raise StorageConfigError(f"Cannot represent sync path {rel_posix!r} without changing it.")
+    return base_ref.join(rel_posix, kind="file")
 
 
 def _relative_entry_path(base_ref: StorageRef, entry_ref: StorageRef) -> Optional[str]:
@@ -920,7 +905,8 @@ def sync_dir_to_uri(
     ref = coerce_sync_ref(raw_target)
     provider, profile = resolve_provider(ref)
     root = local_dir.resolve()
-    uploaded = 0
+    # Validate every selected name before committing files or incremental state.
+    pending = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d != ".runplz")
         for fname in sorted(filenames):
@@ -939,12 +925,12 @@ def sync_dir_to_uri(
             sig = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
             if state is not None and state.get(rel) == sig:
                 continue
-            dest_ref = _child_sync_ref(ref, rel)
-            provider.put(dest_ref, path, overwrite=True, profile=profile)
-            if state is not None:
-                state[rel] = sig
-            uploaded += 1
-    return uploaded
+            pending.append((path, rel, sig, _child_sync_ref(ref, rel)))
+    for path, rel, sig, dest_ref in pending:
+        provider.put(dest_ref, path, overwrite=True, profile=profile)
+        if state is not None:
+            state[rel] = sig
+    return len(pending)
 
 
 class PeriodicDirSyncer:

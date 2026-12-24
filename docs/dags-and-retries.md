@@ -68,7 +68,7 @@ Every attempt injects retry metadata into the worker environment across all back
 - `RUNPLZ_ATTEMPT` — 1-based attempt number (`1`, `2`, ...)
 - `RUNPLZ_MAX_ATTEMPTS` — total configured attempts (`max_retries + 1`)
 - `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `oom`, `timeout`, or `error`) when `attempt > 1`
-- `RUNPLZ_CHECKPOINT_DIR` — worker directory synced to/from `Retries(checkpoint_uri=...)` (defaults to `$RUNPLZ_OUT/checkpoints`)
+- `RUNPLZ_CHECKPOINT_DIR` — worker directory synced to/from `Retries(checkpoint_uri=...)` (read this variable in the job)
 
 When `checkpoint_uri` is set (`r2://`, `s3://`, `gs://`, `drive://`, `file://`, local path, or `storage.ref(...)`), `runplz` automatically forwards matching credentials/profiles, pre-stages existing checkpoints into `$RUNPLZ_CHECKPOINT_DIR` before your function starts, and syncs new/modified files back periodically, on `SIGTERM`, and on exit.
 
@@ -77,6 +77,18 @@ For `map` and `starmap`, each shard gets a stable directory such as
 that shard reuse the same directory. Use a separate root for each independent
 batch and preserve input order when resuming. A single `remote` or `spawn`
 uses the configured root directly, even with zero retries.
+
+Runplz starts each managed restore in a fresh directory. It uses
+`$RUNPLZ_OUT/checkpoints` when available and a unique sibling on reuse.
+If you set `checkpoint_dir`, dedicate it to one checkpoint source.
+A restore error stops the attempt before user code or upload can run.
+Sync rejects names that would change in storage, including trailing
+whitespace and backslashes. Colab respects the configured Drive mount.
+
+Use a dedicated subdirectory for each spawned or mapped job. A retry
+keeps the failed directory beside it with an `.attempt-N-<id>` suffix.
+Allow disk space for those attempts. Dot paths and symlink aliases are
+rejected before dispatch.
 
 Checkpoint restore lists only descendants of the configured directory.
 Final sync also detects files replaced with the same size and modification time.

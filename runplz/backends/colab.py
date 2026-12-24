@@ -1476,7 +1476,9 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
                 list(cfg.sync_outputs_patterns)
             )
     ckpt_uri = getattr(getattr(function, "retries", None), "checkpoint_uri", None)
-    if isinstance(ckpt_uri, str) and ckpt_uri.strip().lower().startswith("drive://"):
+    if getattr(ckpt_uri, "scheme", None) == "drive" or (
+        isinstance(ckpt_uri, str) and ckpt_uri.strip().lower().startswith("drive://")
+    ):
         need_drive_mount = True
     if need_drive_mount or cfg.mount_drive:
         extra_sync_env["RUNPLZ_DRIVE_MOUNT_POINT"] = cfg.drive_mount_point
