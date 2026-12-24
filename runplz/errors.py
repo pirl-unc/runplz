@@ -13,6 +13,8 @@ resource-escalation logic can distinguish:
 from __future__ import annotations
 
 __all__ = [
+    "FinalizationError",
+    "on_completion",
     "JobFailureError",
     "OutOfMemoryError",
     "DiskFullError",
@@ -21,6 +23,8 @@ __all__ = [
     "classify_failure",
 ]
 
+import sys
+from contextlib import contextmanager
 from typing import Optional
 
 _OOM_STATES = frozenset({"OUT_OF_MEMORY", "OOM", "OOMKILLED", "OOM_KILL"})
@@ -59,6 +63,28 @@ _PREEMPTED_MARKERS = (
     "inputcancellation",
     "node_fail",
 )
+
+
+class FinalizationError(RuntimeError):
+    """The backend completed but the launcher could not finalize its output."""
+
+
+@contextmanager
+def on_completion(finalize):
+    """Finalize once. Never replace a backend error or turn cleanup into a job retry."""
+    primary = None
+    try:
+        yield
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            finalize(primary)
+        except Exception as exc:
+            if primary is None:
+                raise FinalizationError(f"Job completed but finalization failed: {exc}") from exc
+            print(f"[runplz] Job finalization also failed: {exc}", file=sys.stderr, flush=True)
 
 
 class JobFailureError(RuntimeError):

@@ -324,6 +324,8 @@ class Invocation:
         self.emit("retrying", attempt=attempt)
 
     def start(self, out, attempt):
+        self.attempt = attempt
+        self.started_mono = time.monotonic()
         self.channel.begin(out, self.identity["invocation_id"], attempt)
         self.receipt = out / ".runplz/run.json"
         self.receipt_before = _signature(self.receipt)
@@ -334,6 +336,43 @@ class Invocation:
         self.placements = []
         self.emit("provisioning", attempt=attempt, started_at=time.time())
         self.token = _ACTIVE.set(self)
+
+    def record(self, function, owned, detached, run_exc):
+        """Finish lifecycle tracking and combine current worker and launcher measurements."""
+        from runplz import performance
+        from runplz.metrics import merge_metrics, read_run_metrics, update_receipt_metrics
+
+        attached = not detached and not self.dry_run
+        metrics = (read_run_metrics(owned) or {}) if attached else {}
+        execution = self.finish(detached, run_exc, metrics)
+        if attached and function.workload is not None:
+            # Accelerator requirements have already been compiled to concrete placements.
+            count = (
+                function.accelerator.count
+                if function.accelerator
+                else (function.min_gpus if function.gpu or function.min_gpu_memory else 0)
+            )
+            execution["performance_sample"] = performance.observe(
+                function.workload, execution, metrics, expected_count=count
+            )
+        if detached and not self.dry_run and run_exc is None:
+            from runplz.metrics import record_execution
+
+            record_execution(owned, execution)
+        if attached and owned.is_dir():
+            elapsed_s = round(max(0.0, time.monotonic() - self.started_mono), 3)
+            fallback = {
+                "elapsed_seconds": elapsed_s,
+                "backend_state": "succeeded" if run_exc is None else "failed",
+            }
+            update_receipt_metrics(
+                owned,
+                merge_metrics(fallback, metrics, {"attempts": self.attempt}),
+                backend=self.identity["backend"],
+                function=function.name,
+                execution=execution,
+                reuse_receipt=self.has_new_receipt(),
+            )
 
     def has_new_receipt(self) -> bool:
         """Only a receipt written by this attempt can contribute backend metrics."""

@@ -344,7 +344,11 @@ def update_receipt_metrics(
                 merged.pop(field, None)
         receipt["execution"] = execution
     receipt["metrics"] = merged
-    atomic_write_json(receipt_path, receipt)
+    # Only the idempotent local write may be repeated after compute finishes.
+    try:
+        atomic_write_json(receipt_path, receipt)
+    except OSError:
+        atomic_write_json(receipt_path, receipt)
     return merged
 
 
