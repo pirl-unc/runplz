@@ -1683,6 +1683,9 @@ class App:
                 f"to the remote and locates the script inside it, so the script "
                 f"must live under it."
             )
+        # env and secrets may have been edited since decoration. Check them
+        # before a batch can allocate workers.
+        _validate_secrets(function.name, function.secrets, env_keys=function.env)
         concrete, _ = accelerators.resolve(function, self._backend)
         if registry.get(self._backend).stages_with_rsync and not getattr(
             self.resolve_config(self._backend, concrete), "dry_run", False

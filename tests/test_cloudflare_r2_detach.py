@@ -162,12 +162,8 @@ def test_detached_cloudflare_validation_guards(tmp_path):
     with pytest.raises(ValueError, match="require an R2 bucket mounted at '/out'"):
         fn_no_vol.remote()
 
-    app_env, fn_env = _make_app_fn(
-        tmp_path, volumes={"/out": "my-r2"}, env={"RUNPLZ_OUT": "/custom"}
-    )
-    app_env.bind("cloudflare", detach=True, repo_root=tmp_path)
-    with pytest.raises(ValueError, match="set RUNPLZ_OUT to their own run-specific path"):
-        fn_env.remote()
+    with pytest.raises(ValueError, match="RUNPLZ_OUT"):
+        _make_app_fn(tmp_path, volumes={"/out": "my-r2"}, env={"RUNPLZ_OUT": "/custom"})
 
 
 def test_detached_cloudflare_full_lifecycle_status_tail_kill_and_collect(

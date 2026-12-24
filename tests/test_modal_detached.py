@@ -190,6 +190,7 @@ def test_detach_rejects_output_env_override_and_non_bool(tmp_path, sdk):
     fn.env["RUNPLZ_OUT"] = "/somewhere/else"
     with pytest.raises(ValueError, match="RUNPLZ_OUT"):
         backend.run(app, fn, [], {})
+    del fn.env["RUNPLZ_OUT"]
     with pytest.raises(ValueError, match="bool"):
         backend.run(app, fn, [], {}, detach="yes")
 

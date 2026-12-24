@@ -1229,3 +1229,49 @@ all 107 existing public signatures in the affected modules are unchanged.
 Six independent processes sharing the output root returned six distinct
 values, directories and receipts. For final release status use the merged
 PRs, tags and published distributions.
+
+## 5.25.14 follow-up audit
+
+- [x] Trace result, retry, publication and lifecycle ownership across overlapping
+  and sequential jobs. Review worker-side exit behavior and cancellation.
+- [x] Reproduce candidates on the verified wheel with isolated temporary paths,
+  in-process backend doubles and controlled ordering. No real cloud jobs.
+- [x] Cross-check the tracker. File distinct confirmed failures with controls
+  and identify the smallest shared fixes. Keep production code unchanged.
+
+### Follow-up review
+
+Filed #448–#459. Prioritize binding live actions and collection to one
+job, retaining authoritative scheduler outcomes and keeping backend
+collection errors outside compute retries. Test ancestor ownership and
+volume isolation. Restore checkpoints from complete listings into
+distinct paths, track unchanged files, and protect the validated RPC
+fields. Used the matching published wheel, no live scheduler, provider
+or Docker actions. This audit changes no production files.
+
+## Runplz 5.25.15–18 reliability plan
+
+Preserve existing call signatures. Use shared checks at the boundaries
+where a validated call becomes worker inputs, execution becomes delivery,
+a listing becomes files, and a path becomes an action on a specific job.
+
+- [x] 5.25.15 #457. Reserve the bootstrap identity, arguments and owned
+  paths across env, secrets, overrides and backend preparation. Reject a
+  collision before submission. Keep documented tuning fields available.
+- [ ] 5.25.16 #448 #451 #452 #458. Require evidence of Slurm completion,
+  preserve explicit failure and uncertain states, and prevent resubmission
+  on backend collection errors. Give attached Modal volumes a path per
+  attempt. Keep process outcomes separate from callable metrics.
+- [ ] 5.25.17 #454 #455 #456. Validate whole listings and local path
+  uniqueness before materialization. Only sync changed checkpoint files
+  and protect concurrent updates using provider versions where supported.
+- [ ] 5.25.18 #449 #450 #453 #459. Pin handles to a job and provider,
+  tie collection to current receipts, and establish ownership before work.
+  Reserve directory subtrees across retries without moving another job.
+- [ ] Repeat the offline reproductions and review public behavior. Run
+  format, lint and full tests per PR, then CI, clean-main deployment,
+  package verification and the final tracker review. Never launch live jobs.
+
+### 5.25.15 review
+
+Shared dispatch checks reject all ten owned fields and leave tuning keys available. 136 focused tests passed, including the detached backend guards.
