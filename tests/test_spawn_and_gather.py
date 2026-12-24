@@ -254,6 +254,8 @@ def test_spawn_with_retries_and_oom_memory_escalation(tmp_path: Path, monkeypatc
     val = fut.get()
     assert val == {"ok": "sample-1", "mem": 32.0}
     assert seen_mem == [16, 32.0]
+    (archived,) = fut.outputs_dir.parent.glob("heavy.attempt-1-*")
+    assert (archived / "stale.txt").read_text() == "partial"
     assert fut.attempts == 2
     assert fut.metrics is not None
     assert fut.metrics["attempts"] == 2

@@ -584,3 +584,107 @@ def test_final_sync_detects_replacement_with_preserved_timestamp(tmp_path):
     assert sync.stop() == 1
     assert (remote / "latest").read_bytes() == b"new"
     assert sync.flush() == 0
+
+
+@pytest.mark.parametrize("method", ["spawn", "map", "starmap"])
+@pytest.mark.parametrize("subdir", [".", "././", "alias", "alias/child"])
+def test_shard_requires_own_output_directory(tmp_path, method, subdir):
+    app = App("isolated")
+
+    @app.function(image=Image.from_registry("python:3.12-slim"))
+    def job(i):
+        return i
+
+    script = tmp_path / "job.py"
+    script.touch()
+    job.module_file = str(script)
+    app.bind("local", repo_root=tmp_path)
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "alias").symlink_to(root, target_is_directory=True)
+    backend = mock.Mock()
+    with mock.patch.object(registry, "load", return_value=backend):
+        with pytest.raises(ValueError, match="safe relative path"):
+            if method == "spawn":
+                job.spawn(1, outputs_subdir=subdir)
+            else:
+                getattr(job, method)(
+                    [1] if method == "map" else [(1,)], outputs_subdir_template=subdir
+                )
+    backend.prepare_fanout.assert_not_called()
+    backend.run.assert_not_called()
+    app.shutdown_spawn_pool()
+
+
+@pytest.mark.parametrize("as_ref", [True, False])
+def test_colab_binds_checkpoint_to_effective_drive_mount(tmp_path, as_ref):
+    config = ColabConfig(dry_run=True, drive_mount_point="/content/custom")
+    app = App("drive", colab_config=config)
+
+    @app.function(image=Image.from_registry("python:3.12-slim"))
+    def job(i):
+        return i
+
+    script = tmp_path / "job.py"
+    script.touch()
+    job.module_file = str(script)
+    app.bind("colab", repo_root=tmp_path)
+    target = "drive://MyDrive/ckpt"
+    policy = Retries(0, checkpoint_uri=storage.ref(target) if as_ref else target)
+    with mock.patch(
+        "runplz.storage.runtime.build_bootstrap_env", wraps=build_bootstrap_env
+    ) as build:
+        job.map([1], retries=policy)
+    env = build.call_args.kwargs["user_env"]
+    assert env["RUNPLZ_DRIVE_MOUNT_POINT"] == "/content/custom"
+    assert (
+        json.loads(env["RUNPLZ_CHECKPOINT_REF"])["location"]
+        == "/content/custom/MyDrive/ckpt/shard-0000/"
+    )
+    assert env["RUNPLZ_CHECKPOINT_URI"] == "file:///content/custom/MyDrive/ckpt/shard-0000/"
+
+
+@pytest.mark.parametrize("alias", ["report ", "sub\\file"])
+def test_sync_refuses_lossy_names_before_first_upload(tmp_path, alias):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "report").write_text("good")
+    (src / alias).write_text("other")
+    dst = tmp_path / "dst"
+    state = {}
+    with pytest.raises(storage.StorageConfigError, match="represent"):
+        sync_dir_to_uri(src, str(dst), state=state)
+    assert not dst.exists() and not state
+    assert sync_dir_to_uri(src, str(dst), include=("report",), state=state) == 1
+    assert (dst / "report").read_text() == "good"
+
+
+def test_checkpoint_staging_is_fresh_even_on_reused_worker(tmp_path, monkeypatch):
+    script = tmp_path / "job.py"
+    script.write_text("""
+import os
+from pathlib import Path
+from runplz import App,Image
+app=App("read")
+@app.function(image=Image.from_registry("python:3.12-slim"))
+def job():
+    file=Path(os.environ["RUNPLZ_CHECKPOINT_DIR"])/"latest"
+    return file.read_text() if file.exists() else "clean"
+""")
+    out = tmp_path / "out"
+    out.mkdir()
+    a, b = tmp_path / "first", tmp_path / "second"
+    a.mkdir()
+    (a / "latest").write_text("first")
+    for k, v in dict(SCRIPT=script, FUNCTION="job", OUT=out, CHECKPOINT_INTERVAL=0).items():
+        monkeypatch.setenv("RUNPLZ_" + k, str(v))
+    monkeypatch.delenv("RUNPLZ_CHECKPOINT_DIR", raising=False)
+    for root, expected in ((a, "first"), (b, "clean"), (a, "first")):
+        monkeypatch.setenv("RUNPLZ_CHECKPOINT_URI", str(root))
+        bootstrap.main()
+        assert json.loads((out / ".runplz/result.json").read_text())["value"] == expected
+    assert not (b / "latest").exists()
+    assert (out / "checkpoints/latest").read_text() == "first"
+    with mock.patch("runplz.storage.runtime.sync_dir_from_uri", side_effect=OSError("offline")):
+        with pytest.raises(OSError, match="offline"):
+            bootstrap.main()

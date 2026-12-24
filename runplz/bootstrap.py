@@ -71,6 +71,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -263,6 +264,7 @@ def main():
     sync_out_path = Path(raw_out_for_sync) if raw_out_for_sync else Path("/out")
     active_syncers: list[object] = []
 
+    raw_ckpt_dir = os.environ.get("RUNPLZ_CHECKPOINT_DIR", "").strip()
     raw_ckpt_ref = os.environ.get("RUNPLZ_CHECKPOINT_REF", "").strip()
     raw_ckpt_uri = os.environ.get("RUNPLZ_CHECKPOINT_URI", "").strip()
     if raw_ckpt_ref or raw_ckpt_uri:
@@ -272,23 +274,21 @@ def main():
         ckpt_target: object = (
             StorageRef.from_dict(json.loads(raw_ckpt_ref)) if raw_ckpt_ref else raw_ckpt_uri
         )
-        raw_ckpt_dir = os.environ.get("RUNPLZ_CHECKPOINT_DIR", "").strip()
-        ckpt_dir = Path(raw_ckpt_dir) if raw_ckpt_dir else (sync_out_path / "checkpoints")
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        if raw_ckpt_dir:
+            ckpt_dir = Path(raw_ckpt_dir)
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            # Never overlay another invocation's checkpoints, even on a reused mount.
+            ckpt_dir = sync_out_path / "checkpoints"
+            try:
+                ckpt_dir.mkdir(parents=True)
+            except FileExistsError:
+                ckpt_dir = Path(tempfile.mkdtemp(prefix="checkpoints-", dir=sync_out_path))
+        # A partial restore must never become the next successful checkpoint.
+        restored = sync_dir_from_uri(ckpt_target, ckpt_dir)
+        if restored:
+            print(f"[runplz] restored {restored} checkpoint file(s) into {ckpt_dir}", flush=True)
         os.environ["RUNPLZ_CHECKPOINT_DIR"] = str(ckpt_dir)
-        try:
-            restored = sync_dir_from_uri(ckpt_target, ckpt_dir)
-            if restored:
-                print(
-                    f"[runplz] restored {restored} checkpoint file(s) into {ckpt_dir}",
-                    flush=True,
-                )
-        except Exception as ckpt_exc:
-            print(
-                f"[runplz] warning: checkpoint pre-stage failed: {ckpt_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
         ckpt_interval = float(os.environ.get("RUNPLZ_CHECKPOINT_INTERVAL", "300") or 0)
         ckpt_syncer = PeriodicDirSyncer(
             ckpt_dir,
@@ -371,6 +371,9 @@ def main():
                 pass
         for syncer in active_syncers:
             getattr(syncer, "stop")()
+
+        if not raw_ckpt_dir:
+            os.environ.pop("RUNPLZ_CHECKPOINT_DIR", None)
 
         # Record worker resource telemetry before output publication so direct
         # outputs and metadata-only syncs both carry .runplz/metrics.json (#259).

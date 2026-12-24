@@ -32,7 +32,6 @@ import math
 import os
 import random
 import re
-import shutil
 import sys
 import threading
 import time
@@ -770,7 +769,10 @@ class Function:
         if policy.checkpoint_uri is not None:
             from runplz.storage.runtime import ENV_CHECKPOINT_REF, coerce_sync_ref
 
-            ref = coerce_sync_ref(policy.checkpoint_uri)
+            mount = None
+            if self.app._backend == "colab":
+                mount = self.app.resolve_config("colab", fn).drive_mount_point
+            ref = coerce_sync_ref(policy.checkpoint_uri, drive_mount_point=mount)
             extra["RUNPLZ_CHECKPOINT_URI"] = ref.uri
             extra[ENV_CHECKPOINT_REF] = json.dumps(ref.to_dict())
             extra["RUNPLZ_CHECKPOINT_INTERVAL"] = f"{float(policy.checkpoint_interval):g}"
@@ -789,7 +791,7 @@ class Function:
         invocation: Optional[monitor.Invocation] = None,
         outputs_dir_override: Optional[str] = None,
         backend_kwargs_override: Optional[Mapping[str, Any]] = None,
-        clean_dir_on_retry: Optional[Path] = None,
+        retry_output: Optional[Path] = None,
         on_attempt: Optional[Callable[[int], None]] = None,
     ) -> tuple[Any, int]:
         """Run one dispatch with retry backoff and typed resource escalation (#257, #274)."""
@@ -808,11 +810,17 @@ class Function:
             if on_attempt is not None:
                 on_attempt(attempt)
             if attempt > 1:
-                if clean_dir_on_retry is not None and clean_dir_on_retry.exists():
+                if retry_output is not None and retry_output.exists():
+                    if retry_output.resolve() != retry_output:
+                        raise ValueError(
+                            "Retry output directory changed during the previous attempt."
+                        )
+                    archived = retry_output.with_name(
+                        f"{retry_output.name}.attempt-{attempt - 1}-{uuid.uuid4().hex}"
+                    )
+                    retry_output.rename(archived)
                     if invocation.pool:
-                        invocation.pool.archive_attempt(clean_dir_on_retry, attempt - 1)
-                    else:
-                        shutil.rmtree(clean_dir_on_retry, ignore_errors=True)
+                        invocation.pool.record_archive(retry_output, archived)
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
@@ -968,15 +976,14 @@ class Function:
                     f"{self.name}.spawn(outputs_subdir=...) must be a safe relative path string; "
                     f"got {custom_subdir!r}."
                 )
-            rel_subdir = _validate_shard_subdir(custom_subdir)
+            rel_subdir = custom_subdir
         else:
             slug = _SPAWN_SLUG_RE.sub("-", self.name).strip("-").lower()[:32] or "fn"
             rel_subdir = f"spawn-{slug}-{uuid.uuid4().hex[:8]}"
 
         if self.app.worker_pool:
             base_out = str(Path(base_out) / uuid.uuid4().hex)
-        spawn_out_rel = str(Path(base_out) / rel_subdir)
-        spawn_out_abs = (repo_root / spawn_out_rel).resolve()
+        spawn_out_rel, spawn_out_abs = _shard_output(repo_root, base_out, rel_subdir)
         pos_list = list(args)
         kw_copy = dict(user_kwargs)
         state = _SpawnState()
@@ -993,7 +1000,7 @@ class Function:
                     policy=policy,
                     outputs_dir_override=spawn_out_rel,
                     backend_kwargs_override=backend_kwargs_snapshot,
-                    clean_dir_on_retry=spawn_out_abs,
+                    retry_output=spawn_out_abs,
                     invocation=invocation,
                     on_attempt=lambda a: setattr(state, "attempts", a),
                 )
@@ -1122,7 +1129,7 @@ class Function:
         if self.app.worker_pool:
             base_out = str(Path(base_out) / uuid.uuid4().hex)
         shard_specs: list[tuple[int, tuple, dict, str, Path]] = []
-        seen_subdirs: set[str] = set()
+        seen_subdirs: set[Path] = set()
         for index, (pos, kw) in enumerate(calls):
             _ensure_json_safe(pos, kw)
             try:
@@ -1132,17 +1139,15 @@ class Function:
                     f"{self.name}.{method_name}: invalid outputs_subdir_template "
                     f"{outputs_subdir_template!r}: {exc}"
                 ) from exc
-            rel_subdir = _validate_shard_subdir(subdir)
-            if rel_subdir in seen_subdirs:
+            shard_out_rel, shard_out_abs = _shard_output(repo_root, base_out, subdir)
+            if shard_out_abs in seen_subdirs:
                 raise ValueError(
                     f"{self.name}.{method_name}: outputs_subdir_template "
                     f"{outputs_subdir_template!r} produced duplicate subdirectory "
-                    f"{rel_subdir!r} for shard {index}; include '{{index}}' so shards stay "
+                    f"{shard_out_rel!r} for shard {index}; include '{{index}}' so shards stay "
                     "isolated."
                 )
-            seen_subdirs.add(rel_subdir)
-            shard_out_rel = str(Path(base_out) / rel_subdir)
-            shard_out_abs = (repo_root / shard_out_rel).resolve()
+            seen_subdirs.add(shard_out_abs)
             shard_specs.append((index, pos, kw, shard_out_rel, shard_out_abs))
 
         if not shard_specs:
@@ -1197,7 +1202,7 @@ class Function:
                     policy=shard_policy,
                     outputs_dir_override=shard_out_rel,
                     backend_kwargs_override=fanout_kwargs,
-                    clean_dir_on_retry=shard_out_abs,
+                    retry_output=shard_out_abs,
                     invocation=invocations[idx],
                     on_attempt=started,
                 )
@@ -1786,16 +1791,14 @@ class App:
         return decoded if found else None
 
 
-def _validate_shard_subdir(subdir: str) -> str:
-    cleaned = subdir.strip()
-    if not cleaned:
-        raise ValueError("Shard output subdirectory must be non-empty.")
-    posix = PurePosixPath(cleaned.replace("\\", "/"))
-    if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
-        raise ValueError(
-            f"Shard output subdirectory must be a safe relative path without '..'; got {subdir!r}."
-        )
-    return str(posix)
+def _shard_output(repo: Path, base: str, subdir: str) -> tuple[str, Path]:
+    """A retry owns a dedicated child, never the output root or a symlink target."""
+    child = PurePosixPath(subdir.strip().replace("\\", "/"))
+    root = (repo / base).resolve()
+    path = root / child
+    if not child.parts or child.is_absolute() or ".." in child.parts or path.resolve() != path:
+        raise ValueError(f"Shard output subdirectory must be a safe relative path: {subdir!r}.")
+    return str(Path(base) / child), path
 
 
 def _ensure_json_safe(args, kwargs):
