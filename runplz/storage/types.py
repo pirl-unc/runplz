@@ -23,6 +23,8 @@ __all__ = [
     "VALID_LIFETIMES",
     "VALID_CONFLICT_POLICIES",
     "parse_content_range",
+    "RangeReader",
+    "pinned_version",
     "parse_digest",
     "compute_sha256_bytes",
     "compute_sha256_file",
@@ -699,7 +701,7 @@ class StorageRef:
             staged = Path(directory) / "payload"
             # Without an identity, even two well-formed ranges may be from
             # different objects. Materialize the response in a single stream.
-            if size is None or (not source.digest and source.version in (None, "null")):
+            if size is None or (not source.digest and not pinned_version(source.version)):
                 result = src_prov.materialize(source, staged, profile=src_prof)
                 if size is not None and staged.stat().st_size != size:
                     raise StorageIntegrityError(f"Wrong size for {redact_uri(source.uri)}.")
@@ -996,6 +998,7 @@ def stream_object(
                 budget.stream(length, None) if budget else nullcontext(),
                 provider.open_read(ref, profile=profile, offset=pos, length=length) as reader,
             ):
+                RangeReader.verified_size(reader, size)
                 drain(reader)
                 if total != pos + length:
                     raise StorageIntegrityError(f"Wrong range size for {redact_uri(ref.uri)}.")
@@ -1025,5 +1028,26 @@ def read_payload_bytes(data: Union[bytes, bytearray, Path, BinaryIO]) -> bytes:
     )
 
 
-class _BoundedBytesIO(io.BytesIO):
-    """BytesIO wrapper ensuring ``StorageRef.open()`` returns a standard BinaryIO."""
+class RangeReader(io.BytesIO):
+    """Preserve the whole-object length alongside the bytes of one range."""
+
+    def __init__(self, data: bytes, total: Optional[int]):
+        super().__init__(data)
+        self.total = total
+
+    @staticmethod
+    def verified_size(reader: BinaryIO, expected: Optional[int]) -> Optional[int]:
+        if not isinstance(reader, RangeReader) or reader.total is None:
+            return expected
+        if expected is not None and reader.total != expected:
+            raise StorageIntegrityError(
+                f"Content-Range total {reader.total} disagrees with object size {expected}."
+            )
+        return reader.total
+
+
+def pinned_version(version: Optional[str]) -> Optional[str]:
+    """The S3 null version may be replaced without changing its identifier."""
+    if not isinstance(version, str) or version.strip() != version or version in ("", "null"):
+        return None
+    return version

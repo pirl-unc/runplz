@@ -12,7 +12,7 @@ from datetime import datetime
 from runplz.storage.errors import StorageError, StorageNotFoundError
 from runplz.storage.publication import MANIFEST_FILENAME, OutputDestination
 from runplz.storage.registry import parse_ref, resolve_provider
-from runplz.storage.types import StorageRef, compute_sha256_bytes, redact_uri
+from runplz.storage.types import StorageRef, compute_sha256_bytes, pinned_version, redact_uri
 
 __all__ = ["RetentionProfile"]
 
@@ -21,10 +21,6 @@ def _stamp(value):
     if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
         raise ValueError("Use a nonnegative Unix timestamp")
     return value
-
-
-def _pinned(version):
-    return isinstance(version, str) and version.strip() == version and version not in ("", "null")
 
 
 def _references(values):
@@ -139,11 +135,11 @@ class RetentionProfile:
             return "storage location changed"
         if not provider.supports_version_delete(profile):
             return "no conditional deletion"
-        if not _pinned(d.manifest_version) or not d.manifest_sha256:
+        if not pinned_version(d.manifest_version) or not d.manifest_sha256:
             return "unverified manifest"
         seen = {MANIFEST_FILENAME}
         for f in d.files:
-            if not f.verified or not _pinned(f.version) or not f.sha256 or f.size < 0:
+            if not f.verified or not pinned_version(f.version) or not f.sha256 or f.size < 0:
                 return "unverified object identity"
             if (
                 f.path in seen

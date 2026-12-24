@@ -134,6 +134,11 @@ In 5.25.3, fetch S3, R2 and B2 inputs without pinned digests online once
 before using them offline. Older cache entries could contain mixed ranges.
 After upgrading to 5.25.6, refill GCS inputs without pinned digests
 online once as well. Older entries could combine different generations.
+In 5.25.9, refresh HTTP, HTTPS, S3, R2, B2 and GCS inputs without pinned
+digests online before offline use. Runplz checks the total size declared by
+each range against the original metadata and later responses. The S3
+version ID `null` can change in place. An unbudgeted fetch reads it in one
+stream and never resumes a partial from that version.
 A partial download resumes only when its version, total size, byte count
 and SHA-256 of the saved prefix match the checkpoint. Older partials
 without this checksum restart. Each range must match the selected version and
