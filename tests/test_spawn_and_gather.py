@@ -559,3 +559,102 @@ def test_spawn_heterogeneous_slurm_wave_routes_partitions_concurrently(tmp_path:
     assert f_gpu.metrics is not None and f_gpu.metrics["max_rss_mb"] == 100.0
     assert f_cpu.metrics is not None and f_cpu.metrics["max_rss_mb"] == 100.0
     app.shutdown_spawn_pool()
+
+
+def test_gather_cancelled_spawn_without_executor_ack(tmp_path, monkeypatch):
+    app = App("cancel")
+
+    @app.function(image=Image.from_registry("python:3.12-slim"))
+    def task():
+        pass
+
+    task.module_file = str(_make_script(tmp_path))
+    monkeypatch.setattr("runplz.app._DEFAULT_SPAWN_MAX_CONCURRENCY", 1)
+    _bind_fake_backend(monkeypatch, app, tmp_path, lambda *a, **kw: pytest.fail("unexpected run"))
+    release = threading.Event()
+    app._get_spawn_executor().submit(release.wait, 5)
+    try:
+        pending = task.spawn()
+        assert pending.cancel() and pending.cancelled() and pending.done()
+        with pytest.raises(concurrent.futures.CancelledError):
+            gather(pending, timeout=0)
+        results = gather(pending, pending, timeout=0, return_exceptions=True)
+        assert len(results) == 2
+        assert all(isinstance(exc, concurrent.futures.CancelledError) for exc in results)
+    finally:
+        release.set()
+        app.shutdown_spawn_pool()
+
+
+def test_gather_cancellation_during_wait_preserves_siblings(tmp_path):
+    waiting = threading.Event()
+
+    class WaitingFuture(concurrent.futures.Future):
+        def exception(self, timeout=None):
+            waiting.set()
+            return super().exception(timeout)
+
+    def remote(raw):
+        return RemoteFuture(
+            function=SimpleNamespace(name="work"),
+            args=(),
+            kwargs={},
+            outputs_dir=tmp_path,
+            future=raw,
+        )
+
+    cancelled = remote(WaitingFuture())
+    sibling = concurrent.futures.Future()
+    active = remote(sibling)
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        call = executor.submit(gather, cancelled, active, active, return_exceptions=True, timeout=3)
+        try:
+            assert waiting.wait(1)
+            assert cancelled.cancel()
+            assert not call.done()
+            with pytest.raises(TimeoutError, match="1/2"):
+                gather(cancelled, active, timeout=0)
+        finally:
+            sibling.set_result("finished")
+        values = call.result(timeout=1)
+    assert isinstance(values[0], concurrent.futures.CancelledError)
+    assert values[1:] == ["finished", "finished"]
+
+
+def test_gather_preserves_task_timeout_exception(tmp_path):
+    raw = concurrent.futures.Future()
+    error = TimeoutError("task timed out")
+    raw.set_exception(error)
+    handle = RemoteFuture(
+        function=SimpleNamespace(name="work"), args=(), kwargs={}, outputs_dir=tmp_path, future=raw
+    )
+    with pytest.raises(TimeoutError) as caught:
+        gather(handle, timeout=0)
+    assert caught.value is error
+
+
+def test_gather_shares_deadline(tmp_path, monkeypatch):
+    clock = SimpleNamespace(now=1.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("runplz.app.time", clock)
+    observed = []
+
+    class TimedFuture(concurrent.futures.Future):
+        def exception(self, timeout=None):
+            observed.append(timeout)
+            clock.now += 1.0
+            self.set_result(len(observed))
+            return super().exception(timeout)
+
+    handles = [
+        RemoteFuture(
+            function=SimpleNamespace(name="work"),
+            args=(),
+            kwargs={},
+            outputs_dir=tmp_path,
+            future=TimedFuture(),
+        )
+        for _ in range(2)
+    ]
+    assert gather(handles, timeout=2.0) == [1, 2]
+    assert observed == [2.0, 1.0]

@@ -460,15 +460,28 @@ def gather(
     if not flat:
         return []
 
-    raw_futures = [rf._future for rf in flat]
-    _, not_done = concurrent.futures.wait(raw_futures, timeout=timeout)
-    if not_done:
-        pending_names = [rf.function.name for rf in flat if rf._future in not_done]
-        extra = f" (+{len(pending_names) - 5} more)" if len(pending_names) > 5 else ""
-        raise TimeoutError(
-            f"gather() timed out after {timeout}s waiting for {len(not_done)}/{len(flat)} "
-            f"future(s): {', '.join(pending_names[:5])}{extra}"
-        )
+    # A queued cancellation wakes Future.exception() immediately. The bulk
+    # wait API can wait for a worker to dequeue an already cancelled task.
+    # All jobs are already running or queued, so share one deadline.
+    deadline = None if timeout is None else time.monotonic() + timeout
+    for rf in flat:
+        if rf.done():
+            continue
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        try:
+            # A task's own TimeoutError is returned here, never raised.
+            rf._future.exception(timeout=remaining)
+        except concurrent.futures.CancelledError:
+            continue
+        except concurrent.futures.TimeoutError:
+            pending_names = [item.function.name for item in flat if not item.done()]
+            if pending_names:
+                extra = f" (+{len(pending_names) - 5} more)" if len(pending_names) > 5 else ""
+                raise TimeoutError(
+                    f"gather() timed out after {timeout}s waiting for "
+                    f"{len(pending_names)}/{len(flat)} future(s): "
+                    f"{', '.join(pending_names[:5])}{extra}"
+                ) from None
 
     results: list[Any] = []
     failures: list[tuple[int, RemoteFuture, BaseException]] = []

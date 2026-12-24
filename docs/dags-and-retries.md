@@ -43,6 +43,7 @@ def main():
 
 - Each `.spawn()` call receives its own isolated outputs subdirectory (`<outputs_dir>/spawn-<slug>-<id8>`, or custom relative `outputs_subdir=...`).
 - `runplz.gather(...)` **always waits for every sibling future before raising** so active cloud VMs or Slurm jobs are never orphaned mid-teardown. If 1 future fails, `gather()` re-raises that exact exception; if 2+ fail, it raises `GatherError` (with `.futures` and `.failures`). Pass `return_exceptions=True` to collect exceptions alongside values.
+- A queued cancellation counts as finished immediately. `gather(timeout=...)` uses one deadline for all siblings. With `return_exceptions=True`, each cancelled position contains a `CancelledError`.
 - `RemoteFuture` supports `.get(timeout=...)`, `.result(timeout=...)`, `.done()`, `.running()`, `.exception()`, `.cancel()`, `.cancelled()`, `.outputs_dir`, `.attempts`, `.metrics`, and `.metrics_summary()`.
 
 ## `Retries` and automatic OOM / timeout escalation
