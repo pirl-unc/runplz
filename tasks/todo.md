@@ -962,3 +962,82 @@ checkout, and 320 tests passed from the wheel. Lengthless HTTPS copies
 peaked at 0.14 MiB of traced allocations over inputs from 4 to 32 MiB.
 The 32 MiB baseline peaked at 64.07 MiB. Use the explicit localhost SSH
 harness for release verification after the Docker helper stalled (#405).
+
+## 5.25.3 offline audit
+
+- [x] Check current issues and review recent changes on the clean release.
+  Run focused tests as controls. Keep all experiments isolated from cloud
+  services, the user's checkout and shared environments.
+- [x] Trace metadata and content identity across provider reads, copies,
+  publication and retries. Perturb a single response or input per probe.
+  Compare persisted bytes and reported success with the requested source.
+- [x] Compare local dispatch and reattachment against the latest attempt,
+  including failures before and after worker execution. Inspect how cache
+  and output paths are shared across separate invocations.
+- [x] Reproduce confirmed defects with controls on the tagged source and
+  release wheel. Check for duplicates and file concise issues with evidence.
+  Record the review and prioritize fixes. This audit makes no code changes.
+
+### Review
+
+The 200 targeted tests passed, including local reattachment after failed
+dispatch and reuse of a job directory. Ten additional failure cases were
+reproduced both on the tagged checkout and on the extracted 5.25.3 wheel
+whose digest matched PyPI. The tests used temporary files, simulated HTTP
+responses and controlled local backend calls. No cloud jobs ran.
+
+Prioritize checkpoint root isolation (#407), consistent reads and copies
+(#408–412) and canonical publication targets (#413). Share attempt setup
+across dispatch paths (#414), enforce byte limits before reading (#415)
+and recognize atomic checkpoint replacement during final sync (#416).
+All ten reports are open with reproduction steps. #405 remains separate.
+
+## Reliability releases after 5.25.3
+
+### 5.25.4 — Checkpoint recovery and retry dispatch
+
+- [x] #407. Treat object-store checkpoint roots as directories across all
+  listing pages. Never flatten a neighboring key into the requested tree.
+  Keep local path semantics and test nested, sibling and empty prefixes.
+- [x] #414. Use one attempt loop for remote, spawn, map and starmap. Apply
+  the effective checkpoint policy on the first attempt and every retry.
+  Preserve detached launch, escalation, backoff, metrics and cleanup rules.
+  Give shards stable subdirectories under the checkpoint root.
+- [x] #416. Detect replaced checkpoints even if their length and mtime
+  match. Preserve the fast path for unchanged files and retry failed puts.
+- [x] Compare regression cases with 5.25.3 and check worker environments,
+  real local sync and simulated object-store restoration.
+
+#### Review
+
+Ten of thirteen new cases failed on 5.25.3. All thirteen and the broader
+172-test selection now pass. The same attempt loop handles all four entry
+points. Real disk replacements and two-page S3 and GCS listings exercise
+checkpoint identity. Release checks are tracked on the PR.
+
+### 5.25.5 — SSH integration setup
+
+- [ ] #405. Give Docker setup and teardown bounded subprocesses with step
+  diagnostics and unique resources. Keep explicit Docker strict. Permit
+  a visible localhost fallback in auto mode. Simulate a stalled helper
+  offline and keep CI exercising both real SSH backends.
+
+### 5.25.6 — Transfer integrity and publication identity
+
+- [ ] #408, #411. Route copies without a stable identity through a single
+  bounded stream. Verify pinned digests before changing a destination and
+  preserve write conditions, cleanup and bounded memory.
+- [ ] #409, #410. Share GCS response checks across streams and buffered
+  reads. Reject contradictory generations and incomplete objects before
+  commit. Invalidate prior unverified cache entries.
+- [ ] #412. Follow GCS rewrite continuations to a confirmed completion,
+  preserve preconditions and reject invalid or stalled responses.
+- [ ] #413. Compare canonical provider locations across publication plans
+  including manifests, payloads and retries. Keep configuration identity
+  checks for retry and preserve independent storage endpoints.
+- [ ] #415. Enforce transfer limits before unsafe reads. Verify behavior
+  when an HTTP server ignores Range and ensure verified hits work offline.
+
+For each release, update docs and version, run format, lint and the full
+test script, check CI, merge the tested tree and run deploy.sh from clean
+main. Verify both PyPI files and the tag. Record release gates on each PR.

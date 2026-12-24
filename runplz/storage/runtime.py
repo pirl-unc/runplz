@@ -848,15 +848,15 @@ def _relative_entry_path(base_ref: StorageRef, entry_ref: StorageRef) -> Optiona
         try:
             rel = entry_path.relative_to(base_root).as_posix()
         except ValueError:
-            rel = entry_path.name
+            return None
         return rel if rel and rel != "." else None
     prefix = base_ref.location.rstrip("/") + "/"
-    loc = entry_ref.location
-    if loc.startswith(prefix):
-        rel = loc[len(prefix) :].lstrip("/")
-    else:
-        rel = loc.rsplit("/", 1)[-1]
-    return rel or None
+    if entry_ref.scheme != base_ref.scheme or not entry_ref.location.startswith(prefix):
+        return None
+    rel = entry_ref.location[len(prefix) :]
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        return None
+    return rel
 
 
 def sync_dir_from_uri(raw_target: Any, local_dir: Path) -> int:
@@ -868,6 +868,9 @@ def sync_dir_from_uri(raw_target: Any, local_dir: Path) -> int:
     from runplz.storage.errors import StorageNotFoundError
 
     ref = coerce_sync_ref(raw_target)
+    if ref.scheme in ("gs", "s3", "b2", "r2"):
+        # Object stores filter by string prefix, not by directory membership.
+        ref = replace(ref, kind="prefix")
     provider, profile = resolve_provider(ref)
     local_dir.mkdir(parents=True, exist_ok=True)
     token: Optional[str] = None
@@ -909,7 +912,7 @@ def sync_dir_to_uri(
     raw_target: Any,
     *,
     include: Sequence[str] = (),
-    state: Optional[dict[str, tuple[int, int]]] = None,
+    state: Optional[dict[str, tuple[int, ...]]] = None,
 ) -> int:
     """Incrementally upload new/changed files in ``local_dir`` to ``raw_target`` (#273, #274)."""
     if not local_dir.is_dir():
@@ -933,7 +936,7 @@ def sync_dir_to_uri(
                 st = path.stat()
             except OSError:
                 continue
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
             if state is not None and state.get(rel) == sig:
                 continue
             dest_ref = _child_sync_ref(ref, rel)
@@ -961,7 +964,7 @@ class PeriodicDirSyncer:
         self.interval_s = max(0.0, float(interval_s))
         self.include = tuple(include)
         self.label = label
-        self._state: dict[str, tuple[int, int]] = {}
+        self._state: dict[str, tuple[int, ...]] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None

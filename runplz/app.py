@@ -793,6 +793,13 @@ class Function:
         on_attempt: Optional[Callable[[int], None]] = None,
     ) -> tuple[Any, int]:
         """Run one dispatch with retry backoff and typed resource escalation (#257, #274)."""
+        options = (
+            backend_kwargs_override
+            if backend_kwargs_override is not None
+            else self.app._backend_kwargs
+        )
+        if policy.max_retries and self.app._is_detached_dispatch(options, self):
+            policy = replace(policy, max_retries=0)
         retry_types = policy.exception_types()
         attempt_fn: Function = self
         invocation = invocation or monitor.Invocation(self)
@@ -809,12 +816,14 @@ class Function:
                 if policy.delay > 0:
                     jitter = 0.75 + 0.5 * random.random()
                     time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
-            dispatch_fn = self._with_attempt_env(
-                attempt_fn,
-                attempt=attempt,
-                policy=policy,
-                prev_failure=prev_failure,
-            )
+            dispatch_fn = attempt_fn
+            if policy.max_retries or policy.checkpoint_uri is not None:
+                dispatch_fn = self._with_attempt_env(
+                    attempt_fn,
+                    attempt=attempt,
+                    policy=policy,
+                    prev_failure=prev_failure,
+                )
             try:
                 val = self.app._dispatch(
                     dispatch_fn,
@@ -930,15 +939,6 @@ class Function:
             if "retries" in controls
             else self.retries
         )
-        if policy.max_retries == 0 or self.app._is_detached_dispatch(
-            self.app._backend_kwargs, self
-        ):
-            target_fn = (
-                self._with_attempt_env(self, attempt=1, policy=policy)
-                if policy.checkpoint_uri is not None
-                else self
-            )
-            return self.app._dispatch(target_fn, list(args), user_kwargs)
         val, _ = self._execute_with_retries(list(args), user_kwargs, policy=policy)
         return val
 
@@ -987,19 +987,6 @@ class Function:
             from runplz.metrics import read_receipt_metrics
 
             try:
-                if policy.max_retries == 0 or self.app._is_detached_dispatch(
-                    backend_kwargs_snapshot, self
-                ):
-                    state.attempts = 1
-                    return self.app._dispatch(
-                        self,
-                        list(pos_list),
-                        dict(kw_copy),
-                        outputs_dir_override=spawn_out_rel,
-                        backend_kwargs_override=backend_kwargs_snapshot,
-                        _attempt=1,
-                        _invocation=invocation,
-                    )
                 val, attempts = self._execute_with_retries(
                     list(pos_list),
                     dict(kw_copy),
@@ -1124,8 +1111,6 @@ class Function:
                 f"{self.name}.{method_name}(outputs_subdir_template=...) must be a non-empty "
                 "format string."
             )
-        retry_types = policy.exception_types()
-
         # Fail fast before dispatching a single shard: validate binding, repo
         # containment, JSON-serializability of every shard's arguments, and
         # distinct safe output subdirectories.
@@ -1185,65 +1170,47 @@ class Function:
             from runplz.metrics import read_receipt_metrics
 
             idx, pos, kw, shard_out_rel, shard_out_abs = spec
-            attempt_fn: Function = self
-            last_exc: Optional[BaseException] = None
-            for attempt in range(1, policy.max_retries + 2):
-                if attempt > 1:
-                    if shard_out_abs.exists():
-                        if invocations[idx].pool:
-                            invocations[idx].pool.archive_attempt(shard_out_abs, attempt - 1)
-                        else:
-                            shutil.rmtree(shard_out_abs, ignore_errors=True)
-                    if policy.delay > 0:
-                        jitter = 0.75 + 0.5 * random.random()
-                        time.sleep(policy.delay * (policy.backoff ** (attempt - 2)) * jitter)
-                try:
-                    val = self.app._dispatch(
-                        attempt_fn,
-                        list(pos),
-                        dict(kw),
-                        outputs_dir_override=shard_out_rel,
-                        backend_kwargs_override=fanout_kwargs,
-                        _attempt=attempt,
-                        _invocation=invocations[idx],
-                    )
-                    return ShardResult(
-                        index=idx,
-                        args=pos,
-                        kwargs=dict(kw),
-                        outputs_dir=shard_out_abs,
-                        value=val,
-                        attempts=attempt,
-                        metrics=read_receipt_metrics(shard_out_abs),
-                    )
-                except Exception as exc:
-                    last_exc = exc
-                    if (
-                        _retryable(exc, retry_types)
-                        and attempt <= policy.max_retries
-                        and not invocations[idx].protected_launch
-                    ):
-                        invocations[idx].retry(attempt + 1)
-                        attempt_fn = self._escalate_for_retry(
-                            attempt_fn, exc, policy=policy, attempt=attempt
-                        )
-                        continue
-                    return ShardResult(
-                        index=idx,
-                        args=pos,
-                        kwargs=dict(kw),
-                        outputs_dir=shard_out_abs,
-                        error=exc,
-                        attempts=attempt,
-                        metrics=read_receipt_metrics(shard_out_abs),
-                    )
+            shard_policy = policy
+            if policy.checkpoint_uri is not None:
+                from runplz.storage.types import StorageRef
+
+                root = policy.checkpoint_uri
+                name = _DEFAULT_SHARD_SUBDIR_TEMPLATE.format(index=idx)
+                checkpoint = (
+                    root.join(name, kind="prefix")
+                    if isinstance(root, StorageRef)
+                    else f"{root.strip().removesuffix('/')}/{name}/"
+                )
+                shard_policy = replace(policy, checkpoint_uri=checkpoint)
+
+            attempts = 1
+
+            def started(attempt: int) -> None:
+                nonlocal attempts
+                attempts = attempt
+
+            value = error = None
+            try:
+                value, attempts = self._execute_with_retries(
+                    list(pos),
+                    dict(kw),
+                    policy=shard_policy,
+                    outputs_dir_override=shard_out_rel,
+                    backend_kwargs_override=fanout_kwargs,
+                    clean_dir_on_retry=shard_out_abs,
+                    invocation=invocations[idx],
+                    on_attempt=started,
+                )
+            except Exception as exc:
+                error = exc
             return ShardResult(
                 index=idx,
                 args=pos,
                 kwargs=dict(kw),
                 outputs_dir=shard_out_abs,
-                error=last_exc,
-                attempts=policy.max_retries + 1,
+                value=value,
+                error=error,
+                attempts=attempts,
                 metrics=read_receipt_metrics(shard_out_abs),
             )
 
@@ -1664,7 +1631,9 @@ class App:
         """Return the effective backend config for ``(self, backend, function)``."""
         return resolve_backend_config(self, backend, function)
 
-    def _is_detached_dispatch(self, call_kwargs: dict, function: Optional[Function] = None) -> bool:
+    def _is_detached_dispatch(
+        self, call_kwargs: Mapping[str, Any], function: Optional[Function] = None
+    ) -> bool:
         detach = call_kwargs.get("detach")
         if detach is not None:
             return bool(detach)

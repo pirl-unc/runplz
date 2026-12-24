@@ -183,7 +183,7 @@ def test_sync_dir_roundtrip_incremental_and_bootstrap_resume_across_attempts(
     (local_dir / "ignore.bin").write_bytes(b"skip")
     (local_dir / ".runplz-tmp-abc").write_bytes(b"partial")
 
-    state: dict[str, tuple[int, int]] = {}
+    state: dict[str, tuple[int, ...]] = {}
     assert (
         sync_dir_to_uri(local_dir, str(remote_dir), include=("*.pt", "*.jsonl"), state=state) == 2
     )
@@ -460,5 +460,127 @@ def test_colab_foreground_receipt_periodic_sync_snapshot_collect_and_logs_cli(tm
     child = _child_sync_ref(s3_base, "nested/latest.pt")
     assert child.uri == "s3://my-bkt/runs/exp1/nested/latest.pt"
     assert _relative_entry_path(s3_base, child) == "nested/latest.pt"
-    assert _relative_entry_path(s3_base, coerce_sync_ref("s3://other/file.pt")) == "file.pt"
+    assert _relative_entry_path(s3_base, coerce_sync_ref("s3://other/file.pt")) is None
     assert sync_dir_to_uri(tmp_path / "does_not_exist", str(tmp_path / "dst")) == 0
+
+
+@pytest.mark.parametrize("method", ["remote", "spawn", "map", "starmap"])
+@pytest.mark.parametrize("retries", [0, 1])
+def test_effective_checkpoint_policy_reaches_every_dispatch(tmp_path, method, retries):
+    script = tmp_path / "job.py"
+    script.touch()
+    app = App("checkpoint")
+
+    @app.function(image=Image.from_registry("python:3.12-slim"))
+    def task(x):
+        return x
+
+    task.module_file = str(script)
+    app.bind("local", repo_root=tmp_path)
+    seen = {0: [], 1: []}
+
+    def run(_app, fn, args, kwargs, **options):
+        records = seen[args[0]]
+        records.append(
+            build_bootstrap_env(
+                script_path="/app/job.py",
+                function_name="task",
+                args=args,
+                kwargs=kwargs,
+                out_path="/out",
+                user_env=fn.env,
+            )
+        )
+        if len(records) <= retries:
+            raise PreemptedError("interrupted")
+        return args[0]
+
+    root = storage.ref("s3://bucket/state", profile=None, kind="prefix")
+    policy = Retries(
+        retries, delay=0, checkpoint_uri=root.uri if retries else root, checkpoint_interval=17
+    )
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=run)):
+        if method == "remote":
+            assert task.remote(0, retries=policy) == 0
+        elif method == "spawn":
+            assert task.spawn(0, retries=policy).get() == 0
+        else:
+            inputs = [0, 1] if method == "map" else [(0,), (1,)]
+            results = getattr(task, method)(inputs, retries=policy)
+            assert [r.value for r in results] == [0, 1]
+            assert all(r.attempts == retries + 1 for r in results)
+    for idx in range(2 if method in ("map", "starmap") else 1):
+        expected = (
+            root.join(f"shard-{idx:04d}", kind="prefix") if method in ("map", "starmap") else root
+        )
+        assert len(seen[idx]) == retries + 1
+        for attempt, env in enumerate(seen[idx], 1):
+            assert env["RUNPLZ_CHECKPOINT_URI"] == expected.uri
+            assert json.loads(env["RUNPLZ_CHECKPOINT_REF"])["location"] == expected.location
+            assert env["RUNPLZ_CHECKPOINT_INTERVAL"] == "17"
+            assert env["RUNPLZ_ATTEMPT"] == str(attempt)
+            assert env["RUNPLZ_MAX_ATTEMPTS"] == str(retries + 1)
+            assert env.get("RUNPLZ_PREV_FAILURE") == ("preempted" if attempt == 2 else None)
+    assert not task.env and task.retries.checkpoint_uri is None
+
+
+@pytest.mark.parametrize("slash", ["", "/"])
+@pytest.mark.parametrize("scheme", ["gs", "s3"])
+def test_checkpoint_directory_boundary_across_pages(tmp_path, slash, scheme):
+    from runplz.storage.types import ListPage, ObjectInfo
+
+    root = storage.ref(f"{scheme}://bucket/ckpt{slash}")
+    provider, _ = storage.resolve_provider(root)
+    reads = []
+    prefixes = []
+
+    def listing(ref, *, token, profile):
+        prefixes.append(ref.location)
+        keys = (
+            ["ckpt/latest", "ckpt/sub/step"]
+            if token is None
+            else ["ckpt2/latest", "ckpt-other/step"]
+        )
+        return ListPage(
+            entries=tuple(
+                ObjectInfo(ref=storage.ref(f"{scheme}://bucket/{key}"), size=1, is_dir=False)
+                for key in keys
+            ),
+            truncated=token is None,
+            next_token="p2" if token is None else None,
+        )
+
+    def download(ref, dest, **kwargs):
+        reads.append(ref.location)
+        dest.write_text(ref.location)
+
+    with (
+        mock.patch.object(provider, "list", side_effect=listing),
+        mock.patch.object(provider, "materialize", side_effect=download),
+    ):
+        assert sync_dir_from_uri(root, tmp_path) == 2
+    assert prefixes == ["bucket/ckpt/"] * 2
+    assert reads == ["bucket/ckpt/latest", "bucket/ckpt/sub/step"]
+    assert (tmp_path / "latest").read_text() == "bucket/ckpt/latest"
+    assert (tmp_path / "sub/step").read_text() == "bucket/ckpt/sub/step"
+
+
+def test_final_sync_detects_replacement_with_preserved_timestamp(tmp_path):
+    import os
+
+    source = tmp_path / "work"
+    source.mkdir()
+    item = source / "latest"
+    item.write_bytes(b"old")
+    remote = tmp_path / "remote"
+    sync = PeriodicDirSyncer(source, str(remote), interval_s=0)
+    assert sync.flush() == 1
+    assert sync.flush() == 0
+    stamp = item.stat().st_mtime_ns
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(item)
+    assert sync.stop() == 1
+    assert (remote / "latest").read_bytes() == b"new"
+    assert sync.flush() == 0
