@@ -446,6 +446,9 @@ class HttpsStorageProvider(StorageProvider):
                         raise StorageIntegrityError(
                             f"Content-Range returned {expected} bytes, expected {length}."
                         )
+                declared = resp.header("Content-Length")
+                if declared is not None and (not declared.isdecimal() or int(declared) != expected):
+                    raise StorageIntegrityError("HTTP range length disagrees with Content-Length.")
                 cap = min(expected, max_bytes) if max_bytes is not None else expected
                 data = self._read_bounded(resp, expected_len=expected, max_bytes=cap, url=final_url)
                 return io.BytesIO(data)
@@ -481,7 +484,10 @@ class HttpsStorageProvider(StorageProvider):
             if max_bytes is not None:
                 remaining = max_bytes - total
                 if remaining <= 0:
-                    # Peek 1 byte to detect server sending more than authorized
+                    # Do not spend an extra byte probing past a validated range.
+                    if total == expected_len:
+                        break
+                    # Full fallback may have no declared length.
                     extra = resp.read(1)
                     if extra:
                         raise StorageIntegrityError(
@@ -889,8 +895,8 @@ class InputCache:
             "version": target.version,
             "digest": target.digest,
         }
-        if target.scheme in ("s3", "r2", "b2") and not target.digest:
-            # Previous entries could have accepted mixed or duplicate S3 ranges.
+        if target.scheme in ("s3", "r2", "b2", "gs") and not target.digest:
+            # Previous entries could have accepted mixed or duplicate object ranges.
             payload["range_validation"] = "strict"
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
@@ -1017,9 +1023,18 @@ class InputCache:
                     step = min(step, remaining)
                 if offset and not source.version and not source.digest:
                     raise StorageUnsupportedError("Multiple ranges need a version or digest.")
-                with provider.open_read(
-                    source, offset=offset, length=step, profile=profile
-                ) as reader:
+                if budget is not None and isinstance(provider, HttpsStorageProvider):
+                    reader = provider.open_read(
+                        source,
+                        offset=offset,
+                        length=step,
+                        profile=profile,
+                        allow_full_fallback=False,
+                        max_bytes=step,
+                    )
+                else:
+                    reader = provider.open_read(source, offset=offset, length=step, profile=profile)
+                with reader:
                     chunk = reader.read(step + 1)
                 if len(chunk) > step or (size is not None and len(chunk) != step):
                     raise StorageIntegrityError(f"Wrong range size for {redact_uri(source.uri)}.")

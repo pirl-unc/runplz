@@ -412,6 +412,10 @@ def test_s3_and_gcs_obstore_runtime_delegation(tmp_path):
     with pytest.raises(StorageIntegrityError):
         s3_prov.materialize(bad_ref, bad_dest, profile=s3_prof)
     assert not bad_dest.exists()
+    with pytest.raises(StorageIntegrityError):
+        s3_prov.copy(bad_ref, ref_b, overwrite=True, src_profile=s3_prof, dst_profile=s3_prof)
+    with pytest.raises(StorageNotFoundError):
+        s3_prov.stat(ref_b, profile=s3_prof)
 
     # Conditional update via if_match + delete
     updated = s3_prov.put(

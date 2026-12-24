@@ -385,13 +385,25 @@ def urllib_transport(
 ) -> HttpResponse:
     """Default stdlib HTTP transport used when no fake transport is injected."""
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    byte_range = req.get_header("Range") if method == "GET" else None
     try:
         with _urlopen_with_retry(req, method=method, timeout=timeout) as resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return HttpResponse(status=int(resp.status), headers=resp_headers, body=resp.read())
+            status = int(resp.status)
+            if byte_range:
+                # A server may ignore Range and send the entire object. Let the
+                # provider classify the status without consuming that body.
+                if status != 206:
+                    return HttpResponse(status, resp_headers, b"")
+                start, _, end = byte_range.removeprefix("bytes=").partition("-")
+                if end:
+                    limit = int(end) - int(start) + 1
+                    return HttpResponse(status, resp_headers, resp.read(limit))
+            return HttpResponse(status, resp_headers, resp.read())
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        return HttpResponse(status=int(exc.code), headers=resp_headers, body=exc.read())
+        with exc:
+            return HttpResponse(int(exc.code), resp_headers, b"" if byte_range else exc.read())
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise StorageTransientError(
             f"HTTP {method} {redact_uri(url)} transport failure: {exc}"
@@ -723,6 +735,14 @@ def gcs_profile(
 # ---------------------------------------------------------------------------
 
 
+def _canonical_endpoint(endpoint: str) -> str:
+    parts = urllib.parse.urlsplit(endpoint)
+    host = parts.netloc.lower()
+    if (parts.scheme, parts.port) in {("https", 443), ("http", 80)}:
+        host = host.rsplit(":", 1)[0]
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path.rstrip("/"), "", ""))
+
+
 def _split_bucket_key(ref: StorageRef) -> tuple[str, str]:
     loc = ref.location.lstrip("/")
     bucket, _, key = loc.partition("/")
@@ -905,8 +925,8 @@ def _s3_result_etag(resp: HttpResponse, operation: str, url: str) -> str:
     return value
 
 
-def _s3_version(resp: HttpResponse, ref: StorageRef) -> Optional[str]:
-    actual = resp.header("x-amz-version-id")
+def _response_version(resp: HttpResponse, ref: StorageRef) -> Optional[str]:
+    actual = resp.header("x-goog-generation" if ref.scheme == "gs" else "x-amz-version-id")
     if ref.version is not None and actual is not None and actual != ref.version:
         raise StorageConflictError(
             f"Version mismatch for {ref.uri}: expected {ref.version!r}, got {actual!r}."
@@ -928,7 +948,7 @@ def _whole_object_size(resp: HttpResponse, url: str, ref: StorageRef) -> Optiona
     _raise_for_http_status(resp, method="GET", url=url)
     if resp.status != 200 or resp.header("Content-Range") is not None:
         raise StorageIntegrityError(f"Expected a whole object for {redact_uri(url)}.")
-    _s3_version(resp, ref)
+    _response_version(resp, ref)
     return _response_size(resp, url)
 
 
@@ -959,6 +979,20 @@ def _validate_range_response(
     if count != length and end + 1 != total:
         raise StorageIntegrityError("Range response ended before the requested boundary.")
     return resp.body
+
+
+def _object_reader(
+    resp: HttpResponse, ref: StorageRef, url: str, offset: int, length: Optional[int]
+) -> BinaryIO:
+    if offset or length is not None:
+        data = _validate_range_response(resp, offset=offset, length=length, url=url)
+        _response_version(resp, ref)
+    else:
+        size = _whole_object_size(resp, url, ref)
+        data = resp.body
+        if size is not None and len(data) != size:
+            raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
+    return io.BytesIO(data)
 
 
 class S3CompatibleProvider(StorageProvider):
@@ -1138,6 +1172,10 @@ class S3CompatibleProvider(StorageProvider):
             return custom_s3_ep, region, "path"
         return f"https://s3.{region}.amazonaws.com", region, "virtual"
 
+    def publication_namespace(self, ref, *, profile=None):
+        endpoint, _, _ = self._endpoint_and_region(ref, profile)
+        return "s3", _canonical_endpoint(endpoint)
+
     def supports_version_delete(self, profile=None):
         # A custom S3-compatible endpoint may ignore versionId entirely.
         return self.name == "s3" and not (profile and profile.endpoint)
@@ -1230,7 +1268,7 @@ class S3CompatibleProvider(StorageProvider):
         resp = self._request("HEAD", url, scheme=ref.scheme, region=region, profile=profile)
         _raise_for_http_status(resp, method="HEAD", url=url)
         size = _response_size(resp, url)
-        version = _s3_version(resp, ref)
+        version = _response_version(resp, ref)
         etag = (resp.header("etag") or "").strip('"') or None
         digest = _extract_sha256_from_headers(resp)
         if ref.digest is not None and digest is not None:
@@ -1346,15 +1384,7 @@ class S3CompatibleProvider(StorageProvider):
         resp = self._request(
             "GET", url, scheme=ref.scheme, region=region, profile=profile, headers=headers
         )
-        if is_range:
-            data = _validate_range_response(resp, offset=offset, length=length, url=url)
-            _s3_version(resp, ref)
-        else:
-            size = _whole_object_size(resp, url, ref)
-            data = resp.body
-            if size is not None and len(data) != size:
-                raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
-        return io.BytesIO(data)
+        return _object_reader(resp, ref, url, offset, length)
 
     def materialize(
         self,
@@ -1681,18 +1711,16 @@ class S3CompatibleProvider(StorageProvider):
     ) -> ObjectInfo:
         src_ep = self._endpoint_and_region(src, src_profile)
         dst_ep = self._endpoint_and_region(dest, dst_profile)
-        if src_ep != dst_ep or src.profile != dest.profile:
-            # Distinct endpoints/profiles cannot server-side copy — stream instead.
-            with self.open_read(src, profile=src_profile) as reader:
-                payload = reader.read()
-            return self.put(
+        if src.digest or src_ep != dst_ep or src.profile != dest.profile:
+            return src._copy_via_file(
                 dest,
-                payload,
+                self,
+                src_profile,
+                self,
+                dst_profile,
                 overwrite=overwrite,
                 if_match=if_match,
                 if_none_match=if_none_match,
-                expected_digest=src.digest,
-                profile=dst_profile,
             )
         src_bucket, src_key = _split_bucket_key(src)
         dst_bucket, dst_key = _split_bucket_key(dest)
@@ -1982,6 +2010,9 @@ class GCSProvider(StorageProvider):
         response = self._request("DELETE", url, profile=profile)
         _raise_for_http_status(response, method="DELETE", url=url)
 
+    def publication_namespace(self, ref, *, profile=None):
+        return "gs", _canonical_endpoint(self._endpoint(profile))
+
     def _endpoint(self, profile: Optional[StorageProfile]) -> str:
         if profile is not None and profile.endpoint:
             return profile.endpoint.rstrip("/")
@@ -2013,7 +2044,9 @@ class GCSProvider(StorageProvider):
         url = f"{self._endpoint(profile)}/storage/v1/b/{bucket}/o/{encoded_key}{query}"
         resp = self._request("GET", url, profile=profile)
         _raise_for_http_status(resp, method="GET", url=url)
-        data = json.loads(resp.body.decode("utf-8"))
+        return self._object_info(ref, json.loads(resp.body))
+
+    def _object_info(self, ref: StorageRef, data: dict) -> ObjectInfo:
         gen = str(data.get("generation") or "") or None
         meta = data.get("metadata") or {}
         digest = meta.get("runplz-sha256")
@@ -2136,12 +2169,7 @@ class GCSProvider(StorageProvider):
                 else f"bytes={offset}-"
             )
         resp = self._request("GET", url, profile=profile, headers=headers)
-        if is_range:
-            data = _validate_range_response(resp, offset=offset, length=length, url=url)
-        else:
-            _raise_for_http_status(resp, method="GET", url=url)
-            data = resp.body
-        return io.BytesIO(data)
+        return _object_reader(resp, ref, url, offset, length)
 
     @contextmanager
     def _media(self, ref, profile, url, byte_range=None):
@@ -2159,9 +2187,8 @@ class GCSProvider(StorageProvider):
             _raise_for_http_status(response, method="GET", url=url)
             if status != (206 if byte_range else 200):
                 raise StorageIntegrityError(f"Unexpected GCS download status {status}")
-            generation = response.header("x-goog-generation")
-            if ref.version and generation and generation != ref.version:
-                raise StorageConflictError("GCS media generation mismatch")
+            if byte_range:
+                _response_version(response, ref)
             yield response, chunks
         finally:
             close = getattr(chunks, "close", None)
@@ -2284,14 +2311,17 @@ class GCSProvider(StorageProvider):
         with (
             budget.stream(overhead, cancel),
             stats.request(),
-            self._media(ref, profile, url) as (_, stream),
+            self._media(ref, profile, url) as (response, stream),
         ):
+            length = _whole_object_size(response, url, ref)
+            if size is not None and length is not None and size != length:
+                raise StorageIntegrityError("GCS media length disagrees with metadata")
             return write_stream_atomic(
                 stream,
                 dest,
                 overwrite=overwrite,
                 expected_digest=expected,
-                expected_size=size,
+                expected_size=size if size is not None else length,
                 label=ref.uri,
                 stats=stats,
                 cancel=cancel,
@@ -2805,19 +2835,19 @@ class GCSProvider(StorageProvider):
         dst_profile: Optional[StorageProfile] = None,
     ) -> ObjectInfo:
         if (
-            self._endpoint(src_profile) != self._endpoint(dst_profile)
+            src.digest
+            or self._endpoint(src_profile) != self._endpoint(dst_profile)
             or src.profile != dest.profile
         ):
-            with self.open_read(src, profile=src_profile) as reader:
-                payload = reader.read()
-            return self.put(
+            return src._copy_via_file(
                 dest,
-                payload,
+                self,
+                src_profile,
+                self,
+                dst_profile,
                 overwrite=overwrite,
                 if_match=if_match,
                 if_none_match=if_none_match,
-                expected_digest=src.digest,
-                profile=dst_profile,
             )
         sb, sk = _split_bucket_key(src)
         db, dk = _split_bucket_key(dest)
@@ -2832,12 +2862,41 @@ class GCSProvider(StorageProvider):
             params["ifGenerationMatch"] = "0"
         elif if_match is not None:
             params["ifGenerationMatch"] = if_match
-        qstr = f"?{urllib.parse.urlencode(sorted(params.items()))}" if params else ""
-        url = (
+        base = (
             f"{self._endpoint(dst_profile)}/storage/v1/b/{sb}/o/"
             f"{urllib.parse.quote(sk, safe='')}/rewriteTo/b/{db}/o/"
-            f"{urllib.parse.quote(dk, safe='')}{qstr}"
+            f"{urllib.parse.quote(dk, safe='')}"
         )
-        resp = self._request("POST", url, profile=dst_profile, body=b"")
-        _raise_for_http_status(resp, method="POST", url=url)
-        return self.stat(dest, profile=dst_profile)
+        seen: set[str] = set()
+        rewritten = -1
+        while True:
+            url = base + ("?" + urllib.parse.urlencode(sorted(params.items())) if params else "")
+            resp = self._request("POST", url, profile=dst_profile, body=b"")
+            _raise_for_http_status(resp, method="POST", url=base)
+            try:
+                result = json.loads(resp.body)
+            except ValueError as exc:
+                raise StorageIntegrityError("Malformed GCS rewrite response") from exc
+            if not isinstance(result, dict) or type(result.get("done")) is not bool:
+                raise StorageIntegrityError("Missing GCS rewrite completion status")
+            if result["done"]:
+                # A fresh stat could identify a different writer's replacement.
+                resource = result.get("resource")
+                if (
+                    not isinstance(resource, dict)
+                    or not resource.get("generation")
+                    or resource.get("bucket", db) != db
+                    or resource.get("name", dk) != dk
+                ):
+                    raise StorageIntegrityError("Invalid GCS rewrite destination")
+                return self._object_info(dest, resource)
+            token = result.get("rewriteToken")
+            if not isinstance(token, str) or not token.strip() or token in seen:
+                raise StorageIntegrityError("Missing or repeated GCS rewrite token")
+            if "totalBytesRewritten" in result:
+                count = str(result["totalBytesRewritten"])
+                if not count.isdecimal() or int(count) <= rewritten:
+                    raise StorageIntegrityError("GCS rewrite made no progress")
+                rewritten = int(count)
+            seen.add(token)
+            params["rewriteToken"] = token

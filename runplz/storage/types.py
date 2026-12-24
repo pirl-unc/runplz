@@ -654,24 +654,55 @@ class StorageRef:
                 src_profile=src_prof,
                 dst_profile=dst_prof,
             )
-        # Fallback streaming copy across providers.
+        return self._copy_via_file(
+            dest,
+            src_prov,
+            src_prof,
+            dst_prov,
+            dst_prof,
+            overwrite=overwrite,
+            if_match=if_match,
+            if_none_match=if_none_match,
+        )
+
+    def _copy_via_file(
+        self,
+        dest: "StorageRef",
+        src_prov: "StorageProvider",
+        src_prof: Optional[StorageProfile],
+        dst_prov: "StorageProvider",
+        dst_prof: Optional[StorageProfile],
+        *,
+        overwrite: bool,
+        if_match: Optional[str],
+        if_none_match: bool,
+    ) -> ObjectInfo:
+        """Stage and verify the source before performing the conditional write."""
+        src_caps = src_prov.capabilities(src_prof)
+        dst_caps = dst_prov.capabilities(dst_prof)
         src_caps.require("read", provider_name=src_prov.name)
         dst_caps.require("write", provider_name=dst_prov.name)
         source = self
         size = None
-        if src_caps.stat and src_caps.range_read and self.scheme not in ("file", "local"):
+        if (
+            not self.digest
+            and src_caps.stat
+            and src_caps.range_read
+            and self.scheme not in ("file", "local")
+        ):
             info = src_prov.stat(self, profile=src_prof)
-            source = replace(
-                self, version=self.version or info.version, digest=self.digest or info.digest
-            )
+            source = replace(self, version=self.version or info.version, digest=info.digest)
             size = info.size
         # Upload engines may buffer non-seekable streams. Give them a verified
         # path and clean it up even if a read, verification or upload fails.
         with tempfile.TemporaryDirectory(prefix="runplz-copy-") as directory:
             staged = Path(directory) / "payload"
-            if size is None:
-                # An unbounded open_read can buffer the entire object before yielding.
+            # Without an identity, even two well-formed ranges may be from
+            # different objects. Materialize the response in a single stream.
+            if size is None or (not source.digest and source.version in (None, "null")):
                 result = src_prov.materialize(source, staged, profile=src_prof)
+                if size is not None and staged.stat().st_size != size:
+                    raise StorageIntegrityError(f"Wrong size for {redact_uri(source.uri)}.")
                 digest = result.digest or compute_sha256_file(staged)
                 if source.digest:
                     verify_digest_value(source.digest, digest, label=redact_uri(source.uri))
@@ -831,6 +862,12 @@ class StorageProvider(ABC):
 
     name: str
     schemes: tuple[str, ...]
+
+    def publication_namespace(
+        self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
+    ) -> tuple[str, Optional[str]]:
+        """Identify the remote namespace in which an object location is unique."""
+        return ref.scheme, profile_identity(profile)
 
     def resolve_local_path(
         self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
