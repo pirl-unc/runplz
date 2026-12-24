@@ -94,7 +94,7 @@ def test_publish_only_current_attempt(tmp_path, job, monkeypatch):
         seen.append([f.path for f in receipt.destinations[0].files])
         write_rpc_result(path, name)
 
-    monkeypatch.setattr(local, "_build_image", lambda *a: None)
+    monkeypatch.setattr(local, "_build_image", lambda *a: "sha256:" + "a" * 64)
     monkeypatch.setattr(local, "_nvidia_available", lambda: False)
     monkeypatch.setattr(local.subprocess, "run", docker)
     fn = job.with_options(outputs=[target])

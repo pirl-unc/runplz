@@ -433,6 +433,8 @@ def test_local_and_ssh_build_locks_serialize_concurrent_builds(tmp_path: Path, m
         with guard:
             active += 1
             max_active = max(max_active, active)
+        cmd = args[0]
+        Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64)
         time.sleep(0.05)
         with guard:
             active -= 1

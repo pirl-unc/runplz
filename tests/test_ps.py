@@ -1,6 +1,7 @@
 """Coverage for `runplz ps` — label-filtered job listing across backends."""
 
 import json
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -124,6 +125,8 @@ def test_local_run_stamps_labels(tmp_path):
 
     def fake_run(cmd, *args, **kwargs):
         calls.append(cmd)
+        if "--iidfile" in cmd:
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64)
         return mock.Mock(returncode=0, stdout="{}", stderr="")
 
     with mock.patch("runplz.backends.local.subprocess.run", fake_run):

@@ -193,6 +193,8 @@ def test_local_docker_runs_typed_ro_bind_mount_and_publishes_outputs(tmp_path):
                     host_scratch = Path(cmd[i + 1].split(":", 1)[0])
                     publish_scratch_seen.append(host_scratch)
                     (host_scratch / "metrics.json").write_text('{"acc": 0.99}\n')
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="sha256:" + "a" * 64)
         return subprocess.CompletedProcess(cmd, 0, stdout="")
 
     with mock.patch.object(local_backend.subprocess, "run", side_effect=fake_docker):

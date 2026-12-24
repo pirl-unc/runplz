@@ -30,7 +30,7 @@ def vm(tmp_path, monkeypatch):
         gpu="L4",
         volumes={"/input": storage.volume(src, mode="stage", lifetime="cache")},
     )
-    def producer():
+    def producer(value=None):
         pass
 
     (tmp_path / "job.py").touch()
