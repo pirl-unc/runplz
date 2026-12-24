@@ -22,15 +22,87 @@ __all__ = [
     "build_collection_filter",
     "match_collection_glob",
     "preflight_collection",
+    "paths_alias",
+    "validate_local_files",
 ]
 
 import fnmatch
 import hashlib
 import re
 import shutil
+import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Iterable, Optional, Sequence
+
+from runplz.storage.errors import StorageConfigError
+
+
+def paths_alias(left: Path, right: Path) -> bool:
+    """Ask the destination filesystem only when two spellings could collide."""
+    parent = Path(left.anchor)
+    for a, b in zip(left.parts[1:], right.parts[1:]):
+        if a != b:
+            if (parent / a).exists() or (parent / b).exists():
+                try:
+                    if not (parent / a).samefile(parent / b):
+                        return False
+                except FileNotFoundError:
+                    return False
+            else:
+                # Probe absent spellings on the same filesystem without creating either target.
+                existing = next(p for p in (parent, *parent.parents) if p.is_dir())
+                with tempfile.TemporaryDirectory(dir=existing) as scratch:
+                    (Path(scratch) / a).touch()
+                    if not (Path(scratch) / b).exists():
+                        return False
+        parent /= a
+    return True
+
+
+def validate_local_files(root: Path, names: Iterable[str]) -> None:
+    """Require one distinct local file per selected entry before any download."""
+    root = root.resolve()
+    # Compare only plausible aliases. Ask the actual filesystem to disambiguate
+    # them so a case-sensitive disk can still store distinct case variants.
+    seen: dict[str, dict[Path, bool]] = {}
+    inodes: set[tuple[int, int]] = set()
+    for name in names:
+        path = Path(name)
+        if (
+            not path.parts
+            or path.is_absolute()
+            or ".." in path.parts
+            or path.as_posix() != name
+            or "\\" in name
+        ):
+            raise StorageConfigError(f"Invalid download path {name!r}.")
+        target = root / path
+        if target.resolve() != target:
+            raise StorageConfigError(f"Refusing symlink in download path {name!r}.")
+        current = root
+        for part in path.parts:
+            current /= part
+            is_file = current == target
+            key = unicodedata.normalize("NFC", str(current)).casefold()
+            group = seen.setdefault(key, {})
+            if not is_file and group.get(current) is False:
+                continue
+            for other, file in group.items():
+                if (file or is_file) and (current == other or paths_alias(current, other)):
+                    raise StorageConfigError(f"Download paths collide: {other} and {current}.")
+            group[current] = is_file
+            if current.exists():
+                if current.is_dir() == is_file:
+                    raise StorageConfigError(f"File and directory collide at {current}.")
+                if is_file:
+                    st = current.stat()
+                    inode = st.st_dev, st.st_ino
+                    if inode in inodes:
+                        raise StorageConfigError(f"Download paths share a file at {current}.")
+                    inodes.add(inode)
+
 
 COLLECTION_PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
     "all": {

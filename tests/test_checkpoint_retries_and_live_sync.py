@@ -685,6 +685,6 @@ def job():
         assert json.loads((out / ".runplz/result.json").read_text())["value"] == expected
     assert not (b / "latest").exists()
     assert (out / "checkpoints/latest").read_text() == "first"
-    with mock.patch("runplz.storage.runtime.sync_dir_from_uri", side_effect=OSError("offline")):
+    with mock.patch.object(PeriodicDirSyncer, "restore", side_effect=OSError("offline")):
         with pytest.raises(OSError, match="offline"):
             bootstrap.main()

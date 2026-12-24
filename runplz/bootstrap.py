@@ -268,7 +268,7 @@ def main():
     raw_ckpt_ref = os.environ.get("RUNPLZ_CHECKPOINT_REF", "").strip()
     raw_ckpt_uri = os.environ.get("RUNPLZ_CHECKPOINT_URI", "").strip()
     if raw_ckpt_ref or raw_ckpt_uri:
-        from runplz.storage.runtime import PeriodicDirSyncer, sync_dir_from_uri
+        from runplz.storage.runtime import PeriodicDirSyncer
         from runplz.storage.types import StorageRef
 
         ckpt_target: object = (
@@ -284,11 +284,6 @@ def main():
                 ckpt_dir.mkdir(parents=True)
             except FileExistsError:
                 ckpt_dir = Path(tempfile.mkdtemp(prefix="checkpoints-", dir=sync_out_path))
-        # A partial restore must never become the next successful checkpoint.
-        restored = sync_dir_from_uri(ckpt_target, ckpt_dir)
-        if restored:
-            print(f"[runplz] restored {restored} checkpoint file(s) into {ckpt_dir}", flush=True)
-        os.environ["RUNPLZ_CHECKPOINT_DIR"] = str(ckpt_dir)
         ckpt_interval = float(os.environ.get("RUNPLZ_CHECKPOINT_INTERVAL", "300") or 0)
         ckpt_syncer = PeriodicDirSyncer(
             ckpt_dir,
@@ -296,6 +291,11 @@ def main():
             interval_s=ckpt_interval,
             label="checkpoint",
         )
+        # A partial restore must never become the next successful checkpoint.
+        restored = ckpt_syncer.restore()
+        if restored:
+            print(f"[runplz] restored {restored} checkpoint file(s) into {ckpt_dir}", flush=True)
+        os.environ["RUNPLZ_CHECKPOINT_DIR"] = str(ckpt_dir)
         ckpt_syncer.start()
         active_syncers.append(ckpt_syncer)
 
