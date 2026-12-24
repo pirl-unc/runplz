@@ -2,12 +2,15 @@
 docker commands runplz builds without actually invoking docker.
 """
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from runplz import App, Image
 from runplz.backends import local
+
+IMAGE_ID = "sha256:" + "a" * 64
 
 
 def _app(tmp_path, repo_root=None):
@@ -48,7 +51,9 @@ def _run_calls_capture():
 
     def fake_run(cmd, *args, **kwargs):
         calls.append((cmd, kwargs))
-        return mock.Mock(returncode=0, stdout="{}", stderr="")
+        if "--iidfile" in cmd:
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text(IMAGE_ID)
+        return mock.Mock(returncode=0, stdout=IMAGE_ID, stderr="")
 
     return fake_run, calls
 
@@ -96,7 +101,7 @@ def test_run_builds_image_from_registry_and_runs(tmp_path):
     assert "RUNPLZ_ARGS=[1, 2]" in env_kvs
     assert 'RUNPLZ_KWARGS={"k": "v"}' in env_kvs
     assert "FOO=bar" in env_kvs
-    assert run_cmd[-4:] == [local.IMAGE_TAG_DEFAULT, "python", "-m", "runplz._bootstrap"]
+    assert run_cmd[-4:] == [IMAGE_ID, "python", "-m", "runplz._bootstrap"]
 
 
 def test_run_adds_gpus_all_when_nvidia_runtime_detected(tmp_path):
@@ -125,6 +130,7 @@ def test_run_skips_build_when_build_false(tmp_path):
             local.run(app, fn, [], {}, build=False)
 
     # `docker image inspect` for the reused-tag warning, then `docker run`.
+    assert calls[1][0][-4] == IMAGE_ID
     # No `docker build`.
     assert [c[0][:3] for c in calls] == [
         ["docker", "image", "inspect"],
@@ -141,7 +147,7 @@ def test_build_false_logs_reused_image_tag(tmp_path, capsys):
 
     def fake_run(cmd, *a, **kw):
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return mock.Mock(returncode=0, stdout="2026-04-20T12:34:56Z\n", stderr="")
+            return mock.Mock(returncode=0, stdout=IMAGE_ID + " 2026-04-20T12:34:56Z\n", stderr="")
         return mock.Mock(returncode=0, stdout="", stderr="")
 
     with mock.patch("runplz.backends.local.subprocess.run", fake_run):
@@ -154,7 +160,7 @@ def test_build_false_logs_reused_image_tag(tmp_path, capsys):
     assert "2026-04-20T12:34:56Z" in out
 
 
-def test_build_false_warns_when_image_not_found(tmp_path, capsys):
+def test_build_false_rejects_missing_image(tmp_path):
     app = _app(tmp_path)
     image = Image.from_registry("ubuntu:22.04")
     fn = _function(app, image, module_file=_job_inside_repo(tmp_path))
@@ -166,11 +172,8 @@ def test_build_false_warns_when_image_not_found(tmp_path, capsys):
 
     with mock.patch("runplz.backends.local.subprocess.run", fake_run):
         with mock.patch("runplz.backends.local._nvidia_available", return_value=False):
-            local.run(app, fn, [], {}, build=False, image_tag="ghost")
-
-    out = capsys.readouterr().out
-    assert "'ghost'" in out
-    assert "not found locally" in out
+            with pytest.raises(ValueError, match="ghost.*not found locally"):
+                local.run(app, fn, [], {}, build=False, image_tag="ghost")
 
 
 def test_run_uses_user_dockerfile_when_from_dockerfile(tmp_path):

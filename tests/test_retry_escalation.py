@@ -378,7 +378,7 @@ def test_cross_backend_failure_classification_gcp_aws_local_modal_ssh(tmp_path):
     loc_fn.module_file = str(script)
     app_local.repo_root = repo
     with (
-        mock.patch.object(local, "_build_image"),
+        mock.patch.object(local, "_build_image", return_value="sha256:" + "a" * 64),
         mock.patch.object(local, "_nvidia_available", return_value=False),
         mock.patch.object(
             local.subprocess,

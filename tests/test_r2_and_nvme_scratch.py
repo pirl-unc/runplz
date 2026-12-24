@@ -650,6 +650,8 @@ def test_local_modal_colab_cloudflare_nvme_and_r2_auto_forwarding(tmp_path: Path
 
     def fake_loc_run(cmd, **kw):
         seen_loc.append((list(cmd), kw.get("env")))
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="sha256:" + "a" * 64)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with (

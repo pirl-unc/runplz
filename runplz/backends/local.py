@@ -20,6 +20,7 @@ __all__ = [
 
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -63,11 +64,10 @@ def prepare_fanout(
 ) -> dict:
     """Build or verify the local Docker image once before concurrent `.map()` fan-out (#258)."""
     repo = app.require_repo_root(context="local.prepare_fanout()")
-    if build:
-        _build_image(function.image, repo, image_tag)
-    else:
-        _print_reused_image(image_tag)
-    return {"build": False, "_skip_reuse_notice": True}
+    image = (
+        _build_image(function.image, repo, image_tag) if build else _print_reused_image(image_tag)
+    )
+    return {"build": False, "image_tag": image, "_skip_reuse_notice": True}
 
 
 def run(
@@ -88,13 +88,9 @@ def run(
     host_out.mkdir(parents=True, exist_ok=True)
 
     if build:
-        _build_image(function.image, repo, image_tag)
+        image_tag = _build_image(function.image, repo, image_tag)
     elif not _skip_reuse_notice:
-        # --no-build: we're reusing whatever image was last tagged as
-        # image_tag. Surface that explicitly so a stale image isn't silently
-        # rerun (issue #21). docker image inspect gives us the created-at
-        # timestamp so the user can sanity-check the age.
-        _print_reused_image(image_tag)
+        image_tag = _print_reused_image(image_tag)
 
     script_in_container = _container_path_for(function.module_file, repo)
 
@@ -194,24 +190,31 @@ def run(
             output_paths.collect_attempt(mount, host_out)
 
 
-def _build_image(image, repo: Path, tag: str):
-    """Build the Docker image. Handles both image shapes:
-    - `Image.from_dockerfile(...)`: `docker build -f <path> -t <tag> <ctx>`
-    - `Image.from_registry(...)` + DSL ops: pipe the synthesized
-      Dockerfile into `docker build -f - -t <tag> <repo>` so
-      `pip_install_local_dir`'s `COPY` can see the repo.
-    """
-    with _build_lock_for(repo, tag):
+def _image_id(value: str) -> str:
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
+        raise ValueError("Docker did not return an immutable image ID.")
+    return value
+
+
+def _build_image(image, repo: Path, tag: str) -> str:
+    """Keep the user-facing tag, but run exactly the image produced by this build."""
+    with _build_lock_for(repo, tag), tempfile.TemporaryDirectory() as tmp:
+        iid = Path(tmp) / "image.id"
         if image.dockerfile is not None:
             df, ctx = image.resolve(repo)
-            cmd = ["docker", "build", "-f", str(df), "-t", tag, str(ctx)]
-            _print_cmd(cmd)
-            subprocess.run(cmd, check=True)
-            return
-        dockerfile_text = image.render_dockerfile()
-        cmd = ["docker", "build", "-f", "-", "-t", tag, str(repo)]
+            cmd = ["docker", "build", "-f", str(df)]
+            dockerfile = None
+        else:
+            ctx = repo
+            cmd = ["docker", "build", "-f", "-"]
+            dockerfile = image.render_dockerfile()
+        cmd += ["--iidfile", str(iid), "-t", tag, str(ctx)]
         _print_cmd(cmd)
-        subprocess.run(cmd, check=True, input=dockerfile_text, text=True)
+        if dockerfile is None:
+            subprocess.run(cmd, check=True)
+        else:
+            subprocess.run(cmd, check=True, input=dockerfile, text=True)
+        return _image_id(iid.read_text().strip())
 
 
 def _nvidia_available() -> bool:
@@ -267,23 +270,16 @@ def list_jobs() -> list[JobRecord]:
     return docker.parse_ps_rows(r.stdout, backend="local")
 
 
-def _print_reused_image(tag: str) -> None:
-    """Log which image the build=False path is about to run, with creation
-    timestamp when available so stale images can't hide. Best-effort: if
-    `docker image inspect` fails we still print the tag — `docker run`
-    will surface a missing-image error clearly on its own."""
-    r = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Created}}", tag],
+def _print_reused_image(tag: str) -> str:
+    """Resolve an explicitly reused tag once, before launching any containers."""
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}} {{.Created}}", tag],
         capture_output=True,
         text=True,
     )
-    if r.returncode == 0 and r.stdout.strip():
-        print(
-            f"+ build=False: reusing image {tag!r} (created {r.stdout.strip()})",
-            flush=True,
-        )
-    else:
-        print(
-            f"+ build=False: reusing image {tag!r} (not found locally — `docker run` will error).",
-            flush=True,
-        )
+    if result.returncode:
+        raise ValueError(f"Cannot reuse image {tag!r}: not found locally. {result.stderr.strip()}")
+    identity, _, created = result.stdout.strip().partition(" ")
+    image_id = _image_id(identity)
+    print(f"+ build=False: reusing image {tag!r} ({image_id}, created {created})", flush=True)
+    return image_id

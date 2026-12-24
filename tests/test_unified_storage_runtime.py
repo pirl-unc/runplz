@@ -300,6 +300,8 @@ def test_local_backend_passes_profiles_and_outputs(tmp_path, clean_profiles):
 
     def fake_run(cmd, **kw):
         captured.append(cmd)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="sha256:" + "a" * 64)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with (

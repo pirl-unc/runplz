@@ -1,5 +1,15 @@
 # DAG Waves, Retries, Telemetry & Preconditions
 
+A submission captures its backend, repository, options and argument values.
+Rebinding the app later affects future calls. For inspectable Python functions,
+Runplz checks the whole batch against the function signature before preparing
+a backend or starting any shard. Use string keys in all argument and result
+dictionaries, including nested ones. This avoids losing distinct keys in JSON.
+
+Local Docker jobs run the exact image ID returned by their build. A batch
+shares that ID across shards. With `build=False` the tag must exist locally.
+Runplz resolves the tag once and logs the selected ID before launch.
+
 ## Parallel fan-out: `.map()` and `.starmap()`
 
 Fan out one function across many inputs concurrently, isolating each shard under `<outputs_dir>/shard-0000/`, `shard-0001/`, etc.:

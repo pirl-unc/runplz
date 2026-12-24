@@ -26,6 +26,7 @@ __all__ = [
 
 import atexit
 import concurrent.futures
+import copy
 import inspect
 import json
 import math
@@ -941,15 +942,42 @@ class Function:
                 worker_lifetime_seconds = options.get("worker_lifetime_seconds")
         return plan_worker(self, selected, detach, worker_lifetime_seconds)
 
+    def _submission(self) -> "Function":
+        """Capture a consistent binding and configuration for all attempts in this call."""
+        with self.app._spawn_lock:
+            bound = copy.copy(self.app)
+            bound._backend_kwargs = dict(self.app._backend_kwargs)
+        # Backend configs are frozen but can contain mutable collections.
+        attr = BACKEND_CONFIG_ATTRS.get(bound._backend)
+        if attr:
+            setattr(bound, attr, copy.deepcopy(getattr(bound, attr)))
+        submitted = copy.deepcopy(self, {id(self.app): bound, id(self.fn): self.fn})
+        bound.functions = {submitted.name: submitted}
+        return submitted
+
+    def _arguments(self, args, kwargs, *, shard=None):
+        """Validate before provisioning and keep a private copy of the wire values."""
+        label = self.name if shard is None else f"{self.name} shard {shard}"
+        try:
+            signature = inspect.signature(self.fn)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is not None:
+            try:
+                signature.bind(*args, **kwargs)
+            except TypeError as exc:
+                raise TypeError(f"{label}: {exc}") from exc
+        return _ensure_json_safe(args, kwargs, label=label)
+
     def remote(self, *args, **kwargs):
         controls, user_kwargs = self._split_call_kwargs(kwargs, _RETRY_CONTROL_KWARGS)
-        _ensure_json_safe(args, user_kwargs)
+        args, user_kwargs = self._arguments(args, user_kwargs)
         policy = (
             _coerce_retries(controls["retries"], label=f"{self.name}.remote", base=self.retries)
             if "retries" in controls
             else self.retries
         )
-        val, _ = self._execute_with_retries(list(args), user_kwargs, policy=policy)
+        val, _ = self._submission()._execute_with_retries(args, user_kwargs, policy=policy)
         return val
 
     def spawn(self, *args, **kwargs) -> RemoteFuture:
@@ -960,16 +988,17 @@ class Function:
         :func:`gather`.
         """
         controls, user_kwargs = self._split_call_kwargs(kwargs, _SPAWN_CONTROL_KWARGS)
-        _ensure_json_safe(args, user_kwargs)
+        pos_list, kw_copy = self._arguments(args, user_kwargs)
         policy = (
             _coerce_retries(controls["retries"], label=f"{self.name}.spawn", base=self.retries)
             if "retries" in controls
             else self.retries
         )
 
-        _, repo_root, _ = self.app._validate_dispatch_target(self, call_label="spawn(...)")
-        backend_kwargs_snapshot = dict(self.app._backend_kwargs)
-        base_out = str(backend_kwargs_snapshot.get("outputs_dir", "out"))
+        submitted = self._submission()
+        app = submitted.app
+        _, repo_root, _ = app._validate_dispatch_target(submitted, call_label="spawn(...)")
+        base_out = str(app._backend_kwargs.get("outputs_dir", "out"))
 
         custom_subdir = controls.get("outputs_subdir")
         if custom_subdir is not None:
@@ -983,13 +1012,11 @@ class Function:
             slug = _SPAWN_SLUG_RE.sub("-", self.name).strip("-").lower()[:32] or "fn"
             rel_subdir = f"spawn-{slug}-{uuid.uuid4().hex[:8]}"
 
-        if self.app.worker_pool:
+        if app.worker_pool:
             base_out = str(Path(base_out) / uuid.uuid4().hex)
         spawn_out_rel, spawn_out_abs = _shard_output(repo_root, base_out, rel_subdir)
-        pos_list = list(args)
-        kw_copy = dict(user_kwargs)
         state = _SpawnState()
-        invocation = monitor.Invocation(self)
+        invocation = monitor.Invocation(submitted)
         state.invocation = invocation
         if not invocation.dry_run:
             spawn_out_rel, spawn_out_abs = output_paths.fresh_child(spawn_out_rel, spawn_out_abs)
@@ -998,12 +1025,11 @@ class Function:
             from runplz.metrics import read_receipt_metrics
 
             try:
-                val, attempts = self._execute_with_retries(
+                val, attempts = submitted._execute_with_retries(
                     list(pos_list),
                     dict(kw_copy),
                     policy=policy,
                     outputs_dir_override=spawn_out_rel,
-                    backend_kwargs_override=backend_kwargs_snapshot,
                     retry_output=spawn_out_abs,
                     invocation=invocation,
                     on_attempt=lambda a: setattr(state, "attempts", a),
@@ -1020,8 +1046,8 @@ class Function:
         )
         return RemoteFuture(
             function=self,
-            args=tuple(args),
-            kwargs=kw_copy,
+            args=copy.deepcopy(tuple(pos_list)),
+            kwargs=copy.deepcopy(kw_copy),
             outputs_dir=spawn_out_abs,
             future=fut,
             _state=state,
@@ -1049,7 +1075,7 @@ class Function:
             if retries is not None
             else self.retries
         )
-        return self._fanout(
+        return self._submission()._fanout(
             calls,
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
@@ -1084,7 +1110,7 @@ class Function:
             if retries is not None
             else self.retries
         )
-        return self._fanout(
+        return self._submission()._fanout(
             calls,
             max_concurrency=max_concurrency,
             return_exceptions=return_exceptions,
@@ -1135,7 +1161,7 @@ class Function:
         shard_specs: list[tuple[int, tuple, dict, str, Path]] = []
         seen_subdirs: set[Path] = set()
         for index, (pos, kw) in enumerate(calls):
-            _ensure_json_safe(pos, kw)
+            pos, kw = self._arguments(pos, kw, shard=index)
             try:
                 subdir = outputs_subdir_template.format(index=index)
             except (KeyError, IndexError, ValueError) as exc:
@@ -1152,7 +1178,7 @@ class Function:
                     "isolated."
                 )
             seen_subdirs.add(shard_out_abs)
-            shard_specs.append((index, pos, kw, shard_out_rel, shard_out_abs))
+            shard_specs.append((index, tuple(pos), kw, shard_out_rel, shard_out_abs))
 
         if not shard_specs:
             return []
@@ -1537,30 +1563,34 @@ class App:
         # Recomputed from scratch on every bind, in precedence order, so no
         # branch can leave a stale value behind from a previous call.
         if repo_root is not None:
-            self._repo_root_value = _coerce_repo_root(repo_root, "repo_root")
+            root = _coerce_repo_root(repo_root, "repo_root")
         elif self._repo_root_assigned is not None:
-            self._repo_root_value = self._repo_root_assigned
+            root = self._repo_root_assigned
         else:
             any_fn = next(iter(self.functions.values()))
-            self._repo_root_value = repo_root_for(Path(any_fn.module_file))
-        self.group_id, self.stage = (
+            root = repo_root_for(Path(any_fn.module_file))
+        group, stage = (
             monitor.label(group_id if group_id is not None else os.getenv("RUNPLZ_GROUP_ID")),
             monitor.label(stage if stage is not None else os.getenv("RUNPLZ_STAGE")),
         )
-        self._backend = backend
-        self._backend_kwargs = {"outputs_dir": outputs_dir}
+        options: dict[str, Any] = {"outputs_dir": outputs_dir}
         if worker_lifetime_seconds is not None:
-            self._backend_kwargs["worker_lifetime_seconds"] = worker_lifetime_seconds
+            options["worker_lifetime_seconds"] = worker_lifetime_seconds
         if spec.accepts_detach and detach is not None:
-            self._backend_kwargs["detach"] = detach
+            options["detach"] = detach
         # Which selector each backend takes comes from the registry too, so
         # this stays right when a backend is added.
         if spec.accepts_instance:
-            self._backend_kwargs["instance"] = instance
+            options["instance"] = instance
         if spec.accepts_host:
-            self._backend_kwargs["host"] = host
+            options["host"] = host
         if spec.accepts_no_build and not build:
-            self._backend_kwargs["build"] = False
+            options["build"] = False
+        with self._spawn_lock:
+            self._repo_root_value = root
+            self.group_id, self.stage = group, stage
+            self._backend = backend
+            self._backend_kwargs = options
         return self
 
     @property
@@ -1843,17 +1873,16 @@ def _shard_output(repo: Path, base: str, subdir: str) -> tuple[str, Path]:
     return str(Path(base) / child), path
 
 
-def _ensure_json_safe(args, kwargs):
-    from runplz.storage.runtime import encode_rpc_value
+def _ensure_json_safe(args, kwargs, *, label="Function.remote(...)"):
+    from runplz.storage.runtime import decode_rpc_value, encode_rpc_value
 
     try:
-        json.dumps(encode_rpc_value([list(args), dict(kwargs)]))
-    except (TypeError, ValueError) as exc:
+        encoded = json.dumps(encode_rpc_value([list(args), dict(kwargs)]))
+    except (TypeError, ValueError, RecursionError) as exc:
         raise TypeError(
-            "Function.remote(...) args must be JSON-serializable (or runplz.storage "
-            "descriptors like StorageRef / VolumeSpec / OutputDestination / PublicationReceipt). "
-            f"Use primitives/lists/dicts, not closures or custom objects. ({exc})"
+            f"{label} args must be JSON-serializable or runplz.storage descriptors. ({exc})"
         ) from exc
+    return decode_rpc_value(json.loads(encoded))
 
 
 def _coerce_repo_root(value, label: str) -> Path:

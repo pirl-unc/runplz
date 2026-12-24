@@ -857,6 +857,7 @@ def test_prepare_fanout_generalizes_to_local_and_ssh(tmp_path):
     with mock.patch.object(local_backend, "_print_reused_image") as mock_reuse:
         assert local_backend.prepare_fanout(app, shard, build=False) == {
             "build": False,
+            "image_tag": mock_reuse.return_value,
             "_skip_reuse_notice": True,
         }
         assert mock_reuse.called

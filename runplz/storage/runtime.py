@@ -87,6 +87,10 @@ _RPC_DECODERS: dict[str, Callable[[dict[str, Any]], Any]] = {
 }
 
 
+class _InvalidRPCKey(ValueError):
+    """A mapping would lose key identity at the JSON boundary."""
+
+
 def encode_rpc_value(value: Any) -> Any:
     """Recursively convert supported ``runplz.storage`` descriptors into tagged JSON dicts.
 
@@ -96,6 +100,8 @@ def encode_rpc_value(value: Any) -> Any:
     if isinstance(value, (StorageRef, VolumeSpec, OutputDestination, PublicationReceipt)):
         return {RPC_TYPE_KEY: type(value).__name__, "data": value.to_dict()}
     if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise _InvalidRPCKey("RPC dictionary keys must be strings at every level.")
         if RPC_TYPE_KEY in value:
             raise ValueError(f"Reserved key {RPC_TYPE_KEY!r} cannot appear in user dict arguments.")
         return {k: encode_rpc_value(v) for k, v in value.items()}
@@ -134,7 +140,9 @@ def write_rpc_result(out_dir: Union[str, Path], value: Any) -> Path:
     try:
         encoded = encode_rpc_value(value)
         payload = json.dumps({"version": 1, "serializable": True, "value": encoded})
-    except (TypeError, ValueError):
+    except _InvalidRPCKey:
+        raise
+    except (TypeError, ValueError, RecursionError):
         payload = json.dumps(
             {
                 "version": 1,

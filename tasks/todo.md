@@ -1176,7 +1176,7 @@ the shared boundary. Release the following changes in dependency order.
   private source for each local publication attempt and collect into the
   requested path without clearing it. Test overlaps, retry, stale files,
   public receipts, dry runs and unrelated sentinels.
-- [ ] 5.25.12 (#437, #439, #442, #443). Capture the bound app, function,
+- [x] 5.25.12 (#437, #439, #442, #443). Capture the bound app, function,
   arguments and prepared Docker image at submission. Bind arguments and
   validate RPC dictionaries before work starts. Exercise rebinding,
   interleaved builds, mixed dictionary keys and invalid batches.
@@ -1196,3 +1196,12 @@ overlaps and local publication retry now pass with independent results
 and receipts, a current-only publication and an intact sentinel. All
 105 focused tests passed. Collection preserves prior files and requires
 a separate mount for input volumes when publishing locally.
+
+### 5.25.12 review
+
+The original queued call consumed changed arguments, environment and
+backend. The original Docker launch reused the last tag. Nine failing
+cases exercise these races, unbindable calls and loss of nested keys.
+The new tests also cover Python call shapes and a malformed build ID.
+Existing public method signatures remain unchanged. Local reuse now
+requires an inspectable image. RPC dictionaries require string keys.
