@@ -72,6 +72,15 @@ Every attempt injects retry metadata into the worker environment across all back
 
 When `checkpoint_uri` is set (`r2://`, `s3://`, `gs://`, `drive://`, `file://`, local path, or `storage.ref(...)`), `runplz` automatically forwards matching credentials/profiles, pre-stages existing checkpoints into `$RUNPLZ_CHECKPOINT_DIR` before your function starts, and syncs new/modified files back periodically, on `SIGTERM`, and on exit.
 
+For `map` and `starmap`, each shard gets a stable directory such as
+`<checkpoint_uri>/shard-0000/`, based on its zero-based index. Retries of
+that shard reuse the same directory. Use a separate root for each independent
+batch and preserve input order when resuming. A single `remote` or `spawn`
+uses the configured root directly, even with zero retries.
+
+Checkpoint restore lists only descendants of the configured directory.
+Final sync also detects files replaced with the same size and modification time.
+
 ### Typed failure hierarchy
 
 All backends classify failures into four subclasses of `RuntimeError` (so default retries automatically catch them without duplicating per-backend logic):
