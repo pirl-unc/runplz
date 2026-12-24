@@ -81,12 +81,14 @@ from runplz.storage.types import (
     MaterializeResult,
     ObjectInfo,
     ProviderCapabilities,
+    RangeReader,
     StorageProfile,
     StorageProvider,
     StorageRef,
     compute_sha256_bytes,
     compute_sha256_file,
     parse_content_range,
+    pinned_version,
     read_payload_bytes,
     redact_uri,
     verify_digest_value,
@@ -954,7 +956,7 @@ def _whole_object_size(resp: HttpResponse, url: str, ref: StorageRef) -> Optiona
 
 def _validate_range_response(
     resp: HttpResponse, *, offset: int, length: Optional[int], url: str
-) -> bytes:
+) -> RangeReader:
     if resp.status == 200:
         raise StorageUnsupportedError(
             f"Remote store ignored byte Range request and returned HTTP 200 for {redact_uri(url)}."
@@ -978,20 +980,19 @@ def _validate_range_response(
         raise StorageIntegrityError("Range response did not match Content-Length.")
     if count != length and end + 1 != total:
         raise StorageIntegrityError("Range response ended before the requested boundary.")
-    return resp.body
+    return RangeReader(resp.body, total)
 
 
 def _object_reader(
     resp: HttpResponse, ref: StorageRef, url: str, offset: int, length: Optional[int]
 ) -> BinaryIO:
     if offset or length is not None:
-        data = _validate_range_response(resp, offset=offset, length=length, url=url)
         _response_version(resp, ref)
-    else:
-        size = _whole_object_size(resp, url, ref)
-        data = resp.body
-        if size is not None and len(data) != size:
-            raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
+        return _validate_range_response(resp, offset=offset, length=length, url=url)
+    size = _whole_object_size(resp, url, ref)
+    data = resp.body
+    if size is not None and len(data) != size:
+        raise StorageIntegrityError(f"Wrong response length for {redact_uri(url)}.")
     return io.BytesIO(data)
 
 
@@ -1181,9 +1182,10 @@ class S3CompatibleProvider(StorageProvider):
         return self.name == "s3" and not self._custom_endpoint("s3", profile)
 
     def delete_version(self, ref, *, profile=None):
-        if not self.supports_version_delete(profile) or not ref.version or ref.version == "null":
+        version = pinned_version(ref.version)
+        if not self.supports_version_delete(profile) or version is None:
             raise StorageUnsupportedError("An immutable AWS S3 version is required")
-        url, region = self._object_url(ref, profile, query={"versionId": ref.version})
+        url, region = self._object_url(ref, profile, query={"versionId": version})
         response = self._request("DELETE", url, scheme=ref.scheme, region=region, profile=profile)
         _raise_for_http_status(response, method="DELETE", url=url)
 

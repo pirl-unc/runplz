@@ -1091,7 +1091,7 @@ flags. Use offline reproductions, real local files and injected transports.
   consistently for cache entries, retries and retention. Compare local
   destination aliases according to the actual filesystem. Test both kinds
   of case sensitivity and a changed endpoint with no live cloud requests.
-- [ ] 5.25.9 — #422, #423. Share the immutable-version rule and compare
+- [x] 5.25.9 — #422, #423. Share the immutable-version rule and compare
   ranged responses with the expected whole size before any commit.
   Check resumed and fresh downloads and copies. Avoid reusing unsafe hits.
 - [ ] 5.25.10 — #429. Allow a single streaming full download if a server
@@ -1115,3 +1115,10 @@ preserved. Restore errors now stop the attempt before sync starts.
 Nine cases reproduced endpoint drift, incorrect expiry eligibility and
 case aliases on macOS. All 137 focused cases passed after keeping profile
 name validation ahead of provider resolution. No live delete was issued.
+
+### 5.25.9 review
+
+The 12 new tests reproduced the mixed S3 null version, contradictory
+totals on a second range and resume, and replacement of a local file.
+All 150 targeted cases passed. The shared reader keeps the declared total
+for cache and copy verification without changing the provider signature.

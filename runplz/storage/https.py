@@ -59,12 +59,14 @@ from runplz.storage.types import (
     MaterializeResult,
     ObjectInfo,
     ProviderCapabilities,
+    RangeReader,
     StorageProfile,
     StorageProvider,
     StorageRef,
     compute_sha256_file,
     parse_content_range,
     parse_digest,
+    pinned_version,
     redact_uri,
     verify_digest_value,
 )
@@ -407,7 +409,7 @@ class HttpsStorageProvider(StorageProvider):
                         raise StorageConflictError(
                             f"Unverified HTTP EOF for {redact_uri(final_url)}."
                         )
-                    return io.BytesIO(b"")
+                    return RangeReader(b"", int(m.group(1)))
                 raise StorageIntegrityError(
                     f"HTTP 416 Range Not Satisfiable ({cr!r}) for {redact_uri(final_url)}."
                 )
@@ -450,7 +452,7 @@ class HttpsStorageProvider(StorageProvider):
                     raise StorageIntegrityError("HTTP range length disagrees with Content-Length.")
                 cap = min(expected, max_bytes) if max_bytes is not None else expected
                 data = self._read_bounded(resp, expected_len=expected, max_bytes=cap, url=final_url)
-                return io.BytesIO(data)
+                return RangeReader(data, total)
 
             if resp.status != 200:
                 _raise_for_http_status(resp.status, final_url)
@@ -897,9 +899,9 @@ class InputCache:
             "version": target.version,
             "digest": target.digest,
         }
-        if target.scheme in ("s3", "r2", "b2", "gs") and not target.digest:
-            # Previous entries could have accepted mixed or duplicate object ranges.
-            payload["range_validation"] = "strict"
+        if target.scheme in ("s3", "r2", "b2", "gs", "http", "https") and not target.digest:
+            # Older digest-free entries could contain mixed versions or truncated ranges.
+            payload["range_validation"] = "whole-size-v2"
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -976,10 +978,11 @@ class InputCache:
     ) -> CacheResult:
         info = provider.stat(ref, profile=profile)
         source = replace(ref, version=ref.version or info.version, digest=ref.digest or info.digest)
-        resumed = entry.resume_offset(source.version, info.size)
+        version = pinned_version(source.version)
+        resumed = entry.resume_offset(version, info.size)
         # A single streaming request also avoids stitching together ranges
         # when the provider cannot bind reads to an immutable version.
-        if budget is None and (not source.version or (info.size is None and not resumed)):
+        if budget is None and (not version or (info.size is None and not resumed)):
             transfer = provider.materialize(source, entry.part, overwrite=True, profile=profile)
             digest = transfer.digest or compute_sha256_file(entry.part)
         else:
@@ -1012,6 +1015,7 @@ class InputCache:
         start: int,
         budget: Optional[int],
     ) -> None:
+        version = pinned_version(source.version)
         offset = start
         with entry.part.open("ab") as out:
             while size is None or offset < size:
@@ -1023,7 +1027,7 @@ class InputCache:
                             f"Download interrupted after {offset - start} bytes."
                         )
                     step = min(step, remaining)
-                if offset and not source.version and not source.digest:
+                if offset and not version and not source.digest:
                     raise StorageUnsupportedError("Multiple ranges need a version or digest.")
                 if budget is not None and isinstance(provider, HttpsStorageProvider):
                     reader = provider.open_read(
@@ -1037,17 +1041,20 @@ class InputCache:
                 else:
                     reader = provider.open_read(source, offset=offset, length=step, profile=profile)
                 with reader:
+                    size = RangeReader.verified_size(reader, size)
                     chunk = reader.read(step + 1)
-                if len(chunk) > step or (size is not None and len(chunk) != step):
+                if len(chunk) > step or (
+                    size is not None and len(chunk) != min(step, size - offset)
+                ):
                     raise StorageIntegrityError(f"Wrong range size for {redact_uri(source.uri)}.")
                 if not chunk:
                     break
                 out.write(chunk)
                 entry.hasher.update(chunk)
                 offset += len(chunk)
-                if source.version:
+                if version:
                     out.flush()
-                    entry.save_checkpoint(source.version, size, offset)
+                    entry.save_checkpoint(version, size, offset)
 
     def copy_to(
         self,
