@@ -863,6 +863,12 @@ class StorageProvider(ABC):
     name: str
     schemes: tuple[str, ...]
 
+    def _location_identity(
+        self, ref: StorageRef, profile: Optional[StorageProfile]
+    ) -> Optional[str]:
+        """Bind a retry or cache entry to the location, independent of credentials."""
+        return profile_identity(profile)
+
     def publication_namespace(
         self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
     ) -> tuple[str, Optional[str]]:

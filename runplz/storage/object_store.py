@@ -1138,39 +1138,39 @@ class S3CompatibleProvider(StorageProvider):
                 return profile.endpoint.rstrip("/"), region, style
             return f"https://s3.{region}.amazonaws.com", region, style
 
+        endpoint = self._custom_endpoint(scheme, profile)
         if scheme == "r2":
-            r2_ep = os.environ.get("R2_ENDPOINT_URL", "").strip().rstrip("/")
-            if r2_ep:
-                return r2_ep, "auto", "path"
-            acct = (
-                os.environ.get("CLOUDFLARE_ACCOUNT_ID") or os.environ.get("R2_ACCOUNT_ID") or ""
-            ).strip()
-            if not acct:
+            if not endpoint:
                 raise StorageConfigError(
                     "r2:// requires a named r2_profile(...), R2_ENDPOINT_URL, "
                     "CLOUDFLARE_ACCOUNT_ID, or R2_ACCOUNT_ID in the environment."
                 )
-            return f"https://{acct}{_R2_HOST_SUFFIX}", "auto", "path"
-
+            return endpoint, "auto", "path"
         if scheme == "b2":
-            reg = os.environ.get("B2_REGION", "").strip()
-            if not reg:
+            if not endpoint:
                 raise StorageConfigError(
                     "b2:// requires either a named b2_profile(region=...) or B2_REGION."
                 )
-            return f"https://s3.{reg}.backblazeb2.com", reg, "path"
-
+            return endpoint, os.environ["B2_REGION"].strip(), "path"
         region = (
             os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
         ).strip()
-        custom_s3_ep = (
-            (os.environ.get("AWS_ENDPOINT_URL_S3") or os.environ.get("AWS_ENDPOINT_URL") or "")
-            .strip()
-            .rstrip("/")
-        )
-        if custom_s3_ep:
-            return custom_s3_ep, region, "path"
+        if endpoint:
+            return endpoint, region, "path"
         return f"https://s3.{region}.amazonaws.com", region, "virtual"
+
+    @staticmethod
+    def _custom_endpoint(scheme, profile):
+        from runplz.storage.runtime import resolve_object_store_endpoint
+
+        # An explicit AWS profile does not inherit unrelated endpoint overrides.
+        return profile.endpoint if profile else resolve_object_store_endpoint(scheme)
+
+    def _location_identity(self, ref, profile):
+        if profile is not None:
+            return super()._location_identity(ref, profile)
+        _, endpoint = self.publication_namespace(ref)
+        return compute_sha256_bytes(endpoint.encode())
 
     def publication_namespace(self, ref, *, profile=None):
         endpoint, _, _ = self._endpoint_and_region(ref, profile)
@@ -1178,7 +1178,7 @@ class S3CompatibleProvider(StorageProvider):
 
     def supports_version_delete(self, profile=None):
         # A custom S3-compatible endpoint may ignore versionId entirely.
-        return self.name == "s3" and not (profile and profile.endpoint)
+        return self.name == "s3" and not self._custom_endpoint("s3", profile)
 
     def delete_version(self, ref, *, profile=None):
         if not self.supports_version_delete(profile) or not ref.version or ref.version == "null":

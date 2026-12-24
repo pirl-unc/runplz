@@ -51,8 +51,9 @@ Nested files with the same name are ordinary artifacts. Filenames containing
 Each selected file and manifest needs its own path. Runplz checks the
 entire layout before the first write, including destinations omitted from
 a retry. Local, worker and shared filesystem paths are compared on the
-publishing worker after resolving mount mappings and symlinks. Nested
-destinations are fine when their files and manifests remain distinct. New manifests
+publishing worker after resolving mount mappings and symlinks. When local names differ
+only in case or normalization, Runplz checks the destination filesystem.
+Nested destinations are fine when their files and manifests remain distinct. New manifests
 retain the compute exit code for recovery after the worker exits.
 
 Use the original destination specifications. You can retry a subset by
@@ -61,6 +62,11 @@ volume identity, run isolation, filters, required flag and retention settings
 before writing anything. Older receipts remain readable for collection.
 From 5.25.1 onward the receipt also binds a named profile to its endpoint,
 account, and declared mount or SSH configuration. Credentials can rotate.
+Unprofiled S3, R2 and B2 references also bind retries, expiry and cache
+entries to the resolved service endpoint in 5.25.8. Refill these caches
+online after upgrading. Republish older unprofiled deliveries to a new
+attempt if you need to resume them. Custom S3 endpoints cannot opt into
+automatic deletion through environment variables.
 If a receipt lacks the original inventory, selection or required profile
 identity, publish again from the complete output directory to a fresh attempt.
 
