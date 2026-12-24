@@ -6,18 +6,40 @@ import fcntl
 import os
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 
 def fresh_child(relative: str, path: Path) -> tuple[str, Path]:
-    """Reserve a shard atomically, preserving any earlier job at the preferred path."""
-    try:
-        path.mkdir(parents=True)
-    except FileExistsError:
-        path = Path(tempfile.mkdtemp(dir=path.parent, prefix=f"{path.name}-"))
-        relative = str(Path(relative).with_name(path.name))
-    return relative, path
+    """Reserve a whole shard subtree, even while a retry moves its contents.
+
+    Mirror shard paths under launcher metadata. A leaf is an exclusive file,
+    so it can never also be another reservation's parent. A reservation stays
+    with the output across retries, independent of the worker's directory.
+    """
+    child = Path(relative)
+    if not child.parts or child.is_absolute() or ".." in child.parts:
+        raise ValueError(f"Expected a relative shard path, got {relative!r}.")
+    base = path.parents[len(child.parts) - 1]
+    reservations = base / ".runplz" / "shards"
+    if reservations.resolve() != reservations:
+        raise ValueError(f"Invalid shard reservation root: {reservations}")
+    reservations.mkdir(parents=True, exist_ok=True)
+    while True:
+        marker = reservations / child
+        if marker.resolve() != marker:
+            raise ValueError(f"Invalid shard reservation path: {marker}")
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch(exist_ok=False)
+            path.mkdir(parents=True)
+            return str(child), path
+        except (FileExistsError, NotADirectoryError, IsADirectoryError):
+            # A busy ancestor may be moved before the child finishes. Place
+            # the independent call under the common root instead.
+            child = Path(f"{path.name[:48]}-{uuid.uuid4().hex[:12]}")
+            path = base / child
 
 
 @contextmanager

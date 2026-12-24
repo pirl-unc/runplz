@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
+from runplz import receipts
 from runplz.backends.status import BackendStatus
 from runplz.storage import (
     StorageConfigError,
@@ -149,7 +150,7 @@ def read_receipt(outputs_dir: Path) -> dict[str, Any]:
     """Read and validate a detached Cloudflare run receipt."""
     path = _receipt_path(outputs_dir)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = receipts.read(path)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Cannot read Cloudflare launch receipt {path}: {exc}") from exc
     if not isinstance(data, dict) or data.get("backend") != "cloudflare":

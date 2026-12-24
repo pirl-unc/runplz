@@ -99,7 +99,9 @@ whitespace and backslashes. Colab respects the configured Drive mount.
 Each attached call owns its output while running and collecting its result.
 Overlapping `remote()` calls use a fresh `concurrent-*` child when the root
 is busy. The launcher prints that path. For `map`, `starmap` and `spawn`,
-a previously used subdirectory gets a fresh sibling with a unique suffix.
+a reused path or a path nested inside another job gets a fresh directory
+under the shared output root. Reservations live in `.runplz/shards`, so a
+retry can archive its own files without moving another job.
 Read `outputs_dir` on the shard or future for its actual location.
 
 With local Docker and `outputs=`, each attempt publishes from a fresh
@@ -112,7 +114,11 @@ Allow disk space for those attempts. Dot paths and symlink aliases are
 rejected before dispatch.
 
 Checkpoint restore lists only descendants of the configured directory.
-Final sync also detects files replaced with the same size and modification time.
+It checks all listing pages and destination names before downloading.
+Unchanged files stay untouched on every flush, including the final one.
+If the provider supports conditional writes, a concurrent update produces
+a sync warning and the newer remote file stays in place. Final sync also
+detects files replaced with the same size and modification time.
 
 A retry never reduces a resource minimum. A cap at or below the current
 request leaves that request unchanged. If local receipt persistence fails,
@@ -131,6 +137,11 @@ All backends classify failures into four subclasses of `RuntimeError` (so defaul
 - `PreemptedError` — Slurm `PREEMPTED` / `NODE_FAIL`, GCP/AWS Spot instance reclamation. Retries cleanly without inflating resources.
 
 ## Per-call overrides with `Function.with_options(...)`
+
+Runplz reserves the worker's script, function, arguments, output and
+scratch paths, run ID, volumes, output destinations and storage profiles.
+Supplying these fields in `env=` or `secrets=` raises `ValueError` before
+launch. You can still configure options such as `RUNPLZ_TELEMETRY`.
 
 Return a thread-safe, non-mutating clone of any decorated function with adjusted resources, retries, or `backend_config`:
 

@@ -38,9 +38,11 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from runplz import receipts
 from runplz.backends.ssh_common import (
     DEFAULT_KILL_TIMEOUT_S,
     KILL_SETTLE_S,
@@ -81,7 +83,7 @@ def _manifest_backend(outputs_dir: Path) -> Optional[str]:
     if not manifest_path.is_file():
         return None
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data = receipts.read(manifest_path)
     except (OSError, ValueError):
         return None
     backend = data.get("backend") if isinstance(data, dict) else None
@@ -117,7 +119,7 @@ def find_local_manifest(outputs_dir: Path) -> Path:
 
 
 def read_manifest(outputs_dir: Path) -> dict:
-    return json.loads(find_local_manifest(outputs_dir).read_text())
+    return receipts.read(find_local_manifest(outputs_dir))
 
 
 def resolve_target_and_meta(
@@ -737,6 +739,11 @@ def _collect_from_publication(
                 "that declared outputs=."
             )
         receipt = read_publication_receipt(receipt_path)
+    if (outputs_dir / REMOTE_META_DIRNAME / META_FILENAME).is_file():
+        if not receipts.owns_publication(
+            read_manifest(outputs_dir), receipt.run_id, receipt.attempt_id
+        ):
+            raise ValueError("Publication receipt does not belong to the current run and attempt.")
     published_dests = [d for d in receipt.destinations if d.status == "published"]
     if destination is None:
         if len(published_dests) == 1:
@@ -955,6 +962,16 @@ def collect(
         )
     use_receipt = pub_path.is_file()
     if (
+        manifest_backend == "local"
+        and not use_receipt
+        and not host_override
+        and not run_id_override
+    ):
+        raise ManifestNotFound(
+            f"The current local run has no publication receipt at {pub_path}. "
+            "Earlier receipts are under .runplz/history."
+        )
+    if (
         manifest_backend == "gcp"
         and not host_override
         and not run_id_override
@@ -1091,6 +1108,17 @@ def _probe_ssh_sections(
     return sections, error
 
 
+def _bound(action):
+    @wraps(action)
+    def checked(self, *args, **kwargs):
+        with receipts.pinned(self._identity):
+            if self._identity is not None:
+                read_manifest(self.outputs_dir)
+            return action(self, *args, **kwargs)
+
+    return checked
+
+
 class DetachedRun:
     """Programmatic handle for polling, waiting on, collecting, or killing a run (#374)."""
 
@@ -1106,24 +1134,25 @@ class DetachedRun:
         self.host_override = host_override
         self.run_id_override = run_id_override
         self.ssh_overrides = dict(ssh_overrides) if ssh_overrides else None
-        # Validate manifest presence up front when no explicit host/run_id override is given.
-        if not self.run_id_override:
-            find_local_manifest(self.outputs_dir)
+        data = read_manifest(self.outputs_dir) if not run_id_override else {}
+        self._identity = receipts.identity(data) if not run_id_override else None
+        self._backend = data.get("backend")
+        self._run_id = run_id_override or data.get("run_id")
 
     @property
     def manifest(self) -> dict[str, Any]:
-        return read_manifest(self.outputs_dir)
+        with receipts.pinned(self._identity):
+            return read_manifest(self.outputs_dir)
 
     @property
     def backend(self) -> Optional[str]:
-        return _manifest_backend(self.outputs_dir)
+        return self._backend
 
     @property
     def run_id(self) -> Optional[str]:
-        if self.run_id_override:
-            return self.run_id_override
-        return self.manifest.get("run_id")
+        return self._run_id
 
+    @_bound
     def poll(self) -> dict[str, Any]:
         """Inspect live or persisted run state and return a structured status dict."""
         manifest = read_manifest(self.outputs_dir) if not self.run_id_override else {}
@@ -1272,6 +1301,7 @@ class DetachedRun:
             else:
                 time.sleep(poll_interval_s)
 
+    @_bound
     def collect(
         self,
         *,
@@ -1302,6 +1332,7 @@ class DetachedRun:
             vm_local=vm_local,
         )
 
+    @_bound
     def kill(
         self,
         *,

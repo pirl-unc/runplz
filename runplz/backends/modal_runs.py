@@ -18,6 +18,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from runplz import receipts
 from runplz.backends.status import BackendStatus
 from runplz.storage.collection import (
     CollectionEntry,
@@ -93,7 +94,7 @@ def prepare_run(outputs_dir, app_name, function_name, volume_name):
 def _read(outputs_dir):
     path = _receipt_path(outputs_dir)
     try:
-        data = json.loads(path.read_text())
+        data = receipts.read(path)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Cannot read Modal launch receipt {path}: {exc}") from exc
     if not isinstance(data, dict) or data.get("backend") != "modal":
@@ -306,7 +307,8 @@ def _download(receipt, outputs_dir, *, staging_dir, options=None):
 
 
 def _worker(operation, outputs_dir, staging_dir=None, options=None):
-    receipt = _read(outputs_dir)
+    with receipts.pinned(os.environ.get("RUNPLZ_EXPECTED_MODAL_RECEIPT")):
+        receipt = _read(outputs_dir)
     if operation == "probe":
         return _probe(receipt)
     if operation == "list":
@@ -335,7 +337,9 @@ def _bounded_worker(operation, outputs_dir, *, timeout, options=None):
                 cmd.append(staging)
                 if options:
                     cmd.append(json.dumps(options))
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            pin = receipts.current_pin()
+            env = {**os.environ, "RUNPLZ_EXPECTED_MODAL_RECEIPT": pin} if pin else None
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"Modal {operation} unavailable ({exc}); retry without relaunching."

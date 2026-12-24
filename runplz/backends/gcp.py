@@ -37,7 +37,7 @@ from time import monotonic
 from types import SimpleNamespace
 from typing import Optional
 
-from runplz import monitor
+from runplz import monitor, receipts
 from runplz.backends.listing import JobRecord
 from runplz.backends.provisioning import (
     ALREADY_EXISTS,
@@ -1916,7 +1916,7 @@ def load_launch(outputs_dir: Path) -> dict:
     manifest_path = outputs_dir / REMOTE_META_DIRNAME / "run.json"
     if not manifest_path.is_file():
         raise RuntimeError(f"No run manifest at {manifest_path}.")
-    manifest = json.loads(manifest_path.read_text())
+    manifest = receipts.read(manifest_path)
     try:
         state = json.loads(_state_path(outputs_dir).read_text())
     except (OSError, ValueError) as exc:

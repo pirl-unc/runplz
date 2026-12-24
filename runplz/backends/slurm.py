@@ -48,7 +48,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
-from runplz import monitor
+from runplz import monitor, receipts
 from runplz.accelerators import Accelerator, slurm_device
 from runplz.backends.listing import JobRecord
 from runplz.backends.ssh_common import (
@@ -854,7 +854,7 @@ def _read_receipt(outputs_dir: Path) -> dict[str, Any]:
     path = outputs_dir / REMOTE_META_DIRNAME / "run.json"
     if not path.is_file():
         raise RuntimeError(f"No Slurm run receipt found at {path}.")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = receipts.read(path)
     if not isinstance(data, dict) or data.get("backend") != "slurm":
         raise RuntimeError(f"Manifest at {path} is not a Slurm run receipt.")
     return data
