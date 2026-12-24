@@ -894,7 +894,7 @@ the wheel. The PR and release logs record full-suite and CI results.
   through the original receipt, recovered receipt and detached wait.
 - [x] Document the cache migration and recovery contract, bump to 5.25.2,
   review the diff and run format, lint, type and wheel checks.
-- [ ] Gate merge on the full offline suite and PR checks. Deploy from
+- [x] Gate merge on the full offline suite and PR checks. Deploy from
   clean main and verify PyPI, the tag, CI and linked issues.
 
 ### Review
@@ -906,3 +906,59 @@ the old file. A generated 32 MiB lengthless cache fill peaked at 146 KiB
 of traced allocations, down from 64.1 MiB. Twine and pip checks passed.
 All 66 modules matched the wheel and 222 tests passed from that wheel.
 The PR and deployment logs record the full-suite and release checks.
+
+## 5.25.2 offline audit
+
+- [x] Exercise output identity with distinct manifest paths and intersecting
+  physical files. Compare fresh delivery with immediate retry or collection.
+- [x] Use local files and in-memory HTTP responses to test interrupted cache
+  fills, byte budgets, wrong response ranges, and memory for cross-provider copies.
+- [x] Compare job handles with durable state on failed or interrupted local runs,
+  lost connections, and remote job teardown. Do not provision infrastructure.
+- [x] Recheck findings against tagged code and existing tickets. File reproducible
+  defects with minimal examples and recommend a fix order. No release changes.
+
+### Review
+
+Verified #396–404 on the tagged checkout and on the extracted 5.25.2 wheel.
+The 146 focused tests passed, including existing disconnect and teardown
+coverage. New probes used local files, simulated provider transports and
+controlled dispatch failures. No cloud infrastructure was provisioned.
+Prioritize S3 operation results, actual upload bytes, destination collisions
+and range pins (#396–399), then invocation-scoped state (#400–401) and
+verified partials, bounded copies and mirror budgets (#402–404).
+
+## 5.25.3 — Verify transfer results and isolate run attempts
+
+- [x] Convert the offline reproductions for #396–404 into failing tests on
+  5.25.2. Use temporary local and shared roots, controlled transports, and
+  the real dispatch and reattach APIs. Keep the live-cloud guard enabled.
+- [x] Validate S3 completion and copy XML before accepting a commit (#396).
+  Check each upload against its preflight digest and size using the exact
+  ordered bytes submitted once, independent of part retries (#397). Reject
+  inconsistent versions, intervals and lengths on S3 reads (#399).
+- [x] Preflight resolved output objects, including all payloads and markers,
+  before publication and subset retry. Account for nested prefixes, shared
+  filesystem aliases, and independently valid layouts (#398).
+- [x] Respect failed dispatch evidence even when no worker started (#400).
+  Isolate receipt metrics across attempts and preserve fresh backend
+  accounting and execution details (#401).
+- [x] Verify partial bytes against a rolling checkpoint hash (#402). Stream
+  unknown-size cross-provider inputs through verified staging (#403).
+  Enforce mirror transfer budgets or reject before I/O if the provider
+  cannot guarantee the cap (#404).
+- [x] Review compatibility and document behavior, bump the patch version,
+  run format, lint, focused tests and packaged-wheel checks.
+
+Release gates are the full suite, PR checks, merge, clean-main deployment,
+tag and PyPI verification. Record those results on the PR.
+
+### Review
+
+The 5.25.2 baseline failed 26 of 30 new regression cases. All 30 now
+pass, along with the obstore snapshot test. The 213-test focused run
+passed. Twine checked both distributions, all 66 modules matched the
+checkout, and 320 tests passed from the wheel. Lengthless HTTPS copies
+peaked at 0.14 MiB of traced allocations over inputs from 4 to 32 MiB.
+The 32 MiB baseline peaked at 64.07 MiB. Use the explicit localhost SSH
+harness for release verification after the Docker helper stalled (#405).

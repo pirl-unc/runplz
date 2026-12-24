@@ -63,13 +63,13 @@ from runplz.storage.types import (
     StorageProvider,
     StorageRef,
     compute_sha256_file,
+    parse_content_range,
     parse_digest,
     profile_identity,
     redact_uri,
     verify_digest_value,
 )
 
-_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _CONTENT_RANGE_UNSAT_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key"})
@@ -194,24 +194,6 @@ def _origin(url: str) -> tuple[str, str, int]:
 
 def _strip_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
-
-
-def _parse_content_range(header_val: Optional[str]) -> tuple[int, int, Optional[int]]:
-    if not header_val:
-        raise StorageIntegrityError("206 Partial Content response is missing Content-Range header.")
-    m = _CONTENT_RANGE_RE.match(header_val.strip())
-    if not m:
-        raise StorageIntegrityError(f"Invalid Content-Range header: {header_val!r}.")
-    start = int(m.group(1))
-    end = int(m.group(2))
-    total = None if m.group(3) == "*" else int(m.group(3))
-    if end < start:
-        raise StorageIntegrityError(f"Invalid Content-Range interval {start}-{end}.")
-    if total is not None and end >= total:
-        raise StorageIntegrityError(
-            f"Content-Range end {end} exceeds total length {total}: {header_val!r}."
-        )
-    return start, end, total
 
 
 def _raise_for_http_status(status: int, url: str) -> None:
@@ -448,7 +430,7 @@ class HttpsStorageProvider(StorageProvider):
             if ranged:
                 if resp.status != 206:
                     _raise_for_http_status(resp.status, final_url)
-                start, end, total = _parse_content_range(resp.header("Content-Range"))
+                start, end, total = parse_content_range(resp.header("Content-Range"))
                 if start != offset:
                     raise StorageIntegrityError(
                         f"Content-Range start {start} != requested offset {offset} "
@@ -767,6 +749,7 @@ class _CacheEntry:
         self.meta = directory / f"{key}.meta.json"
         self.part = directory / f"{key}.part"
         self.checkpoint = directory / f"{key}.part.meta.json"
+        self.hasher = hashlib.sha256()
 
     @contextmanager
     def locked(self) -> Generator[None, None, None]:
@@ -811,16 +794,33 @@ class _CacheEntry:
             try:
                 offset = self.part.stat().st_size
                 saved = json.loads(self.checkpoint.read_text(encoding="utf-8"))
-                if (size is None or offset <= size) and saved == {
-                    "version": version,
-                    "size": size,
-                    "bytes": offset,
-                }:
-                    return offset
+                if isinstance(saved, dict) and (size is None or offset <= size):
+                    digest = saved.pop("sha256", None)
+                    if saved == {"version": version, "size": size, "bytes": offset}:
+                        # Rebuild the rolling hash once per resume, never once per block.
+                        with self.part.open("rb") as reader:
+                            while block := reader.read(65536):
+                                self.hasher.update(block)
+                        if self.hasher.hexdigest() == digest:
+                            return offset
             except (OSError, ValueError):
                 pass
         self.discard_partial()
+        self.hasher = hashlib.sha256()
         return 0
+
+    def save_checkpoint(self, version: str, size: Optional[int], offset: int) -> None:
+        self.checkpoint.write_text(
+            json.dumps(
+                {
+                    "version": version,
+                    "size": size,
+                    "bytes": offset,
+                    "sha256": self.hasher.hexdigest(),
+                }
+            ),
+            encoding="utf-8",
+        )
 
     def commit(self, result: CacheResult) -> CacheResult:
         tmp = self.meta.with_suffix(".tmp")
@@ -889,6 +889,9 @@ class InputCache:
             "version": target.version,
             "digest": target.digest,
         }
+        if target.scheme in ("s3", "r2", "b2") and not target.digest:
+            # Previous entries could have accepted mixed or duplicate S3 ranges.
+            payload["range_validation"] = "strict"
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -904,7 +907,7 @@ class InputCache:
 
         ``max_bytes_this_attempt`` is an optional byte budget for a single fetch
         call (useful for bounded transfers or testing mid-download interruption
-        followed by resume).
+        followed by resume). Cold mirror sets do not support a shared transfer budget.
         """
         if isinstance(target, MirrorSet):
             key = self.cache_key_for(target, profile_scope=profile_scope)
@@ -924,6 +927,10 @@ class InputCache:
                     f"(key={key[:12]}): no network requests attempted."
                 )
 
+            if isinstance(target, MirrorSet) and max_bytes_this_attempt is not None:
+                raise StorageUnsupportedError(
+                    "Cannot enforce max_bytes_this_attempt across mirror attempts."
+                )
             try:
                 if isinstance(target, MirrorSet):
                     res = target.materialize(entry.part, overwrite=True)
@@ -970,6 +977,7 @@ class InputCache:
         else:
             self._download_ranges(entry, source, provider, profile, info.size, resumed, budget)
             digest = compute_sha256_file(entry.part)
+            verify_digest_value("sha256:" + entry.hasher.hexdigest(), digest, label="cache staging")
         size = entry.part.stat().st_size
         if info.size is not None and size != info.size:
             raise StorageIntegrityError(f"Wrong size for {redact_uri(ref.uri)}.")
@@ -1018,13 +1026,11 @@ class InputCache:
                 if not chunk:
                     break
                 out.write(chunk)
+                entry.hasher.update(chunk)
                 offset += len(chunk)
                 if source.version:
                     out.flush()
-                    entry.checkpoint.write_text(
-                        json.dumps({"version": source.version, "size": size, "bytes": offset}),
-                        encoding="utf-8",
-                    )
+                    entry.save_checkpoint(source.version, size, offset)
 
     def copy_to(
         self,

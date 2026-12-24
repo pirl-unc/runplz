@@ -325,6 +325,8 @@ class Invocation:
 
     def start(self, out, attempt):
         self.channel.begin(out, self.identity["invocation_id"], attempt)
+        self.receipt = out / ".runplz/run.json"
+        self.receipt_before = _signature(self.receipt)
         self.pub = out / ".runplz/publication.json"
         self.inspect_publication = self.identity["delivery"] != "none"
         self.signature = _signature(self.pub) if self.inspect_publication else None
@@ -332,6 +334,10 @@ class Invocation:
         self.placements = []
         self.emit("provisioning", attempt=attempt, started_at=time.time())
         self.token = _ACTIVE.set(self)
+
+    def has_new_receipt(self) -> bool:
+        """Only a receipt written by this attempt can contribute backend metrics."""
+        return self.receipt_before != _signature(self.receipt)
 
     def finish(self, detached, error, metrics):
         _ACTIVE.reset(self.token)

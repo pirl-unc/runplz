@@ -619,3 +619,26 @@ def test_obstore_edge_cases_and_sequential_multipart(tmp_path):
     )
     with pytest.raises(StorageConfigError, match="max_concurrency"):
         seq_prov._effective_concurrency(bad_prof2)
+
+
+def test_obstore_put_uses_verified_snapshot(tmp_path):
+    from runplz.storage.obstore_bridge import ObstoreAdapter
+
+    path = tmp_path / "source"
+    path.write_bytes(b"old")
+    uploaded = []
+
+    def put(key, payload, **kwargs):
+        path.write_bytes(b"new")
+        uploaded.append(payload.read_bytes())
+        return {}
+
+    adapter = ObstoreAdapter(
+        types.SimpleNamespace(put=put),
+        scheme="s3",
+        provider_name="s3",
+        bucket="b",
+        profile_name=None,
+    )
+    info = adapter.put(storage.ref("s3://b/k"), "k", path)
+    assert uploaded == [b"old"] and info.digest == compute_sha256_bytes(uploaded[0])

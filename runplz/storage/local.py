@@ -208,6 +208,11 @@ class LocalStorageProvider(StorageProvider):
     name = "local"
     schemes = ("file", "local")
 
+    def resolve_local_path(
+        self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
+    ) -> Path:
+        return _resolve_local_path(ref)
+
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:
         return ProviderCapabilities(
             read=True,

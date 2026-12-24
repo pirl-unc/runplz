@@ -303,7 +303,7 @@ def parse_ref(
             f"Unknown storage scheme {scheme!r} in {raw!r}. Registered schemes: {known_str}."
         )
 
-    if scheme in ("file", "worker"):
+    if scheme in ("file", "local", "worker"):
         if parsed.netloc and parsed.netloc not in ("", "localhost"):
             raise StorageConfigError(
                 f"{scheme}:// URI must not specify remote host {parsed.netloc!r}; got {raw!r}."

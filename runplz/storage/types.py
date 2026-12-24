@@ -22,6 +22,7 @@ __all__ = [
     "VALID_DELIVERY_MODES",
     "VALID_LIFETIMES",
     "VALID_CONFLICT_POLICIES",
+    "parse_content_range",
     "parse_digest",
     "compute_sha256_bytes",
     "compute_sha256_file",
@@ -75,6 +76,27 @@ _SECRET_QUERY_KEYS = frozenset(
         "awsaccesskeyid",
     }
 )
+
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def parse_content_range(header_val: Optional[str]) -> tuple[int, int, Optional[int]]:
+    if not header_val:
+        raise StorageIntegrityError("206 Partial Content response is missing Content-Range header.")
+    m = _CONTENT_RANGE_RE.match(header_val.strip())
+    if not m:
+        raise StorageIntegrityError(f"Invalid Content-Range header: {header_val!r}.")
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if end < start:
+        raise StorageIntegrityError(f"Invalid Content-Range interval {start}-{end}.")
+    if total is not None and end >= total:
+        raise StorageIntegrityError(
+            f"Content-Range end {end} exceeds total length {total}: {header_val!r}."
+        )
+    return start, end, total
 
 
 def parse_digest(digest: str) -> tuple[str, str]:
@@ -647,8 +669,15 @@ class StorageRef:
         # path and clean it up even if a read, verification or upload fails.
         with tempfile.TemporaryDirectory(prefix="runplz-copy-") as directory:
             staged = Path(directory) / "payload"
-            with staged.open("wb") as out:
-                digest = stream_object(source, src_prov, src_prof, size=size, output=out)
+            if size is None:
+                # An unbounded open_read can buffer the entire object before yielding.
+                result = src_prov.materialize(source, staged, profile=src_prof)
+                digest = result.digest or compute_sha256_file(staged)
+                if source.digest:
+                    verify_digest_value(source.digest, digest, label=redact_uri(source.uri))
+            else:
+                with staged.open("wb") as out:
+                    digest = stream_object(source, src_prov, src_prof, size=size, output=out)
             return dst_prov.put(
                 dest,
                 staged,
@@ -802,6 +831,12 @@ class StorageProvider(ABC):
 
     name: str
     schemes: tuple[str, ...]
+
+    def resolve_local_path(
+        self, ref: StorageRef, *, profile: Optional[StorageProfile] = None
+    ) -> Optional[Path]:
+        """Return the worker-visible path for filesystem objects, if any."""
+        return None
 
     @abstractmethod
     def capabilities(self, profile: Optional[StorageProfile] = None) -> ProviderCapabilities:

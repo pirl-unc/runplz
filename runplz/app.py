@@ -1687,7 +1687,6 @@ class App:
         from runplz.metrics import (
             clear_run_metrics,
             merge_metrics,
-            read_receipt_metrics,
             read_run_metrics,
             update_receipt_metrics,
         )
@@ -1798,33 +1797,18 @@ class App:
                 record_execution(resolved_out, execution)
             if not detached and not dry_run:
                 elapsed_s = round(max(0.0, time.monotonic() - started_mono), 3)
-                target_out = resolved_out
-                if target_out.is_dir():
-                    worker_metrics = metrics
-                    backend_metrics = read_receipt_metrics(target_out)
+                if resolved_out.is_dir():
                     fallback = {
                         "elapsed_seconds": elapsed_s,
                         "backend_state": "succeeded" if run_exc is None else "failed",
                     }
-                    merged = merge_metrics(
-                        fallback,
-                        worker_metrics,
-                        backend_metrics,
-                        {"attempts": _attempt},
-                    )
-                    # A reused output directory can still contain a previous
-                    # receipt. These measurements belong to this worker alone.
-                    for field in ("hardware", "performance_id", "callable_seconds"):
-                        if field in worker_metrics:
-                            merged[field] = worker_metrics[field]
-                        else:
-                            merged.pop(field, None)
                     update_receipt_metrics(
-                        target_out,
-                        merged,
+                        resolved_out,
+                        merge_metrics(fallback, metrics, {"attempts": _attempt}),
                         backend=self._backend,
                         function=function.name,
                         execution=execution,
+                        reuse_receipt=invocation.has_new_receipt(),
                     )
 
         if detached or dry_run or ret is not None:

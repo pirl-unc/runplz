@@ -91,6 +91,12 @@ and Slurm use the same structured probes for `poll()` and `runplz status`.
 Paths, job names and diagnostic text cannot determine job success.
 `wait()` preserves reported exit codes when classifying failures.
 
+For attached jobs, each dispatch merges worker metrics with scheduler
+accounting written during that attempt. Reusing an output directory
+does not carry over the previous attempt's exit code or resource peaks.
+Local reattachment reports a failed launch even if the worker never
+started and produced no exit code.
+
 ## `local`
 
 Runs `docker build` + `docker run` on your machine, auto-detecting NVIDIA runtime via `docker info`. Pass `--no-build` (CLI) or `app.bind("local", build=False)` to reuse the last tagged image. Concurrent `.map()` / `.spawn()` calls share a per-`(repo, tag)` build lock.
