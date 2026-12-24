@@ -1087,7 +1087,7 @@ flags. Use offline reproductions, real local files and injected transports.
   Give managed checkpoints a fresh restore area. Leave explicit worker
   directories under caller control. Resolve Drive at the effective mount.
   Reject ambiguous sync paths before the first write or state change.
-- [ ] 5.25.8 — #420, #425, #424. Resolve the effective storage service
+- [x] 5.25.8 — #420, #425, #424. Resolve the effective storage service
   consistently for cache entries, retries and retention. Compare local
   destination aliases according to the actual filesystem. Test both kinds
   of case sensitivity and a changed endpoint with no live cloud requests.
@@ -1109,3 +1109,9 @@ issue queue. Record the results on each PR and summarize below.
 All 17 new regression cases failed on 5.25.6. All 227 focused cases
 passed with the changes. The retry test also checks that failed output is
 preserved. Restore errors now stop the attempt before sync starts.
+
+### 5.25.8 review
+
+Nine cases reproduced endpoint drift, incorrect expiry eligibility and
+case aliases on macOS. All 137 focused cases passed after keeping profile
+name validation ahead of provider resolution. No live delete was issued.

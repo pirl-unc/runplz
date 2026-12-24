@@ -42,6 +42,7 @@ import contextvars
 import json
 import os
 import tempfile
+import unicodedata
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -67,7 +68,6 @@ from runplz.storage.types import (
     ObjectInfo,
     StorageRef,
     compute_sha256_bytes,
-    profile_identity,
     redact_uri,
     stream_object,
     verify_digest_value,
@@ -639,7 +639,7 @@ def _publish_one_destination(
     provider, profile = resolve_provider(root)
     if (
         redact_uri(root.uri) != status.target_uri
-        or profile_identity(profile) != status.profile_identity
+        or provider._location_identity(root, profile) != status.profile_identity
     ):
         raise StorageConflictError(f"Destination changed before transfer for {dest.name!r}.")
     results: dict[str, tuple[PublishedFile, int, int]] = {}
@@ -726,6 +726,11 @@ def _publish_one_destination(
         )
 
 
+def _destination_identity(root: StorageRef) -> Optional[str]:
+    provider, profile = resolve_provider(root)
+    return provider._location_identity(root, profile)
+
+
 def _plan_destinations(
     files: Mapping[str, Path],
     destinations: Sequence[OutputDestination],
@@ -769,7 +774,7 @@ def _plan_destinations(
                 grace_seconds=dest.grace_seconds,
                 target_uri=redact_uri(root.uri),
                 target_profile=root.profile,
-                profile_identity=profile_identity(resolve_provider(root)[1]),
+                profile_identity=_destination_identity(root),
                 volume_id=dest.volume_id,
                 isolate_runs=dest.isolate_runs,
                 selection=selection,
@@ -790,9 +795,31 @@ def _validate_names(destinations: Sequence[Union[OutputDestination, DestinationS
         raise StorageConfigError("OutputDestination names must be unique.")
 
 
+def _aliases(left: Path, right: Path) -> bool:
+    """Ask the destination filesystem only when two spellings could collide."""
+    parent = Path(left.anchor)
+    for a, b in zip(left.parts[1:], right.parts[1:]):
+        if a != b:
+            if (parent / a).exists() or (parent / b).exists():
+                try:
+                    if not (parent / a).samefile(parent / b):
+                        return False
+                except FileNotFoundError:
+                    return False
+            else:
+                # Probe absent spellings on the same filesystem without creating either target.
+                existing = next(p for p in (parent, *parent.parents) if p.is_dir())
+                with tempfile.TemporaryDirectory(dir=existing) as scratch:
+                    (Path(scratch) / a).touch()
+                    if not (Path(scratch) / b).exists():
+                        return False
+        parent /= a
+    return True
+
+
 def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
     """Reserve every payload and commit marker, including omitted retry destinations."""
-    owners: dict[tuple[tuple[str, Optional[str]], str], str] = {}
+    owners: dict[tuple[tuple[str, Optional[str]], str], list[tuple[str, str]]] = {}
     for plan in plans:
         root = parse_ref(plan.target_uri, profile=plan.target_profile, kind="prefix")
         provider, profile = resolve_provider(root)
@@ -808,13 +835,20 @@ def _validate_output_layout(plans: Sequence[DestinationStatus]) -> None:
                 location = str((local_root / path).resolve())
             else:
                 location = root.join(path).location
-            key = (namespace, location)
-            if key in owners:
-                raise StorageConfigError(
-                    f"Destinations {owners[key]!r} and {plan.name!r} share a payload or manifest "
-                    f"at {path!r}."
-                )
-            owners[key] = plan.name
+            key = (
+                namespace,
+                unicodedata.normalize("NFC", location).casefold()
+                if local_root is not None
+                else location,
+            )
+            matches = owners.setdefault(key, [])
+            for previous, name in matches:
+                if previous == location or _aliases(Path(previous), Path(location)):
+                    raise StorageConfigError(
+                        f"Destinations {name!r} and {plan.name!r} share a payload or manifest "
+                        f"at {path!r}."
+                    )
+            matches.append((location, plan.name))
 
 
 def publish_outputs(
@@ -959,7 +993,7 @@ def _validate_retry(
         if (
             old.target_uri != redact_uri(root.uri)
             or old.target_profile != root.profile
-            or old.profile_identity != profile_identity(resolve_provider(root)[1])
+            or old.profile_identity != _destination_identity(root)
             or old.volume_id != dest.volume_id
             or old.isolate_runs != dest.isolate_runs
             or old.selection != dest.selection_filter

@@ -53,7 +53,7 @@ from runplz.storage.errors import (
     StorageUnsupportedError,
 )
 from runplz.storage.local import commit_staged_file, write_stream_atomic
-from runplz.storage.registry import get_profile, resolve_provider
+from runplz.storage.registry import resolve_provider
 from runplz.storage.types import (
     ListPage,
     MaterializeResult,
@@ -65,7 +65,6 @@ from runplz.storage.types import (
     compute_sha256_file,
     parse_content_range,
     parse_digest,
-    profile_identity,
     redact_uri,
     verify_digest_value,
 )
@@ -876,20 +875,23 @@ class InputCache:
                 "primary": redact_uri(primary.uri),
             }
         else:
-            profile = get_profile(target.profile) if target.profile else None
-            return self._ref_key(target.resolved(), profile_scope, profile)
+            target = target.resolved()
+            return self._ref_key(target, profile_scope, *resolve_provider(target))
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     @staticmethod
     def _ref_key(
-        target: StorageRef, profile_scope: Optional[str], profile: Optional[StorageProfile]
+        target: StorageRef,
+        profile_scope: Optional[str],
+        provider: StorageProvider,
+        profile: Optional[StorageProfile],
     ) -> str:
         # Do not reuse entries from before range/version verification.
         payload = {
             "kind": "ref",
             "scope": profile_scope or target.profile or "__anonymous__",
-            "profile": profile_identity(profile),
+            "profile": provider._location_identity(target, profile),
             "scheme": target.scheme,
             "location": target.location,
             "version": target.version,
@@ -920,7 +922,7 @@ class InputCache:
         else:
             target = target.resolved()
             provider, profile = resolve_provider(target)
-            key = self._ref_key(target, profile_scope, profile)
+            key = self._ref_key(target, profile_scope, provider, profile)
         entry = _CacheEntry(self.root, key)
         with entry.locked():
             hit = entry.verified_hit(target.digest)

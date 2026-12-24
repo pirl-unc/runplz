@@ -135,6 +135,8 @@ class RetentionProfile:
         ):
             return "ambiguous ownership"
         provider, profile = resolve_provider(root)
+        if provider._location_identity(root, profile) != d.profile_identity:
+            return "storage location changed"
         if not provider.supports_version_delete(profile):
             return "no conditional deletion"
         if not _pinned(d.manifest_version) or not d.manifest_sha256:
