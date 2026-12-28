@@ -1289,3 +1289,34 @@ Shared dispatch checks reject all ten owned fields and leave tuning keys availab
 602 focused tests passed, including both nested start orders, retention of the earlier run for explicit recovery, a failed local receipt write, and job substitution at the backend read for poll, wait, collect and kill. Existing public signatures were checked against 5.25.14.
 
 All 16 original offline reproductions passed against the combined source. The first three PRs passed their local and remote checks. The final PR repeats those gates, including the documented recovery behavior, before the release is checked against the published wheel.
+
+## 5.26.0 backend discovery (#467)
+
+- [x] Expose frozen BackendAvailability records and detect_backends() for every
+  registry entry. Use fresh environment, bounded local file reads and PATH
+  checks only. Respect the selected Modal profile and config path. Never
+  include credential values, raw parse errors or provider output in reports.
+- [x] Resolve explicit names before RUNPLZ_BACKEND, then scan the caller's
+  ordered candidates with Modal first by default. Validate names, report
+  exhausted choices, and leave dispatch and application config untouched.
+  Only verify locally plausible candidates on request, with timed,
+  non-provisioning checks and no interactive input.
+- [x] Exercise the public contract with isolated synthetic profiles, no
+  network or subprocesses in offline mode, stubbed verification, and a
+  local timing check. Document limitations, update the API table and bump.
+- [x] Run format, lint, tests and review the diff. Track CI, deployment
+  from clean main and distribution verification on the PR.
+
+### 5.26.0 review
+
+All 244 focused tests passed. The full suite passed with 3,016 tests,
+6 skips and 95.84% coverage. With an isolated home, a synthetic active
+Modal profile and tools on PATH, the first detection across nine backends
+took 2.11 ms and the median over 501 calls was 0.47 ms. Provider queries
+were stubbed. No live jobs were launched.
+
+## Follow-up investigation (#464)
+
+- [ ] Trace warm-up, failed leases, ordinary retirement and GCE deadline
+  creation. Preserve recovery defaults, and test an explicit opt-out and
+  immediate post-call retirement separately from discovery.

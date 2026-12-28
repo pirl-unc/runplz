@@ -139,6 +139,17 @@ app.bind("ssh", host="gpu.example.com")
 result = train.remote(steps=5000)
 ```
 
+To choose a backend in a driver, use [backend discovery](docs/backends.md#choosing-a-backend).
+The default check stays offline. Limit the candidates to backends your app supports.
+
+```python
+import runplz
+
+print(runplz.detect_backends()["modal"])
+backend = runplz.resolve_backend("auto", prefer=("modal", "slurm", "local"))
+app.bind(backend)
+```
+
 ## Image DSL
 
 Declared once, translated per backend:
