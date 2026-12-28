@@ -44,7 +44,7 @@ from runplz.app import (
     ShardResult,
     gather,
 )
-from runplz.backends.provisioning import CapacityExhausted
+from runplz.backends.provisioning import CapacityExhausted, WorkerBootError
 from runplz.config import (
     AwsConfig,
     BrevConfig,
@@ -80,6 +80,7 @@ __all__ = [
     "RemoteFuture",
     "GatherError",
     "CapacityExhausted",
+    "WorkerBootError",
     "gather",
     "JobFailureError",
     "OutOfMemoryError",

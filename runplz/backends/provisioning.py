@@ -30,6 +30,7 @@ __all__ = [
     "CloudCliError",
     "ProvisioningError",
     "CapacityExhausted",
+    "WorkerBootError",
     # Naming: two halves of one contract, they must agree.
     "INSTANCE_PREFIX",
     "make_instance_name",
@@ -124,6 +125,26 @@ class CapacityExhausted(ProvisioningError):
         self.waited_seconds = waited_seconds
 
 
+class WorkerBootError(ProvisioningError):
+    """A newly created VM failed to boot or accept SSH before any user code ran.
+
+    ``worker_released`` is ``True`` only when cleanup explicitly confirmed the
+    unhealthy VM was deleted, so callers and placement pools can safely fail
+    over without risking a leaked billing instance or duplicate execution.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        worker_released: bool = False,
+        reason: str = "boot_failed",
+    ):
+        super().__init__(message)
+        self.worker_released = bool(worker_released)
+        self.reason = str(reason)
+
+
 INSTANCE_PREFIX = "runplz-"
 _SLUG_LIMIT = 18
 
@@ -214,6 +235,10 @@ class RetryPolicy:
     retry_timeouts: bool = True
     # Serialize only the CLI subprocess when attempts share mutable state.
     attempt_lock: Optional[LockType] = None
+    # Optional liveness probe called (outside attempt_lock) after a transient
+    # failure or timeout with (elapsed_s, last_error). Returning a non-empty
+    # string aborts retries immediately with a CloudCliError carrying that reason.
+    should_abort: Optional[Callable[[float, str], Optional[str]]] = None
 
     @property
     def attempts(self) -> int:
@@ -333,6 +358,16 @@ def run_with_retries(
                 and policy.retry_timeouts
                 and not retry_budget_spent(policy, started_all)
             ):
+                abort_reason = (
+                    policy.should_abort(
+                        time.monotonic() - started_all, f"timed out after {timeout}s"
+                    )
+                    if policy.should_abort is not None
+                    else None
+                )
+                if abort_reason:
+                    print(f"+ {label} aborted early: {abort_reason}", flush=True)
+                    raise CloudCliError(f"`{label}` aborted: {abort_reason}") from None
                 print(f"+ {label} attempt {attempt}/{total} will retry", flush=True)
                 continue
             raise CloudCliError(
@@ -369,6 +404,14 @@ def run_with_retries(
             and attempt < total
             and not retry_budget_spent(policy, started_all)
         ):
+            abort_reason = (
+                policy.should_abort(time.monotonic() - started_all, err)
+                if policy.should_abort is not None
+                else None
+            )
+            if abort_reason:
+                print(f"+ {label} aborted early: {abort_reason}", flush=True)
+                raise CloudCliError(f"`{label}` aborted: {abort_reason}") from None
             print(
                 f"+ {label} attempt {attempt}/{total} hit transient error; retrying",
                 flush=True,
