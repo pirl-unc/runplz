@@ -28,6 +28,7 @@ PUBLIC_MODULES = (
         "runplz.hardware",
         "runplz.performance",
         "runplz.config",
+        "runplz.discovery",
         "runplz.errors",
         "runplz.metrics",
         "runplz.planning",

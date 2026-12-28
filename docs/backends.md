@@ -26,6 +26,52 @@ Override any backend config field per function via `backend_config={...}` or `fn
 def big_stage(): ...
 ```
 
+## Choosing a backend
+
+```python
+import runplz
+
+for name, status in runplz.detect_backends().items():
+    print(name, status.available, status.reason, status.source)
+
+backend = runplz.resolve_backend(
+    "auto", prefer=("modal", "slurm", "brev", "gcp", "aws", "local")
+)
+```
+
+The example shows the default order. An explicit name such as
+`resolve_backend("ssh")` wins. With `"auto"`, a nonblank `RUNPLZ_BACKEND`
+other than `auto` wins even if absent from `prefer`. Both choices are checked
+against the registry and returned without probing. Otherwise the first
+available candidate in `prefer` wins. Invalid names and empty preferences
+raise `ValueError`. If no candidate appears ready, `RuntimeError` lists the
+reasons. Include `local` for a Docker fallback.
+
+Each call checks current settings. The default probe reads local configuration
+and checks for installed tools without executing commands or contacting providers.
+Each `BackendAvailability` reports the signal used without exposing its value.
+
+| Backend | Local evidence |
+|---|---|
+| Modal | Python SDK and both `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or a token pair in the selected profile in `~/.modal.toml` or `MODAL_CONFIG_PATH`. `MODAL_PROFILE` takes precedence over the active profile, then `default`. Partial environment pairs are rejected. |
+| Slurm, local | `sbatch` or `docker`, respectively, on PATH. |
+| Brev | `brev` with `BREV_API_KEY` or saved credentials. |
+| GCP | `gcloud` with an active account and credentials database, an access token or a credential file override. |
+| AWS | `aws` with environment keys or a selected profile configured for keys, SSO, an external credential process or a role with a source profile. |
+| Cloudflare | `wrangler`, Docker, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. Include `cloudflare` in `prefer` to consider it. |
+| SSH, Colab | Select these explicitly. Discovery cannot infer an SSH host and leaves the Colab OAuth keyring untouched. |
+
+Brev, GCP and AWS also require `ssh` and `rsync`. Selection only returns a
+name. Pass it to `app.bind` with any required host and provide the usual
+`GcpConfig` or `AwsConfig` on your App. Restrict `prefer` to supported
+targets and account for explicit overrides when deciding where to dispatch.
+
+Both helpers accept `verify_network=True`. This runs a provider listing,
+identity query, scheduler query or Docker daemon check with a five-second
+timeout per locally available candidate. The resolver stops at the first
+success. These commands may refresh provider caches. No job is launched.
+Neither check guarantees job permissions, capacity or successful execution.
+
 ## Resource constraints across backends
 
 All memory/disk fields are in **GB**; GPU counts are positive integers.

@@ -56,6 +56,7 @@ from runplz.config import (
     SlurmConfig,
     SshConfig,
 )
+from runplz.discovery import BackendAvailability, detect_backends, resolve_backend
 from runplz.errors import (
     DiskFullError,
     JobFailureError,
@@ -70,6 +71,9 @@ from runplz.version import __version__
 
 __all__ = [
     "App",
+    "BackendAvailability",
+    "detect_backends",
+    "resolve_backend",
     "Accelerator",
     "Device",
     "Workload",
