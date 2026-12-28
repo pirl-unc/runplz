@@ -637,6 +637,7 @@ def run(
             detach=False,
             worker_lifetime_seconds=lifetime,
             worker=worker,
+            preserve_at_deadline=pool.policy.preserve_on_error,
             shared=pool.policy.share_scratch,
             warm_cancel=warm_cancel,
         )
@@ -655,12 +656,13 @@ def run(
                 or not receipt.delivery_ok
                 or any(receipt.destination(d.name).status != "published" for d in required)
             ):
-                raise RuntimeError("Required publication unconfirmed. Preserving worker boot disk.")
+                raise RuntimeError("Required publication unconfirmed.")
         cache = host_out / ".runplz/cache.json"
         if cache.is_file():
             counts = json.loads(cache.read_text())
             monitor.event(cache_hits=counts["hits"], cache_misses=counts["misses"])
-        monitor.event(teardown="retained")
+        if not pool.policy.single_use:
+            monitor.event(teardown="retained")
 
 
 def _owned(meta, launch_id):
@@ -812,6 +814,7 @@ def _run(
     detach: Optional[bool] = None,
     worker_lifetime_seconds: Optional[int] = None,
     worker=None,
+    preserve_at_deadline=False,
     shared=False,
     warm_cancel=None,
 ):
@@ -878,7 +881,8 @@ def _run(
         "protected_outputs": detached and not cfg.discard_outputs and cfg.on_finish == "delete",
     }
     if worker is not None:
-        meta.update(termination_action="STOP", protected_outputs=True)
+        if preserve_at_deadline:
+            meta.update(termination_action="STOP", protected_outputs=True)
         if reused:
             meta.update(worker.meta)
         monitor.event(worker_id=worker.id, worker_reused=int(reused))
@@ -1029,7 +1033,7 @@ def _run(
                                 accelerator=cand_accel,
                                 detached=detached,
                                 launch_id=launch_id,
-                                preserve_at_deadline=worker is not None,
+                                preserve_at_deadline=preserve_at_deadline,
                                 worker_lifetime_seconds=worker_lifetime_seconds,
                             ),
                             label=f"gcloud compute instances create {name}",

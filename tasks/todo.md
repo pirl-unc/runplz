@@ -1315,8 +1315,29 @@ Modal profile and tools on PATH, the first detection across nine backends
 took 2.11 ms and the median over 501 calls was 0.47 ms. Provider queries
 were stubbed. No live jobs were launched.
 
-## Follow-up investigation (#464)
+## 5.26.1 pooled worker cleanup (#464)
 
-- [ ] Trace warm-up, failed leases, ordinary retirement and GCE deadline
-  creation. Preserve recovery defaults, and test an explicit opt-out and
-  immediate post-call retirement separately from discovery.
+- [x] Trace warm-up, failed leases, ordinary retirement and GCE deadline
+  creation. Both the deadline and the error path force a stop for a job.
+- [x] Keep the default disk recovery policy. Add strict boolean options
+  to WorkerReuse and App.reuse_workers. With preserve_on_error=False,
+  respect the effective on_finish at provider expiry and on failures,
+  including timeout, interrupt and unconfirmed publication. Keep ownership
+  checks and honor an explicit stop policy.
+- [x] #469. With single_use=True, hold a warmed VM until a matching job arrives
+  or it expires. Retire it immediately after that job. Keep cleanup in
+  the active job's receipt and isolate unrelated idle worker retirement.
+- [x] Check plans, GCE arguments, receipt state and teardown calls with an
+  offline VM. Check validation, retries, defaults and uncertain identity.
+  Document the risk of losing uncollected files, bump the version, run
+  format, lint and full tests, then track CI and deployment on the PR.
+
+### 5.26.1 review
+
+Reproduced #469 by advancing a fake clock through worker expiry during
+a call. The group counted one GPU after successful deletion and now
+counts zero. Eviction leaves the next worker allocated. Checked warm and
+cold cleanup, success, timeout, interruption, required delivery failure,
+explicit stop, default preservation and identity mismatch. All 175 focused
+tests passed. Format, lint and the full suite passed with 3,029 tests,
+6 skips and 95.85% coverage. No live cloud workers were launched.

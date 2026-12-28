@@ -1463,7 +1463,12 @@ class App:
         return decorator
 
     def reuse_workers(self, **limits):
-        """Scope attached calls to compatible workers with bounded lifetime."""
+        """Scope attached calls using the limits in :class:`runplz.workers.WorkerReuse`.
+
+        Set single_use=True to retire workers after one call. With
+        preserve_on_error=False, on_finish applies even after failure or at
+        the provider deadline. Deletion can lose uncollected outputs.
+        """
         from runplz.workers import WorkerPool, WorkerReuse
 
         return WorkerPool(self, WorkerReuse(**limits))

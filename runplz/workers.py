@@ -28,6 +28,8 @@ class WorkerReuse:
     max_concurrency: int = 1
     affinity: str = "prefer"
     share_scratch: bool = False
+    preserve_on_error: bool = True
+    single_use: bool = False
 
     def __post_init__(self):
         for value in (self.lifetime_seconds, self.idle_seconds, self.max_concurrency):
@@ -42,8 +44,11 @@ class WorkerReuse:
             raise ValueError("Worker affinity must be prefer or require")
         if self.affinity == "require" and self.max_concurrency != 1:
             raise ValueError("Same-worker affinity requires max_concurrency=1")
-        if type(self.share_scratch) is not bool:
-            raise ValueError("share_scratch must be a boolean")
+        for name in ("share_scratch", "preserve_on_error", "single_use"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if self.single_use and self.affinity == "require":
+            raise ValueError("single_use cannot guarantee same-worker affinity across calls")
         if self.share_scratch and self.affinity != "require":
             raise ValueError("Shared scratch requires hard same-worker affinity")
 
@@ -85,8 +90,9 @@ class WorkerReuse:
             if getattr(source, "scheme", None) == "worker":
                 raise ValueError("Use explicit shared scratch for worker-local files")
 
-    def describe(self):
-        return {**asdict(self), "deadline_action": "STOP", "calls_per_worker": 1}
+    def describe(self, *, on_finish="delete"):
+        action = "STOP" if self.preserve_on_error or on_finish == "stop" else "DELETE"
+        return {**asdict(self), "deadline_action": action, "calls_per_worker": 1}
 
 
 class _Worker:
@@ -198,10 +204,16 @@ class WorkerPool:
         now = time.monotonic()
         return worker.remaining() <= 0 or now - worker.idle_since >= self.policy.idle_seconds
 
-    def _retire(self, worker, preserve=False):
+    def _retire(self, worker, *, preserve=False, current=False):
         try:
             if worker.release:
-                contextvars.Context().run(worker.release, preserve)
+                # Only the current call owns synchronous teardown events. An
+                # evicted or idle VM can belong to a different invocation.
+                preserve = preserve and self.policy.preserve_on_error
+                if current:
+                    worker.release(preserve)
+                else:
+                    contextvars.Context().run(worker.release, preserve)
         finally:
             with self._lock:
                 self._workers.remove(worker)
@@ -248,10 +260,10 @@ class WorkerPool:
                     return worker
                 self._lock.wait()
 
-    def _idle(self, worker):
+    def _idle(self, worker, *, after_call=False):
         with self._lock:
             remaining = worker.remaining()
-            if not self._closed and remaining > 0:
+            if not self._closed and remaining > 0 and not (after_call and self.policy.single_use):
                 worker.busy = False
                 worker.idle_since = time.monotonic()
                 worker.timer = threading.Timer(
@@ -261,7 +273,7 @@ class WorkerPool:
                 worker.timer.start()
                 self._lock.notify_all()
                 return
-        self._retire(worker)
+        self._retire(worker, current=after_call)
 
     @contextlib.contextmanager
     def lease(self, key, producer, healthy, *, lifetime=None):
@@ -279,11 +291,12 @@ class WorkerPool:
                 self._retire(worker, preserve=True)
                 raise
             self._retire(worker)
+        after_call = producer is not None
         try:
             yield worker
         except BaseException:
-            self._retire(worker, preserve=bool(producer or worker.receipts))
+            self._retire(worker, preserve=after_call or bool(worker.receipts), current=after_call)
             raise
         else:
             self._producer = self._producer or producer
-            self._idle(worker)
+            self._idle(worker, after_call=after_call)

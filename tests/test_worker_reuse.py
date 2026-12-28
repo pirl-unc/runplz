@@ -474,3 +474,111 @@ def test_archive_attempt_preserves_pool_contract(tmp_path):
     assert archived.name.startswith("shard.attempt-1-")
     assert not path.exists()
     assert (archived / "partial").read_bytes() == b"saved"
+
+
+def test_worker_expiry_during_call_reports_release(vm, monkeypatch):
+    start = ssh.run_container_detached
+
+    def finish_at_deadline(**kw):
+        start(**kw)
+        vm.now += LIMITS["lifetime_seconds"]
+
+    monkeypatch.setattr(ssh, "run_container_detached", finish_at_deadline)
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        vm.fn.remote()
+        assert len(vm.deletes) == 1
+        assert monitor.group_status("tests")["known_allocated_gpus"] == 0
+        execution = json.loads((pool.outputs[0] / ".runplz/run.json").read_text())["execution"]
+        assert execution["teardown"] == "released"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"single_use": 1},
+        {"preserve_on_error": "false"},
+        {"single_use": True, "affinity": "require"},
+    ],
+)
+def test_cleanup_policy_validation(vm, invalid):
+    with pytest.raises(ValueError):
+        vm.app.reuse_workers(**LIMITS, **invalid)
+
+
+@pytest.mark.parametrize(
+    "failure", [None, RuntimeError("failed"), TimeoutError("timeout"), KeyboardInterrupt()]
+)
+def test_single_use_after_warmup(vm, monkeypatch, failure):
+    monkeypatch.setattr(ssh, "ssh_exec", Mock())
+    with vm.app.reuse_workers(**LIMITS, single_use=True, preserve_on_error=False) as pool:
+        plan = vm.fn.plan()["worker"]
+        assert plan["lifetime"]["termination_action"] == "DELETE"
+        assert "removed" in plan["lifetime"]["storage"]
+        assert plan["reuse"]["deadline_action"] == "DELETE"
+        assert plan["reuse"]["single_use"] and not plan["reuse"]["preserve_on_error"]
+        worker_id = pool.warm(vm.fn).result(timeout=5)
+        assert not vm.deletes and not vm.calls
+        assert "--instance-termination-action=DELETE" in vm.creates[0]
+        vm.fail = failure
+        if failure:
+            with pytest.raises(type(failure)):
+                vm.fn.remote()
+        else:
+            vm.fn.remote()
+        assert len(vm.creates) == len(vm.deletes) == 1 and not vm.stops
+        assert "--delete-disks=all" in vm.deletes[0]
+        meta = ssh.prepare_remote_run.call_args.kwargs["manifest"]["gcp"]
+        assert meta["termination_action"] == "DELETE" and not meta["protected_outputs"]
+        execution = json.loads((pool.outputs[0] / ".runplz/run.json").read_text())["execution"]
+        assert execution["worker_id"] == worker_id
+        assert execution["teardown"] == "released"
+        assert monitor.group_status("tests")["known_allocated_gpus"] == 0
+        vm.fail = None
+        vm.fn.remote()
+        assert len(vm.creates) == len(vm.deletes) == 2
+    assert len(vm.deletes) == 2
+
+
+@pytest.mark.parametrize("on_finish", ["stop", "delete"])
+def test_cleanup_without_single_use_honors_function_policy(vm, on_finish):
+    job = vm.fn.with_options(backend_config={"gcp": {"on_finish": on_finish}})
+    with vm.app.reuse_workers(**LIMITS, preserve_on_error=False):
+        plan = job.plan()["worker"]
+        assert plan["lifetime"]["termination_action"] == on_finish.upper()
+        assert plan["reuse"]["deadline_action"] == on_finish.upper()
+        job.remote()
+        assert not vm.deletes and not vm.stops
+        assert f"--instance-termination-action={on_finish.upper()}" in vm.creates[0]
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            job.with_options(outputs=storage.output("gs://out/x")).remote()
+        assert len(vm.creates) == 1
+        assert len(vm.stops) == int(on_finish == "stop")
+        assert len(vm.deletes) == int(on_finish == "delete")
+
+
+def test_cleanup_on_error_still_checks_identity(vm):
+    with vm.app.reuse_workers(**LIMITS, preserve_on_error=False):
+        vm.fn.remote()
+        vm.status = "foreign"
+        with pytest.raises(RuntimeError, match="identity"):
+            vm.fn.remote()
+        assert not vm.deletes and not vm.stops
+
+
+def test_single_use_alone_keeps_recovery_policy(vm):
+    vm.fail = RuntimeError("failed")
+    with vm.app.reuse_workers(**LIMITS, single_use=True):
+        with pytest.raises(RuntimeError, match="failed"):
+            vm.fn.remote()
+        assert "--instance-termination-action=STOP" in vm.creates[0]
+        assert len(vm.stops) == 1 and not vm.deletes
+
+
+def test_eviction_does_not_credit_new_worker_with_old_teardown(vm):
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        vm.fn.remote()
+        vm.fn.with_options(gpu="T4").remote()
+        assert len(vm.creates) == 2 and len(vm.deletes) == 1
+        second = json.loads((pool.outputs[-1] / ".runplz/run.json").read_text())["execution"]
+        assert second["teardown"] == "retained" and not second.get("released_at")
+        assert monitor.group_status("tests")["known_allocated_gpus"] == 1
