@@ -262,14 +262,15 @@ def plan_call(
         )
         if reuse:
             reuse.validate(backend, fn.app.resolve_config(backend, fn), worker["detached"])
-            worker["lifetime"].update(
-                termination_action="STOP",
-                storage="Preserve boot disk on deadline. Local SSD is discarded.",
-            )
+            if reuse.preserve_on_error:
+                worker["lifetime"].update(
+                    termination_action="STOP",
+                    storage="Preserve boot disk on deadline. Local SSD is discarded.",
+                )
     except (ValueError, prov.CloudCliError) as exc:
         worker = {"backend": backend, "error": str(exc)}
     worker["reuse_supported"] = registry.get(backend).supports_reuse
-    worker["reuse"] = reuse.describe() if reuse else None
+    worker["reuse"] = reuse.describe(on_finish=worker.get("on_finish")) if reuse else None
     candidates = placements_for(fn, worker)
     devices = {d["name"]: d for d in worker.get("devices", ())}
     for candidate in candidates:

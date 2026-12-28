@@ -73,7 +73,7 @@ workers when their calls return. Avoid rebinding the app during a scope.
   counts. Placement estimates assume cold starts. Inspect receipts to see
   which allocations and transfers were shared.
 
-The idle timer runs on the driver. The effective maximum lifetime also uses
+The idle timer runs on the driver. By default, the maximum lifetime uses
 a GCE STOP deadline starting at VM startup. A shorter bound set at bind time
 wins. Successful scope exit honors `on_finish`. Failure or cancellation
 requests a stop to keep the boot disk recoverable. The same deadline
@@ -81,6 +81,36 @@ protects against launcher loss. Stopped VMs can incur disk charges and
 lose local SSD contents. Inspect the instance and run ID in the receipt,
 recover required files, and explicitly retire the stopped instance when
 safe. A hard deadline can interrupt a long-running call.
+
+### Retire a prewarmed worker after one call
+
+For a job with disposable VM storage and `GcpConfig(on_finish="delete")`,
+use both options below to release the worker after its call and delete its
+boot disk even if the call fails.
+
+```python
+with app.reuse_workers(
+    lifetime_seconds=3600,
+    idle_seconds=120,
+    single_use=True,
+    preserve_on_error=False,
+) as pool:
+    pool.warm(job).result()
+    result = job.remote()
+```
+
+- `single_use=True` keeps the warmed worker available until the first
+  compatible call or idle expiry. After a call the driver retires the
+  worker immediately. A retry or subsequent call needs another worker.
+  This option conflicts with `affinity="require"` and shared scratch.
+- `preserve_on_error=False` applies the effective `on_finish` to errors,
+  cancellation, timeouts and the GCE deadline, including launcher loss.
+  An explicit `"stop"` still retains the disk. **Deletion can destroy the
+  only copy of uncollected files, even if required publication failed.**
+  Use this option only when those files are disposable or recoverable.
+
+Both options are independent. Inspect `job.plan()["worker"]["lifetime"]`
+inside the scope to check the provider action before allocating a worker.
 
 ## Prepare the next stage
 
