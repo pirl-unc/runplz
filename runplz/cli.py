@@ -884,8 +884,7 @@ def _plan_main(argv):
     p = argparse.ArgumentParser(
         prog="runplz plan",
         description=(
-            "Plan data transfers offline (or run opt-in preflight checks) for a "
-            "job's declared volumes on a chosen backend without provisioning."
+            "Plan placement, transfers and costs for a function or map without provisioning."
         ),
         allow_abbrev=False,
     )
@@ -900,10 +899,12 @@ def _plan_main(argv):
         "--duration-seconds",
         nargs="+",
         type=float,
-        help="Predicted seconds, optionally a low and high pair.",
+        help="Predicted seconds per shard, optionally a low and high pair.",
     )
+    p.add_argument("--n-shards", type=int, default=1, help="Number of calls to plan.")
+    p.add_argument("--max-concurrency", type=int, help="Parallel calls (default: map limit).")
     p.add_argument(
-        "--prices", type=Path, help="Dated JSON rate file, replacing the limited offline GCE prices"
+        "--prices", type=Path, help="Dated JSON rate file replacing the GCE and Modal prices"
     )
     p.add_argument("--sizes", type=Path, help="JSON byte estimates by target")
     p.add_argument("--quota-snapshot", type=Path)
@@ -973,6 +974,8 @@ def _plan_main(argv):
             detach=args.detach,
             worker_lifetime_seconds=args.worker_lifetime_seconds,
             duration_seconds=duration[0] if duration and len(duration) == 1 else duration,
+            n_shards=args.n_shards,
+            max_concurrency=args.max_concurrency,
             prices=read(args.prices),
             size_estimates=read(args.sizes),
             quota_snapshot=read(args.quota_snapshot),
@@ -1003,9 +1006,9 @@ def _plan_main(argv):
             print(f"  {key}: {value}")
         for candidate in report["candidates"]:
             print(
-                candidate["machine"],
-                candidate["zone"],
-                "estimated USD",
+                candidate["machine"] or candidate["gpu"] or args.backend,
+                candidate["zone"] or "",
+                "estimated USD per shard",
                 candidate["estimate"]["total_usd"],
             )
             for reason in candidate["estimate"]["unknowns"]:
@@ -1014,6 +1017,14 @@ def _plan_main(argv):
                 print("  Performance", candidate["performance"])
             if "quota" in candidate:
                 print("  Quota", candidate["quota"])
+        summary = report["summary"]
+        print(
+            summary["n_shards"],
+            "shard(s), estimated USD",
+            summary["total_usd"],
+            "wall seconds",
+            summary["wall_seconds"],
+        )
     return 0 if report["ok"] else 2
 
 

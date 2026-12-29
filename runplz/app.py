@@ -21,6 +21,7 @@ __all__ = [
     "repo_root_for",
     "validate_image_vs_brev_mode",
     "PRECONDITION_KEYS",
+    "DEFAULT_MAP_MAX_CONCURRENCY",
 ]
 
 
@@ -71,7 +72,7 @@ from runplz.errors import (
 )
 from runplz.image import Image
 
-_DEFAULT_MAP_MAX_CONCURRENCY = 32
+DEFAULT_MAP_MAX_CONCURRENCY = 32
 _DEFAULT_SPAWN_MAX_CONCURRENCY = 64
 _DEFAULT_SHARD_SUBDIR_TEMPLATE = "shard-{index:04d}"
 _SPAWN_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -1219,7 +1220,7 @@ class Function:
         workers = (
             min(max_concurrency, len(shard_specs))
             if max_concurrency is not None
-            else min(_DEFAULT_MAP_MAX_CONCURRENCY, len(shard_specs))
+            else min(DEFAULT_MAP_MAX_CONCURRENCY, len(shard_specs))
         )
 
         invocations = [monitor.Invocation(self, shard=spec[0]) for spec in shard_specs]

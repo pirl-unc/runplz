@@ -1341,3 +1341,36 @@ cold cleanup, success, timeout, interruption, required delivery failure,
 explicit stop, default preservation and identity mismatch. All 175 focused
 tests passed. Format, lint and the full suite passed with 3,029 tests,
 6 skips and 95.85% coverage. No live cloud workers were launched.
+
+## 5.27.0 Modal rates and multi-wave estimates (#471)
+
+- [x] Check the Modal Functions list prices, CPU units, resource floors,
+  GPU aliases and billing assumptions against the provider docs. Trace
+  worker selection, memory conversion, map concurrency and transfer locality.
+- [x] Bundle a dated modal/default/on_demand card with per-second rates
+  and source. Use the resolved GPU order and count, physical CPU cores
+  converted to vCPUs and MiB-rounded requested RAM. Leave actual location
+  unknown. Keep site cards authoritative and missing components unknown.
+- [x] Preserve per-call candidate estimates. Add a summary across alternative
+  placements for n_shards and max_concurrency, defaulting to the map limit.
+  Multiply USD by shard count and elapsed time by the number of batches.
+  Sum sequential waves and use the longest parallel branch per wave.
+  Propagate missing bounds separately for compute, transfer, total and time.
+- [x] Expose the shard options in the plan CLI, cover Python and CLI behavior
+  offline, update the guide and bump the version. Verify custom billing
+  increments, fallback choices, unknown transfers and mixed backends.
+- [x] Run format, lint and the full suite. Review the diff and record findings
+  here. Track the final test run, CI, merge and clean-main release on the PR.
+
+### 5.27.0 review
+
+Reproduced unknown CPU, L4, A10G and H100 costs before the change. The
+first full run caught a missing public export for the shared map limit.
+Declared the export and included the price module in the API checks.
+Format, lint and all 372 focused tests passed after the fix.
+
+Checked 35 shard count and concurrency pairs
+against independent cost and time calculations. The guide example gives
+210–400 seconds for 86 shards. A 501-shard offline plan gave the same
+totals and date after a JSON round trip of the rate card. No provider
+jobs were submitted.
