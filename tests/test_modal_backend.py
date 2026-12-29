@@ -52,7 +52,7 @@ def test_list_jobs_falls_back_to_text_and_rejects_cli_failure(monkeypatch):
 
 def test_list_jobs_requires_modal_package(monkeypatch):
     monkeypatch.setitem(sys.modules, "modal", None)
-    with pytest.raises(RuntimeError, match=r"runplz\[modal\].*modal setup"):
+    with pytest.raises(RuntimeError, match=r"python -m pip install runplz`.*modal setup"):
         modal_backend.list_jobs()
 
 

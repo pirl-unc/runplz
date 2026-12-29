@@ -15,8 +15,8 @@ source "$VENV_DIR/bin/activate"
 # Check if UV is installed and available in the PATH
 if command -v uv &> /dev/null; then
     echo "Using uv to install package with development dependencies..."
-    uv pip install -e ".[dev,modal]"
+    uv pip install -e ".[dev]"
 else
     echo "uv not found, falling back to regular pip..."
-    pip install -e ".[dev,modal]"
+    pip install -e ".[dev]"
 fi

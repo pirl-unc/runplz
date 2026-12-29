@@ -1,8 +1,8 @@
 ## Golden Rules
 
 1. **Never commit to `main`.** Always `git checkout -b <feature-branch>` before editing. Land via PR.
-2. **Every PR bumps the version** in `runplz/version.py`. Even doc-only PRs — at minimum a patch bump.
-3. **"Done" means merged AND deployed to PyPI** — never stop at merge. After a PR merges, run `./deploy.sh` from a clean main (builds, uploads via twine, tags + pushes the tag). Skipping deploy = task not done.
+2. Bump `runplz/version.py` in every PR, including documentation changes. Commit and push the bump with the PR. `deploy.sh` takes no version argument.
+3. Wait for green CI. After merge, run `./deploy.sh` from clean `main`. It runs lint and tests, builds and uploads via Twine, then creates and pushes the release tag. Verify the version on PyPI.
 4. **File problems as issues, don't silently work around them.** If you hit a bug here or in a sibling openvax/pirl-unc repo, open a GitHub issue on the correct repo and link it from the PR.
 5. **After a PR ships, look for the next block of work.** Read open issues across the relevant openvax / pirl-unc repos, group by dependency + urgency. Prefer *foundational* changes that unblock multiple downstream improvements; otherwise chain the smallest independent improvements.
 
@@ -20,11 +20,15 @@ Do not tell the user you are "done" or that changes are "complete" until all thr
 
 ## Scripts
 
+Before merging, compare the proposed version with the latest base and published
+release, check downstream compatibility and run the release checks in a repository-local
+environment. Recheck the version and CI if the base changes.
+
 - `./format.sh` - Formats code with ruff (run this first)
 - `./lint.sh` - Checks linting and formatting (must pass). **Always use this for linting if it exists.**
 - `./test.sh` - Runs pytest with coverage (must pass)
 - `./deploy.sh` - Deploys to PyPI (gates on lint.sh and test.sh). **Always use this for deploying if it exists.**
-- `./develop.sh` - Installs package in development mode (with `[dev,modal]` extras)
+- `./develop.sh` - Installs package in development mode (with `[dev]` extras)
 
 ## Code Style
 
@@ -38,8 +42,8 @@ Do not tell the user you are "done" or that changes are "complete" until all thr
 `runplz` is a **backend-agnostic job harness**. The only things that belong
 in this repo are:
 
-- The `App` / `Function` / `Image` / `BrevConfig` / `ModalConfig` surface.
-- Backend drivers under `runplz/backends/` (one per target: local, brev, modal).
+- The `App`, `Function`, `Image` and backend configuration APIs.
+- Backend drivers under `runplz/backends/` (see the [README](README.md) for supported targets).
 - The `bootstrap.py` in-container loader (`_bootstrap.py` stays as the
   legacy wire path backends emit; see that module's docstring).
 - The `runplz` CLI entry (`cli.py`).
@@ -55,56 +59,57 @@ mhcgnomes types, etc.
 
 ---
 
-## Workflow Orchestration
+## Planning and lesson history
 
-### 1. Upfront Planning
-- For ANY non-trivial task (3+ steps or architectural decisions): write a detailed spec before touching code
-- If something goes sideways, STOP and re-plan immediately — don't keep pushing
-- Use planning/verification steps, not just building
-- Write detailed specs upfront to reduce ambiguity
+Keep a routine fix, its reproducer and verification in the issue or PR. Before changing
+a public contract, migrating data, coordinating dependent PRs or handing work off,
+add an issue-titled section to `tasks/todo.md`. Record the owner, goal, dependencies,
+approach, acceptance tests and next step. Update the last verified step as work proceeds.
+Link the final PR and evidence. Revise the plan if an assumption fails.
 
-### 2. Self-Improvement Loop
-- After ANY correction from the user: update `tasks/lessons.md` with the pattern
-- Write rules for yourself that prevent the same mistake
-- Ruthlessly iterate on these lessons until mistake rate drops
-- Review lessons at session start for relevant project
+Search `tasks/lessons.md` by component and symptom before starting. Create the file
+on the first durable correction or recurring failure. Append a dated entry headed
+`YYYY-MM-DD · component · symptom` with the cause, scope, new practice and a link
+to the test, issue or run that supports it. Keep one-off choices in their PR.
+Link a reversal both ways with “supersedes” and “superseded by” and preserve the
+old reasoning. Use `git log -p -- tasks/lessons.md` to trace changes. Promote an
+explicit standing preference or repeated lesson into this guide or a regression test.
 
-### 3. Verification Before Done
-- Never mark a task complete without proving it works
-- Diff behavior between the latest code and your changes when relevant
-- Ask yourself: "Would a staff engineer approve this?"
-- Run tests, check logs, demonstrate correctness
+## Public names and examples
 
-### 4. Demand Elegance (Balanced)
-- For non-trivial changes: pause and ask "is there a more elegant way?"
-- If a fix feels hacky: "Knowing everything I know now, implement the elegant solution"
-- Skip this for simple, obvious fixes — don't over-engineer
-- Challenge your own work before presenting it
+Keep the API domain-neutral and readable to computational biologists and immunologists
+who run jobs without managing infrastructure. Prefer `worker_count` to `nw` and
+`timeout_seconds` to `tau`. Use established scheduler terms, expand unfamiliar
+abbreviations and keep provider-specific controls in the relevant backend.
 
-### 5. Autonomous Bug Fixing
-- When given a bug report: just fix it. Don't ask for hand-holding
-- Point at logs, errors, failing tests — then resolve them
-- Zero context switching required from the user
-- Fix failing unit tests without being told how
+Keep reusable behavior in small public Python functions with NumPy-style docstrings.
+Let the CLI parse arguments and call the same API with the same defaults. Reuse
+existing library functions. Use module loggers, give actionable errors for invalid
+inputs and test observable behavior with plain pytest functions, small realistic
+fixtures and a regression case for each bug.
 
----
+## Local checks
 
-## Task Management
+On a laptop, run one heavy suite at a time. Check available memory and existing
+workers first. Use `TEST_SH_MAX=1 ./test.sh` under load. Keep the wrapper's memory
+and load checks enabled and avoid unbounded `pytest -n auto`.
 
-1. **Plan First**: Write plan to `tasks/todo.md` with checkable items
-2. **Verify Plan**: Check in before starting implementation
-3. **Track Progress**: Mark items complete as you go
-4. **Explain Changes**: High-level summary at each step
-5. **Document Results**: Add review section to `tasks/todo.md`
-6. **Capture Lessons**: Update `tasks/lessons.md` after corrections
+## Experiments and benchmarks
 
----
-
-## Core Principles
-
-- **Simplicity First**: Make every change as simple as possible. Impact minimal code.
-- **No Laziness**: Find root causes. No temporary fixes. Senior developer standards.
-- **Minimal Impact**: Changes should only touch what's necessary. Avoid introducing bugs.
+1. Search `experiments/experiment_log.md` by question and dataset. Read the linked
+   baseline and latest failed or negative run. Check whether inputs, split, metric
+   and compute budget match. Record what makes a repeat useful.
+2. For a new comparison, create `experiments/YYYY-MM-DD_HHMM_agent_slug/README.md`
+   before launch. State the question, baseline run ID, one change, primary metric,
+   success threshold, budget and stop condition. Keep routine test output in the PR.
+3. Save the command, commit, dependencies, hardware and seeds. Use a readable
+   `manifest.tsv` with one row per input, including source, release, checksum, split,
+   filters, counts and units. Smoke-test on a small subset, then run the control
+   and candidate with matched inputs and resources.
+4. Save artifact links, costs, failures and per-run results. Compare paired changes
+   and variation, flag confounders and say what would change the conclusion. Prepend
+   one entry per family to the log, creating it as needed. Include date, question,
+   baseline, result with units, decision, next test and a link to the README.
 
 ## Backend-specific notes
 
@@ -114,6 +119,11 @@ mhcgnomes types, etc.
   `brev login`. Two provisioning modes — `vm` (full Brev-managed
   VM + docker) and `container` (box IS the specified container image).
   `BrevConfig(use_docker=False)` is a legacy VM-mode escape hatch.
-- **modal**: requires `pip install 'runplz[modal]'` + `modal setup`.
+- **modal**: is installed with Runplz. Use `modal setup` to configure it.
   Generates a per-invocation Python file at module scope and shells to
   `modal run` to avoid `serialized=True` Python-version pinning.
+- **ssh** runs on an existing remote host.
+- **gcp** and **aws** provision Compute Engine and EC2 instances respectively.
+- **colab** uses the `colab` CLI to provision a runtime.
+- **cloudflare** runs CPU jobs in Cloudflare Containers.
+- **slurm** submits batch jobs with `sbatch`, locally or over SSH.

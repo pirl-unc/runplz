@@ -2,9 +2,7 @@
 
 Covers the pieces we can test without actually provisioning cloud
 resources: DSL rendering, config validation, instance-picker logic,
-CLI arg parsing. Backends that drive real SSH / docker / modal are
-exercised by examples/simple_job.py against the three backends — that's
-the closest thing we have to an integration test.
+CLI arg parsing. Use examples/simple_job.py to exercise a live backend separately.
 """
 
 import json

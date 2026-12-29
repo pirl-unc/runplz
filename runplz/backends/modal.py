@@ -208,8 +208,8 @@ def list_jobs() -> list[JobRecord]:
         import modal  # noqa: F401
     except ImportError:
         raise RuntimeError(
-            "Modal backend requires the optional dependency; install it with "
-            "`pip install 'runplz[modal]'` and run `modal setup`."
+            "Cannot import Modal. Install Runplz and its dependencies in this environment "
+            "with `python -m pip install runplz`, then run `modal setup`."
         ) from None
 
     r = subprocess.run(
