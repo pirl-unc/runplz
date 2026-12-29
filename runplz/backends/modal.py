@@ -36,6 +36,7 @@ __all__ = [
     "APP_PREFIX",
     "CONTAINER_OUT",
     "gpu_for",
+    "memory_mib_for",
 ]
 
 
@@ -361,9 +362,6 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     )
     image_src += "\nimage = image.env(_CONTAINER_ENV)"
 
-    # Modal's @app.function accepts memory in MB; our API uses GB. Convert.
-    modal_memory = int(function.min_memory * 1024) if function.min_memory is not None else None
-
     # Modal expresses GPU memory by baking a suffix into the gpu string
     # (e.g. "A100-80GB"). Translate our min_gpu_memory constraint onto the
     # gpu string when set; leave the gpu string alone if it already carries
@@ -457,7 +455,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         app_name=f"{APP_PREFIX}{app.name}-{function.name}",
         gpu=modal_gpu,
         cpu=function.min_cpu,
-        memory=modal_memory,
+        memory=memory_mib_for(function),
         timeout=function.timeout,
         out_blob=blob_path,
         container_env=container_env,
@@ -795,6 +793,11 @@ def _modal_gpu_string(gpu, min_gpu_memory, min_gpus: int = 1):
 def gpu_for(function):
     """Return the exact GPU spec Modal will receive."""
     return _modal_gpu_string(function.gpu, function.min_gpu_memory, function.min_gpus or 1)
+
+
+def memory_mib_for(function):
+    """Return the integer MiB request sent to Modal, or None for its default."""
+    return int(function.min_memory * 1024) if function.min_memory is not None else None
 
 
 def _modal_default_gpu_for_vram(min_gpu_memory) -> str:

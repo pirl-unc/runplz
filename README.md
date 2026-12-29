@@ -119,6 +119,7 @@ runplz slurm      jobs/train.py [--host login.cluster.edu] [--detach]
 
 # Preview a job, diagnose setup, and follow a group of calls
 runplz plan gcp jobs/train.py --duration-seconds 300 900 --prices rates.json --json
+runplz plan modal jobs/train.py --duration-seconds 60 120 --n-shards 50 --max-concurrency 8 --json
 runplz doctor [--project PROJECT --network VPC]
 runplz gcp jobs/train.py --group experiment-17 --stage train
 runplz group experiment-17 --watch 5 --html timeline.html

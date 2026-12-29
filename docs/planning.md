@@ -75,8 +75,8 @@ are outside this estimate.
 
 ### Offline defaults
 
-Omit `--prices` or Python `prices=` for a small USD list-price snapshot
-dated 2026-12-20. The [snapshot](../runplz/prices.py) covers selected A2,
+Omit `--prices` or Python `prices=` to use the bundled [USD list prices](../runplz/prices.py).
+The GCE snapshot dated 2026-12-23 covers selected A2,
 A3, G2, G4, N2 and C3 Linux on-demand machines in `us-east1` and
 `us-central1`, plus zonal disks including Hyperdisk Balanced capacity. It includes the [machine tables](https://cloud.google.com/products/compute/pricing/general-purpose),
 [accelerator prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
@@ -108,6 +108,74 @@ copy `runplz.prices.list_prices()`, set the matching
 `rates["gcp/us-central1/flex_start"]["machines"]["a3-highgpu-1g"]` in USD
 per hour and pass the full card to `fn.plan(prices=card)`. Add measured
 transfer prices under `transfer_per_gib` for the applicable route classes.
+
+### Modal Functions
+
+The `modal/default/on_demand` card uses [Modal Functions rates](https://modal.com/pricing)
+checked on 2026-12-29. It prices the request without assuming a machine or
+region. Transfer locality can still be unknown. The planner rounds each
+shard up to a whole second and adds no startup time or minimum duration.
+
+- `min_cpu=1` requests one physical core, equivalent to two vCPUs. The card
+  stores USD per vCPU-second in `vcpu_second`.
+- `min_memory` is converted to integer MiB as at launch. The rate in
+  `memory_gib_second` is per GiB-second. The planner uses Modal's minimum
+  request of 0.125 cores and 128 MiB when resources are omitted.
+- `gpu_second` maps each model to USD per GPU-second. It covers T4, L4,
+  A10 (keyed as A10G), L40S, A100-40GB, A100-80GB, H100, H200 and B200.
+  [Modal bills A100 at the 40 GB rate and H100! at the H100 rate](https://modal.com/docs/guide/gpu).
+  A count such as `"L4:2"` doubles the GPU component alone.
+
+[Modal bills CPU and memory usage above the request](https://modal.com/docs/guide/resources).
+The upper estimate reflects the supplied durations at requested resources.
+Leave room for higher usage, retries and unmodeled overhead in any budget.
+For custom prices, edit `card = runplz.prices.list_prices()` and pass it to
+`fn.plan(prices=card, ...)`. Set `card["rates"]["modal/default/on_demand"]["as_of"]`
+to the date you checked the rates. A rate entry's own date takes precedence
+over the required top-level `as_of` date.
+
+## Estimate shards and successive waves
+
+Pass the duration of **one shard** to `fn.plan` or `runplz.planning.plan_call`.
+Five calls with two running at once take three batches. At 60–120 seconds
+each, the map takes 180–360 seconds and incurs five calls' costs.
+
+```python
+from runplz import App, Image
+from runplz.planning import summarize_plans
+
+app = App("batch")
+
+@app.function(image=Image.from_registry("python:3.12"), min_cpu=1, min_memory=2)
+def process(index):
+    return index
+
+gpu = process.with_options(gpu="L4")
+first = gpu.plan("modal", n_shards=5, max_concurrency=2, duration_seconds=(60, 120))
+print(first["summary"]["wall_seconds"])  # [180, 360]
+second = process.plan("modal", n_shards=80, max_concurrency=8, duration_seconds=(2, 4))
+audit = process.plan("modal", duration_seconds=30)
+summary = summarize_plans([first, [second, audit]])
+print(summary["wall_seconds"])  # [210, 400]
+print(summary["allocation_usd"], summary["transfer_usd"], summary["total_usd"])
+```
+
+Each outer entry is one successive wave. A list or tuple groups calls
+that start together with independent concurrency limits. The slowest branch
+determines each end of the wave's elapsed range. Costs add across all calls.
+The equivalent CLI for the first map is
+`runplz plan modal job.py --gpu L4 --duration-seconds 60 120 --n-shards 5 --max-concurrency 2 --json`.
+
+Both counts must be positive integers. Defaults are one shard and the
+`Function.map` limit of 32. The summary uses the supplied or predicted
+duration for wall time, excluding any billing adjustments. Candidate
+estimates, quota checks, transfer sizes and policy checks describe one
+shard. The summary repeats its costs for every shard, with no assumed
+cache savings. Alternative placements contribute the lowest and highest
+estimates across candidates. Each unknown component makes that range
+`None` across the workflow. A missing transfer price leaves compute and
+time visible. Check `ok` and require a known `total_usd` before comparing
+its upper value with a budget.
 
 ## Account for transfers
 

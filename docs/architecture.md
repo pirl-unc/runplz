@@ -19,14 +19,15 @@ Everything below is importable and covered by semantic versioning. Each module d
 | Module | What it is |
 |---|---|
 | `runplz` | Top-level exports most scripts need: `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `CapacityExhausted`, `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `DetachedRun`, `reattach`, `Image`, `ImageOp`, `storage`, and the 8 `*Config` classes (`AwsConfig`, `BrevConfig`, `CloudflareConfig`, `ColabConfig`, `GcpConfig`, `ModalConfig`, `SlurmConfig`, `SshConfig`). |
-| `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`. |
+| `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`, `DEFAULT_MAP_MAX_CONCURRENCY`. |
 | `runplz.discovery` | `BackendAvailability`, `detect_backends` and `resolve_backend` are also available directly from `runplz`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
 | `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
 | `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. |
 | `runplz.storage.ranges` | Worker transfer limits with `TransferBudget`, ordered range reads and download counters. |
 | `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
-| `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. |
+| `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. Combine successive and parallel calls with `summarize_plans`. |
+| `runplz.prices` | `list_prices` returns a private copy of the dated GCE and Modal rates. `AS_OF` and `SOURCES` describe the GCE snapshot. |
 | `runplz.readiness` | Execution profiles, explicit probes, preinstalled native environments and scoped readiness receipts. |
 | `runplz.telemetry` | Opt-in bounded application observations and publication counters. |
 | `runplz.network` | Scoped network dependency reports and redacted observations. |

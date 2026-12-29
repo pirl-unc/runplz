@@ -51,11 +51,20 @@ def test_plan_uses_real_selection_and_costs(work, prices):
         )
         with mock.patch("subprocess.run", side_effect=AssertionError("network")):
             report = fn.plan(
-                "gcp", duration_seconds=(10, 60), prices=prices, size_estimates={"/data": 2**30}
+                "gcp",
+                duration_seconds=(10, 60),
+                prices=prices,
+                size_estimates={"/data": 2**30},
+                n_shards=5,
+                max_concurrency=2,
             )
         assert report == json.loads(json.dumps(report))
         assert report["transfers"][0]["cost_class"] == "cross_provider_egress"
         assert report["bytes_by_mover"]["worker"] == 2**30
+        assert report["summary"]["transfer_usd"] == pytest.approx([0.45, 0.45])
+        assert report["summary"]["total_usd"] == pytest.approx(
+            [5 * (0.09 + 2.27 * t / 3600) for t in (60, 70)]
+        )
         placements = report["candidates"]
         assert [(c["machine"], c["accelerator"], c["zone"]) for c in placements] == gcp.placements(
             fn.app.gcp_config, fn

@@ -1,9 +1,12 @@
-"""Small offline Linux USD list-price snapshot. Unknown components stay unpriced."""
+"""Offline USD list prices for GCE Linux VMs and Modal Functions."""
 
 from __future__ import annotations
 
 from copy import deepcopy
 
+__all__ = ["AS_OF", "SOURCES", "list_prices"]
+
+# Default date and sources for the GCE snapshot. Modal has its own provenance.
 AS_OF = "2026-12-23"
 SOURCES = (
     "https://cloud.google.com/products/compute/pricing/accelerator-optimized",
@@ -15,6 +18,29 @@ SOURCES = (
     "https://instances.usage.ai/gcp/compute/region/us-central1",
     "https://cloud.google.com/products/dws/pricing",
 )
+
+# Modal quotes a physical core (two vCPUs) at $0.0000131 per second.
+# Use whole seconds for planning, with no additional startup or minimum.
+_MODAL = {
+    "as_of": "2026-12-29",
+    "source_url": "https://modal.com/pricing",
+    "vcpu_second": 0.0000131 / 2,
+    "memory_gib_second": 0.00000222,
+    "gpu_second": {
+        "T4": 0.000150,
+        "L4": 0.000206,
+        "A10G": 0.000275,  # Listed as A10 by Modal.
+        "L40S": 0.000553,
+        "A100-40GB": 0.000608,
+        "A100-80GB": 0.000747,
+        "H100": 0.001192,
+        "H200": 0.001386,
+        "B200": 0.002081,
+    },
+    "startup_seconds": 0,
+    "minimum_seconds": 0,
+    "rounding_seconds": 1,
+}
 
 # Machine totals include fixed accelerators and bundled scratch. Separately attached
 # GPUs, spot prices and data movement require a site-supplied rate card.
@@ -79,12 +105,11 @@ _FLEX = {
 
 
 def list_prices():
-    """Get a private copy. Duration must include setup, idle and teardown time."""
-    return {
-        "as_of": AS_OF,
-        "rates": {
-            f"gcp/{region}/{model}": deepcopy(table)
-            for region in ("us-east1", "us-central1")
-            for model, table in (("on_demand", _ON_DEMAND), ("flex_start", _FLEX))
-        },
+    """Get a private copy. A rate entry's own date overrides the snapshot date."""
+    rates: dict[str, dict] = {
+        f"gcp/{region}/{model}": deepcopy(table)
+        for region in ("us-east1", "us-central1")
+        for model, table in (("on_demand", _ON_DEMAND), ("flex_start", _FLEX))
     }
+    rates["modal/default/on_demand"] = deepcopy(_MODAL)
+    return {"as_of": AS_OF, "rates": rates}
