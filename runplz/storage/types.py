@@ -38,6 +38,7 @@ __all__ = [
 import hashlib
 import io
 import json
+import os
 import re
 import tempfile
 import threading
@@ -428,6 +429,14 @@ class StorageRef:
             algo, hex_val = parse_digest(self.digest)
             object.__setattr__(self, "digest", f"{algo}:{hex_val}")
 
+    @property
+    def sha256_pinned(self) -> bool:
+        """Whether this file carries a complete, validated SHA-256 digest."""
+        return (
+            self.kind == "file"
+            and re.fullmatch("sha256:[0-9a-f]{64}", self.digest or "") is not None
+        )
+
     def resolved(self) -> "StorageRef":
         """Bind local references to their absolute path before comparing or reusing them."""
         if self.scheme in ("file", "local"):
@@ -580,6 +589,13 @@ class StorageRef:
         provider, profile = self._resolve()
         provider.capabilities(profile).require("read", provider_name=provider.name)
         dest_path = Path(dest)
+        cache = os.environ.get("RUNPLZ_PRESTAGE_CACHE")
+        if cache and verify_digest and self.sha256_pinned:
+            from runplz.storage.local import copy_cached_input
+
+            result = copy_cached_input(self, dest_path, cache, overwrite=overwrite, cancel=cancel)
+            if result is not None:
+                return result
         if cancel is not None:
             from runplz.storage.object_store import GCSProvider
 

@@ -6,6 +6,32 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### 5.28.0 — pre-stage verified inputs on idle workers (#473)
+
+- [x] Accept a mapping of input names to pinned file references or handoff
+  records on the active pool. Snapshot the bindings before queuing a Future.
+  Use the ID from warm-up and reject foreign, busy or expired workers.
+- [x] Run transfers using the worker's existing SSH target and options.
+  Use the worker identity for storage access, the normal digest cache and
+  private staging paths. Avoid starting a job or forwarding app secrets.
+- [x] Cancel the idle period's work before leasing, expiring or retiring a
+  worker. Never take a lease, reset idle time or wait for I/O while holding
+  the pool lock. Cancel queued work on scope exit and reap remote helpers.
+- [x] Reuse verified bytes for cached volumes and direct materialization.
+  Fall back to ordinary storage reads if bytes are missing or corrupt.
+  Test repeated batches, real local transfers, cancellation, expiry,
+  cache isolation, and native and Docker cache locations offline.
+- [x] Document the contract, bump the version and review format, lint,
+  focused tests and the complete suite. Track CI and release on the PR.
+
+### 5.28.0 review
+
+Format and lint passed, including type checks. All 281 focused tests
+passed. The full offline suite passed 3,069 tests with six skips and
+95.86% coverage. A separate loopback SSH check verified a completed
+file and interrupted a second download mid-read. Only the verified
+file remained. No cloud jobs or workload benchmarks were run.
+
 - [x] [#177](https://github.com/pirl-unc/runplz/issues/177): Selective detached-run artifact collection with size preflight and disk headroom checks.
 - [x] [#212](https://github.com/pirl-unc/runplz/issues/212): Cluster filesystems and SSH/SFTP/rsync transfers independent of the compute host.
 - [x] [#213](https://github.com/pirl-unc/runplz/issues/213): Bounded HTTPS reads, verified mirrors, and resumable input caching.

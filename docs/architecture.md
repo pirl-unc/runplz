@@ -23,7 +23,7 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.discovery` | `BackendAvailability`, `detect_backends` and `resolve_backend` are also available directly from `runplz`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
 | `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
-| `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. |
+| `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. Each idle worker has its own pre-staging queue. A lease cancels that idle period's transfers without waiting for I/O. |
 | `runplz.storage.ranges` | Worker transfer limits with `TransferBudget`, ordered range reads and download counters. |
 | `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
 | `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. Combine successive and parallel calls with `summarize_plans`. |
