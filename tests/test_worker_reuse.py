@@ -1,15 +1,20 @@
 """Exercise real allocation, dispatch and staging paths with an offline VM."""
 
 import json
+import shlex
+import subprocess
+import sys
 import threading
+from concurrent.futures import CancelledError
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from runplz import App, GcpConfig, Image, Retries, dashboard, monitor, storage, workers
-from runplz.backends import gcp
+from runplz.backends import gcp, prestage
 from runplz.backends import ssh_common as ssh
 from runplz.storage.types import compute_sha256_bytes
 from runplz.storage.volumes import stage_into_container_paths
@@ -85,7 +90,7 @@ def vm(tmp_path, monkeypatch):
         for v in kw["staged_volumes"]:
             stage_into_container_paths(
                 [replace(v, target=str(out / "input"))],
-                cache_dir=tmp_path / kw["target"],
+                cache_dir=getattr(state, "cache", tmp_path / kw["target"]),
                 counts=counts,
             )
             assert (out / "input").read_bytes() == data
@@ -325,6 +330,205 @@ def test_warm_registry_before_inputs(vm, monkeypatch):
         pool.warm(job)
 
 
+@pytest.fixture
+def guest(vm, monkeypatch, tmp_path):
+    """Execute the actual SSH payload locally against a loopback GCS endpoint."""
+    vm.cache = tmp_path / "worker cache"
+    vm.requests = []
+    vm.block = threading.Event()
+    vm.resume = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            vm.requests.append(self.path)
+            if "/o/slow?" in self.path:
+                vm.block.set()
+                vm.resume.wait(15)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "7")
+            self.end_headers()
+            self.wfile.write(b"payload")
+
+    def local_ssh(cmd, **kwargs):
+        assert cmd[0] == "ssh" and "gs://" not in cmd[-1]
+        remote = shlex.split(cmd[-1])
+        assert remote[0] == "python3"
+        return subprocess.Popen([sys.executable, *remote[1:]], **kwargs)
+
+    monkeypatch.setattr(ssh, "ssh_exec", Mock())
+    monkeypatch.setattr(ssh, "worker_cache_dir", lambda *_: str(vm.cache))
+    monkeypatch.setattr(
+        prestage,
+        "subprocess",
+        SimpleNamespace(
+            Popen=local_ssh, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired
+        ),
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        profile = storage.profile(
+            "prestage-test",
+            "gs",
+            endpoint=f"http://127.0.0.1:{server.server_port}",
+            anonymous=True,
+            max_concurrency=1,
+            engine="stdlib",
+            register=True,
+        )
+        vm.ref = storage.ref(
+            "gs://test-bucket/item",
+            digest=compute_sha256_bytes(b"payload"),
+            version="123",
+            profile=profile.name,
+        )
+        try:
+            yield vm
+        finally:
+            vm.resume.set()
+            storage.unregister_profile(profile.name)
+            server.shutdown()
+            thread.join()
+
+
+def test_prestage_fetch_and_reuse(guest, monkeypatch, tmp_path):
+    ref = guest.ref
+    binding = dict(uri=ref.uri, sha256=ref.digest, version=ref.version, profile=ref.profile)
+    cached = guest.cache / ref.digest.split(":")[1]
+    with guest.app.reuse_workers(**LIMITS) as pool:
+        worker = pool.warm(guest.fn).result(timeout=5)
+        batch = pool.prestage(worker, {"first": binding, "same": ref})
+        binding.clear()
+        batch.result(timeout=10)
+        pool.prestage(worker, {"again": ref}).result(timeout=10)
+        assert not guest.calls and not pool.outputs
+        assert len(guest.requests) == 1 and "generation=123" in guest.requests[0]
+        assert cached.read_bytes() == b"payload"
+        guest.fn.remote()
+        call = guest.calls[0]
+        assert f"{guest.cache}:/runplz-cache:rw" in call["bind_mounts"]
+        assert call["function"].env["RUNPLZ_PRESTAGE_CACHE"] == "/runplz-cache"
+        assert json.loads((pool.outputs[0] / ".runplz/cache.json").read_text())["hits"] == 1
+        assert cached.read_bytes() == b"payload"
+
+    # Imperative handoff consumers receive a verified, isolated copy as well.
+    monkeypatch.setenv("RUNPLZ_PRESTAGE_CACHE", str(guest.cache))
+    dest = tmp_path / "consumer"
+    result = ref.materialize(dest)
+    assert result.verified_digest == ref.digest and result.bytes_transferred == 0
+    assert len(guest.requests) == 1
+    dest.write_bytes(b"changed")
+    assert cached.read_bytes() == b"payload"
+    cached.write_bytes(b"corrupt")
+    ref.materialize(dest, overwrite=True)
+    assert dest.read_bytes() == b"payload" and len(guest.requests) == 2
+
+
+def test_prestage_failed_download_does_not_publish(guest):
+    with guest.app.reuse_workers(**LIMITS) as pool:
+        worker = pool.warm(guest.fn).result(timeout=5)
+        bad = replace(guest.ref, digest=compute_sha256_bytes(b"other"))
+        with pytest.raises(RuntimeError, match="pre-staging failed"):
+            pool.prestage(worker, {"bad": bad}).result(timeout=10)
+        assert not list(guest.cache.iterdir())
+        guest.fn.remote()
+        assert len(guest.creates) == 1
+
+
+@pytest.mark.parametrize("end", ["lease", "expire", "close"])
+def test_prestage_cancel_during_read(guest, end):
+    with guest.app.reuse_workers(**LIMITS) as pool:
+        worker = pool.warm(guest.fn).result(timeout=5)
+        slow = replace(guest.ref, location="test-bucket/slow", digest=compute_sha256_bytes(b"slow"))
+        running = pool.prestage(worker, {"ready": guest.ref, "slow": slow})
+        queued = pool.prestage(worker, {"later": slow})
+        assert guest.block.wait(10)
+        if end == "lease":
+            guest.fn.remote()
+            assert len(guest.creates) == 1
+        if end == "expire":
+            guest.now += LIMITS["idle_seconds"]
+            pool.expire_idle()
+            assert len(guest.deletes) == 1
+    for future in (running, queued):
+        with pytest.raises(CancelledError):
+            future.result(timeout=5)
+    assert len(guest.requests) == 2
+    assert [f.name for f in guest.cache.iterdir()] == [guest.ref.digest.split(":")[1]]
+
+
+def test_prestage_rejects_invalid_inputs_and_inactive_workers(vm, monkeypatch):
+    monkeypatch.setattr(ssh, "ssh_exec", Mock())
+    ref = storage.ref("gs://bucket/data", digest=compute_sha256_bytes(b"ok"))
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        worker = pool.warm(vm.fn).result(timeout=5)
+        with pytest.raises(ValueError, match="nonempty"):
+            pool.prestage(worker, {})
+        with pytest.raises(ValueError, match="unverified"):
+            pool.prestage(worker, {"x": dict(uri=ref.uri, sha256=ref.digest, verified=False)})
+        for item in [
+            ref.uri,
+            replace(ref, digest=None),
+            replace(ref, kind="prefix"),
+            replace(ref, digest="sha256:" + "0" * 32),
+        ]:
+            with pytest.raises(ValueError, match="SHA-256"):
+                pool.prestage(worker, {"invalid": item})
+        with pytest.raises(WorkerLost):
+            pool.prestage("foreign", {"input": ref})
+        vm.now += LIMITS["idle_seconds"]
+        with pytest.raises(WorkerLost):
+            pool.prestage(worker, {"input": ref})
+    with pytest.raises(ValueError, match="active"):
+        pool.prestage(worker, {"input": ref})
+
+
+def test_prestage_never_holds_lease_or_resumes_after_reuse(vm, monkeypatch):
+    started = threading.Event()
+    finished = threading.Event()
+    ref = storage.ref("gs://bucket/data", digest=compute_sha256_bytes(b"ok"))
+    monkeypatch.setattr(ssh, "ssh_exec", Mock())
+    monkeypatch.setattr(ssh, "prepare_local_nvme_scratch", Mock(return_value="/local-ssd"))
+    job = vm.fn.with_options(local_nvme_gb=100, volumes={})
+
+    def blocked(connection, python, cache_dir, request, cancel):
+        started.set()
+        assert cancel.wait(5)
+        assert finished.wait(5)
+
+    transfer = Mock(side_effect=blocked)
+    monkeypatch.setattr(prestage, "transfer", transfer)
+    with vm.app.reuse_workers(**LIMITS) as pool:
+        worker_id = pool.warm(job).result(timeout=5)
+        first = pool.prestage(worker_id, {"x": ref})
+        assert started.wait(5)
+        queued = pool.prestage(worker_id, {"y": ref})
+        original = ssh.run_container_detached
+
+        def run(**kwargs):
+            with pytest.raises(WorkerLost):
+                pool.prestage(worker_id, {"busy": ref})
+            original(**kwargs)
+
+        monkeypatch.setattr(ssh, "run_container_detached", run)
+        try:
+            job.remote()
+            assert not first.done()
+            cache = f"/local-ssd/runplz-{worker_id}/cache"
+            assert transfer.call_args.args[2] == cache
+            assert f"{cache}:/runplz-cache:rw" in vm.calls[0]["bind_mounts"]
+        finally:
+            finished.set()
+        for task in (first, queued):
+            with pytest.raises(CancelledError):
+                task.result(timeout=5)
+        transfer.assert_called_once()
+        transfer.side_effect = None
+        pool.prestage(worker_id, {"next": ref}).result(timeout=5)
+        assert transfer.call_count == 2
+
+
 def test_capability_candidate_rejected(vm):
     from runplz import Accelerator
 
@@ -376,7 +580,7 @@ def test_native_warm(vm, monkeypatch, failure):
                 future.result(timeout=5)
             assert not execute.called and not vm.calls
         else:
-            future.result(timeout=5)
+            worker_id = future.result(timeout=5)
             assert "/env/bin/python -I -c 'import runplz, numpy'" in execute.call_args.args[1]
             assert not vm.calls
             if failure == "job":
@@ -384,9 +588,16 @@ def test_native_warm(vm, monkeypatch, failure):
                 with pytest.raises(RuntimeError, match="failed call"):
                     vm.fn.remote()
             else:
+                transfer = Mock()
+                monkeypatch.setattr(prestage, "transfer", transfer)
+                ref = storage.ref("gs://bucket/data", digest=compute_sha256_bytes(b"ok"))
+                pool.prestage(worker_id, {"data": ref}).result(timeout=5)
+                cache = f"/var/tmp/runplz-{worker_id}/cache"
+                assert transfer.call_args.args[1:3] == (env.python, cache)
                 vm.fn.remote()
                 vm.fn.remote()
                 assert len(vm.calls) == 2
+                assert vm.calls[0]["function"].env["RUNPLZ_PRESTAGE_CACHE"] == cache
     assert len(vm.creates) == 1
     assert "--image=golden" in vm.creates[0]
     assert "--instance-termination-action=STOP" in vm.creates[0]

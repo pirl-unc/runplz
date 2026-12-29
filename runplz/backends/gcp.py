@@ -1321,7 +1321,13 @@ def _run(
             )
             if needs_verify:
                 verify_worker(target, opts, min(budget(), 60))
+            assert worker is not None
+            scratch = None
+            if function_local_nvme_gb(function) is not None:
+                scratch = ssh.prepare_local_nvme_scratch(target, ssh_opts=opts)
+            worker.cache_dir = ssh.worker_cache_dir(worker.id, scratch)
             if cfg.native_environment:
+                worker.cache_python = cfg.native_environment.python
                 command = "command -v rsync >/dev/null && " + cfg.native_environment.check_command()
             else:
                 ssh.ensure_docker(target, timeout_s=min(budget(), 420), ssh_opts=opts)
@@ -1381,6 +1387,8 @@ def _run(
     manifest_extra = {"detached": detached, "gcp": meta}
     if worker is not None:
         manifest_extra["worker"] = {"id": worker.id, "shared": shared, "reused": reused}
+        if worker.prestaged:
+            manifest_extra["worker"]["prestage_cache"] = worker.cache_dir
 
     run_on_provisioned_vm(
         app=app,

@@ -202,6 +202,34 @@ def write_stream_atomic(
         tmp_path.unlink(missing_ok=True)
 
 
+def copy_cached_input(ref, dest, cache_dir, *, overwrite, cancel):
+    """Verify the bytes being copied, leaving ordinary provider reads as the fallback."""
+    cached = Path(cache_dir) / ref.digest.removeprefix("sha256:")
+    dest = dest.expanduser().resolve()
+    if (dest.exists() and not overwrite) or cached.is_symlink() or not cached.is_file():
+        return None
+    try:
+        with cached.open("rb") as stream:
+            info, digest = write_stream_atomic(
+                iter(lambda: stream.read(1024 * 1024), b""),
+                dest,
+                overwrite=overwrite,
+                expected_digest=ref.digest,
+                cancel=cancel,
+            )
+    except (FileNotFoundError, StorageIntegrityError):
+        return None
+    return MaterializeResult(
+        ref=ref,
+        local_path=dest,
+        bytes_written=info.st_size,
+        digest=digest,
+        verified_digest=digest,
+        version=ref.version,
+        bytes_transferred=0,
+    )
+
+
 class LocalStorageProvider(StorageProvider):
     """Local filesystem adapter implementing the full ``runplz.storage`` contract."""
 

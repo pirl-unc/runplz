@@ -65,8 +65,8 @@ workers when their calls return. Avoid rebinding the app during a scope.
   Scratch is disposable and must never be the only copy of a required result.
 - Each call has its own remote run root and local receipt. Docker calls
   also get separate containers. Native calls share the host environment.
-  Only staged, read-only, SHA-256-pinned files marked `lifetime="cache"`
-  use the worker cache. The worker checks the digest before reusing bytes,
+  For volumes, only staged, read-only, SHA-256-pinned files marked
+  `lifetime="cache"` use the worker cache. The worker checks the digest before reusing bytes,
   then copies them into the container. Budget space for the cache, per-call
   work and outputs. Use separate scopes for different trust boundaries.
   The execution receipt includes worker ID, actual placement, reuse and cache
@@ -139,6 +139,51 @@ The idle clock starts when preparation finishes. A subsequent call checks
 worker health and can replace an expired worker. Scope exit cancels queued
 warm requests and waits for active setup and cleanup. Provider and SSH
 operations already in flight may take time to return.
+
+### Pre-stage verified inputs while waiting for other producers
+
+As each publication finishes, queue its verified files on the idle GCE
+worker. For example, if `early_receipt` is available while another
+producer is still running, let that producer overlap the first download.
+
+```python
+from runplz.storage.publication import resolve_published_artifact
+
+with app.reuse_workers(**limits) as pool:
+    worker_id = pool.warm(job).result()
+    early = resolve_published_artifact(early_receipt, "handoff", "data.bin")
+    pending = pool.prestage(worker_id, {"data": early})
+    last = resolve_published_artifact(last_receipt.result(), "handoff", "index.bin")
+    bound = job.with_options(volumes={
+        "/input/data": storage.volume(early, mode="stage", lifetime="cache"),
+        "/input/index": storage.volume(last, mode="stage", lifetime="cache"),
+    })
+    result = bound.remote()
+```
+
+Each batch is a nonempty mapping. Values can also be handoff records
+with `uri` and `sha256` (in `sha256:<64 hex digits>` form), plus optional
+`version` and `profile`. Supply verified files from GCS, S3, R2, B2 or
+HTTPS. Names are labels. Only the digest determines the cache filename.
+Submit additional batches to the same worker as more files become ready.
+They run in order, independently of other VMs. No job or receipt is created.
+
+The returned Future yields `None` on success and raises on transfer failure.
+You can inspect it later. Dispatch can start immediately. A lease, expiry
+or scope exit cancels unfinished work (`CancelledError`), leaving completed
+files available on that VM. Pre-staging does not reserve a worker or extend
+its idle deadline. A busy, expired or unknown ID raises `WorkerLost`.
+Always supply the normal job inputs so a replacement VM can fetch them.
+
+The VM needs storage access through its own identity or anonymous reads.
+Only referenced storage profiles are sent. The helper runs on the host
+using Python 3.10+ (`python3` for Docker or the configured native Python).
+For local SSD requests warm-up prepares the scratch mount. Otherwise the
+cache uses the boot disk. Budget space for both cached and per-call copies.
+With runplz 5.28+ on the consumer, direct `ref.materialize(path)` calls
+also check the pre-staged cache for SHA-256-pinned files. The copy is
+verified before publication. Missing or corrupt entries fall back to the
+storage provider.
 
 ## Choose retention by destination
 

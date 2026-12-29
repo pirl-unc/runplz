@@ -109,6 +109,7 @@ __all__ = [
     "RSYNC_TRANSPORT_EXITS",
     "ssh_capture",
     "ssh_cmd_opts",
+    "worker_cache_dir",
     "run_local",
     "parse_probe_sections",
     "parse_kv_block",
@@ -1801,6 +1802,11 @@ def _render_nvme_scratch_setup_script() -> str:
             'printf "%s\\n" "$FALLBACK_DIR"',
         ]
     )
+
+
+def worker_cache_dir(worker_id, scratch_host_dir):
+    """Host cache shared by pre-staging and later calls on this worker."""
+    return f"{scratch_host_dir or '/var/tmp'}/runplz-{worker_id}/cache"
 
 
 def prepare_local_nvme_scratch(
@@ -4157,11 +4163,16 @@ def dispatch_to_target(
             )
         if lease:
             root = f"{scratch_host_dir or '/var/tmp'}/runplz-{lease['id']}"
-            if any(v.lifetime == "cache" for v in staged_volumes):
-                bind_mounts.append(f"{root}/cache:/runplz-cache:rw")
-                function = function.with_options(
-                    env={**function.env, "RUNPLZ_INPUT_CACHE": "/runplz-cache"}
-                )
+            prestaged = lease.get("prestage_cache")
+            if prestaged or any(v.lifetime == "cache" for v in staged_volumes):
+                cache = prestaged or worker_cache_dir(lease["id"], scratch_host_dir)
+                if mode == "docker":
+                    bind_mounts.append(f"{cache}:/runplz-cache:rw")
+                    cache = "/runplz-cache"
+                env = {**function.env, "RUNPLZ_INPUT_CACHE": cache}
+                if prestaged:
+                    env["RUNPLZ_PRESTAGE_CACHE"] = cache
+                function = function.with_options(env=env)
             if lease["shared"] or scratch_host_dir:
                 directory = "shared" if lease["shared"] else remote_run.run_id
                 scratch_host_dir = f"{root}/{directory}"

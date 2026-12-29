@@ -7,7 +7,7 @@ import contextvars
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
 from runplz.backends import registry
@@ -109,6 +109,13 @@ class _Worker:
         self.timer = None
         self.busy = True
         self.receipts = []
+        self.cache_dir = None
+        self.cache_python = "python3"
+        # A queue per VM keeps batches ordered without letting one slow VM
+        # occupy another worker's transfer slot. Threads start on first use.
+        self.transfers = ThreadPoolExecutor(max_workers=1)
+        self.prestaged = False
+        self.prefetch_cancel = threading.Event()
 
     def remaining(self):
         return self.lifetime - (time.monotonic() - self.started)
@@ -175,6 +182,37 @@ class WorkerPool:
             future.add_done_callback(self._warmed)
             return future
 
+    def prestage(self, worker_id, bindings):
+        """Fetch verified files during an idle period. Return a Future yielding None.
+
+        Pass the ID returned by warm() and a mapping of names to SHA-256-pinned
+        StorageRefs or handoff records (uri, sha256, optional version/profile).
+        Names are labels, never paths on the worker. Submit additional batches as
+        inputs become ready. Leasing or retiring the worker cancels unfinished
+        batches without waiting for them. Already verified entries remain usable.
+        """
+        from runplz.backends import prestage
+
+        request = prestage.prepare(bindings)
+        with self._lock:
+            if self._closed or self.app.worker_pool is not self:
+                raise ValueError("Pre-stage inside the active worker scope")
+            worker = next((w for w in self._workers if w.id == worker_id), None)
+            if not worker or worker.busy or not worker.cache_dir or self._expired(worker):
+                raise WorkerLost("Pre-staging requires an idle warmed worker in this pool")
+            worker.prestaged = True
+            return worker.transfers.submit(self._prestage, worker, request, worker.prefetch_cancel)
+
+    @staticmethod
+    def _prestage(worker, request, cancel):
+        from runplz.backends import prestage
+
+        if cancel.is_set():
+            raise CancelledError()
+        prestage.transfer(worker.connection, worker.cache_python, worker.cache_dir, request, cancel)
+        if cancel.is_set():
+            raise CancelledError()
+
     def _warmed(self, future):
         with self._lock:
             self._warming.discard(future)
@@ -192,12 +230,16 @@ class WorkerPool:
             self._closed = True
             self._closing.set()
             self._lock.notify_all()
-            idle = [w for w in self._workers if not w.busy]
+            workers = list(self._workers)
+            for worker in workers:
+                worker.prefetch_cancel.set()
         try:
-            for worker in idle:
+            for worker in workers:
                 self._expire(worker)
         finally:
             self._executor.shutdown(wait=True, cancel_futures=True)
+            for worker in workers:
+                worker.transfers.shutdown(wait=True, cancel_futures=True)
             self.app.worker_pool = None
 
     def _expired(self, worker):
@@ -205,6 +247,8 @@ class WorkerPool:
         return worker.remaining() <= 0 or now - worker.idle_since >= self.policy.idle_seconds
 
     def _retire(self, worker, *, preserve=False, current=False):
+        worker.prefetch_cancel.set()
+        worker.transfers.shutdown(wait=False, cancel_futures=True)
         try:
             if worker.release:
                 # Only the current call owns synchronous teardown events. An
@@ -226,6 +270,7 @@ class WorkerPool:
             if not self._closed and not self._expired(worker):
                 return
             worker.busy = True
+            worker.prefetch_cancel.set()
             worker.timer.cancel()
         self._retire(worker)
 
@@ -246,6 +291,7 @@ class WorkerPool:
                 if eligible or idle and len(self._workers) >= self.policy.max_concurrency:
                     worker = (eligible or idle)[0]
                     worker.busy = True
+                    worker.prefetch_cancel.set()
                     assert worker.timer
                     worker.timer.cancel()
                     return worker
@@ -265,6 +311,7 @@ class WorkerPool:
             remaining = worker.remaining()
             if not self._closed and remaining > 0 and not (after_call and self.policy.single_use):
                 worker.busy = False
+                worker.prefetch_cancel = threading.Event()
                 worker.idle_since = time.monotonic()
                 worker.timer = threading.Timer(
                     min(remaining, self.policy.idle_seconds), self._expire, (worker,)

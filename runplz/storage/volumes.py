@@ -25,6 +25,7 @@ __all__ = [
     "stage_volumes_for_run",
     "publish_volumes_after_run",
     "stage_into_container_paths",
+    "cache_input",
 ]
 
 import shutil
@@ -509,6 +510,27 @@ def publish_volumes_after_run(
     return published
 
 
+def cache_input(source: StorageRef, cache_dir: Path, *, staging_dir=None) -> tuple[Path, bool]:
+    """Verify or atomically fill one worker cache entry. Return path and hit status."""
+    from runplz.storage.types import compute_sha256_file, verify_digest_value
+
+    digest = source.digest
+    if not source.sha256_pinned:
+        raise ValueError("Worker caching requires a SHA-256-pinned file")
+    assert digest is not None
+    cached = cache_dir / digest.removeprefix("sha256:")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if cached.is_file() and not cached.is_symlink() and compute_sha256_file(cached) == digest:
+        return cached, True
+    with tempfile.TemporaryDirectory(dir=staging_dir or cache_dir) as tmp:
+        staged = Path(tmp) / "data"
+        result = source.materialize(staged)
+        observed = result.verified_digest or compute_sha256_file(staged)
+        verify_digest_value(digest, observed, label="worker input")
+        staged.replace(cached)
+    return cached, False
+
+
 def stage_into_container_paths(
     resolved: list[ResolvedVolume], *, cache_dir=None, counts=None
 ) -> list[tuple[ResolvedVolume, Path]]:
@@ -525,26 +547,9 @@ def stage_into_container_paths(
                 cache_dir
                 and rv.lifetime == "cache"
                 and rv.access == "ro"
-                and rv.source.kind == "file"
-                and (rv.source.digest or "").startswith("sha256:")
+                and rv.source.sha256_pinned
             ):
-                from runplz.storage.types import compute_sha256_file, verify_digest_value
-
-                digest = str(rv.source.digest)
-                cached = Path(cache_dir) / digest.split(":", 1)[1]
-                cached.parent.mkdir(parents=True, exist_ok=True)
-                hit = (
-                    cached.is_file()
-                    and not cached.is_symlink()
-                    and compute_sha256_file(cached) == digest
-                )
-                if not hit:
-                    with tempfile.TemporaryDirectory(dir=cached.parent) as tmp:
-                        staged = Path(tmp) / "data"
-                        result = rv.source.materialize(staged)
-                        observed = result.verified_digest or compute_sha256_file(staged)
-                        verify_digest_value(digest, observed, label=rv.target)
-                        staged.replace(cached)
+                cached, hit = cache_input(rv.source, Path(cache_dir))
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(cached, target_path)
                 if counts is not None:
