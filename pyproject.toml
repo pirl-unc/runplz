@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "runplz"
 dynamic = ["version"]
-description = "Tiny Modal-shaped job harness — one declaration, multiple backends (local Docker / Brev / Modal)"
+description = "Run Python jobs locally, on remote machines, on clusters or in the cloud with one API"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

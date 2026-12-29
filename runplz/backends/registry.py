@@ -15,9 +15,8 @@ than answering with an empty list. The CLI builds its flags, its fan-out set
 and its validation from those declarations, so `_collect_backend_jobs`'s
 per-provider if-chain is gone too.
 
-Backends are imported lazily by name, so a missing optional dependency
-(`modal`) only surfaces when that backend is actually used, and importing
-`runplz` never drags in every cloud driver.
+Backends are imported lazily by name so importing `runplz` does not load
+every cloud driver.
 """
 
 import importlib
