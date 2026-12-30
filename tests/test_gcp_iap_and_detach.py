@@ -615,7 +615,7 @@ def test_detached_gcp_kill_deletes_instance_and_is_idempotent(tmp_path, capsys):
     with mock.patch.object(
         gcp.subprocess,
         "run",
-        return_value=mock.Mock(returncode=1, stdout="", stderr="was not found"),
+        return_value=mock.Mock(returncode=1, stdout="", stderr="runplz-box-1 was not found"),
     ):
         rc2 = runs.kill(outputs_dir=tmp_path, host_override=None, run_id_override=None)
     assert rc2 == 0
@@ -709,10 +709,10 @@ def test_unsupported_limits_fail_before_provision(tmp_path, policy):
 
 def test_detached_ownership_required_before_dispatch(tmp_path):
     app, fn = _app(tmp_path, detach=True)
-    with mock.patch.object(gcp, "run_cli", side_effect=[None, {"id": 1}]) as cmd:
+    with mock.patch.object(gcp, "run_cli", side_effect=[None, {"id": 1}, {"id": 1}]) as cmd:
         with pytest.raises(provisioning.CloudCliError, match="ownership"):
             gcp.run(app, fn, [], {})
-    assert cmd.call_count == 2
+    assert [c.args[0][3] for c in cmd.call_args_list] == ["create", "describe", "describe"]
     assert "--max-run-duration=604800s" in cmd.call_args_list[0].args[0]
 
 
@@ -1105,7 +1105,7 @@ def test_cleanup_does_not_target_an_unverified_vm(tmp_path, state):
         mock.patch.object(gcp.uuid, "uuid4", return_value=mock.Mock(hex="token")),
         mock.patch.object(gcp, "run_on_provisioned_vm", side_effect=lifecycle),
         mock.patch.object(gcp, "run_cli", side_effect=fake),
-        mock.patch.object(gcp, "instance_state", side_effect=[state]),
+        mock.patch.object(gcp, "instance_state", side_effect=[state, state]),
         mock.patch.object(gcp, "apply_on_finish") as cleanup,
     ):
         gcp.run(app, fn, [], {})

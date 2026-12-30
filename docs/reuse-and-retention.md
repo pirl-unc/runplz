@@ -140,6 +140,21 @@ worker health and can replace an expired worker. Scope exit cancels queued
 warm requests and waits for active setup and cleanup. Provider and SSH
 operations already in flight may take time to return.
 
+During GCE warm-up, each ownership or insert-status lookup gets up to two
+10-second attempts with a one-second pause for transient failures. The
+Flex-start queue keeps its configured validity window. SSH registration
+and readiness share up to 180 seconds per VM, subject to a shorter
+`ssh_ready_wait_seconds` or remaining worker lifetime. Image pulls and
+provider cleanup can take additional time.
+
+If a boot fails before dispatch, runplz checks the live VM identity again
+before cleanup. It can replace a failed boot once, only after confirming
+deletion. Each replacement gets its own name, launch label and numeric ID.
+If an ownership lookup fails, runplz checks the original launch again for
+cleanup only. An unresolved identity leaves the VM untouched and prints
+a billing warning. Check the named instance in the indicated project and
+zone if you see that warning.
+
 ### Pre-stage verified inputs while waiting for other producers
 
 As each publication finishes, queue its verified files on the idle GCE

@@ -1400,3 +1400,43 @@ against independent cost and time calculations. The guide example gives
 210–400 seconds for 86 shards. A 501-shard offline plan gave the same
 totals and date after a JSON round trip of the rate card. No provider
 jobs were submitted.
+
+## #477 Prewarm ownership verification leaks a GCE worker
+
+Owner is Codex. Goal is to prevent a failed boot from stranding its replacement
+or blocking the next warm request. Depends on the existing launch labels,
+numeric ID, confirmed deletion and worker pool lease. No downstream changes.
+
+- [x] Trace the reported insert and delete operations and the release callback.
+  The replacement started four seconds after deletion and had a new ID.
+  Both inserts were Flex-start and had the launch label.
+- [x] Reproduce with an offline provider and real identity checks for both
+  Flex-start and ordinary creates. Exercise a full warm lease and retirement.
+- [x] Recheck identity before dead-boot cleanup (#478). Only replace after verified
+  deletion. Start the replacement with fresh identity, preserving all pins
+  within one launch and keeping receipt metadata in sync.
+- [x] Reconcile uncertain creates and failed ownership reads before teardown
+  across GCE modes. Require exact name, launch labels and numeric identity.
+  Fail closed on ambiguity, preserve explicit cleanup policies and avoid
+  job replay or a second create on lost responses.
+- [x] Shorten stalled prewarm ownership and SSH waits (#479). Preserve explicit
+  shorter waits, Flex-start queue semantics and ordinary job budgets.
+  Test with a fake clock, timeouts, cancellation and foreign identities.
+- [x] Document behavior, bump the patch version and run format, lint, tests
+  and downstream compatibility checks. Review the diff and record evidence.
+  Track green CI, merge and clean-main PyPI deployment on the PR.
+
+### 5.28.2 review
+
+The original verifier rejected four of four simulated replacements across
+ordinary and Flex-start allocation with and without prewarming. It compared
+the new worker to the deleted worker's numeric ID. The same stale ID blocked
+Flex-start cleanup. A failed confirmation could also cause two delete calls.
+
+The regression tests now use distinct provider IDs and exercise the real
+verifier. They cover lost and incomplete responses, foreign identities,
+SSH stalls, scope exit and deletion that cannot be confirmed. Format and
+lint passed. The full suite passed with 3,095 tests, 6 skips and 95.87%
+coverage. Two downstream prewarm controller tests passed using the checkout.
+Only existing provider operation and audit records were read. The tests
+created no cloud resources. Release evidence will be recorded on the PR.
