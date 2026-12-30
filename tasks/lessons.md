@@ -214,3 +214,12 @@ successful create. Recheck the ID before cleanup and use it for every
 stop or delete attempt. If ownership is uncertain, warn about billing and
 leave the instance alone. [The lifecycle tests](../tests/test_brev_backend.py)
 cover conflicts and replacement during boot or cleanup.
+
+### 2026-12-30 · Bootstrap · dynamically registered workers lack .local
+
+The driver can wrap a function without changing its defining module. A
+fresh worker imports the original function by name. Resolve a callable
+`.local` or the function itself before invoking it, so a user exception
+cannot cause a second invocation. The [bootstrap regression](../tests/test_bootstrap.py)
+loads an undecorated worker in a separate Python process for
+[#485](https://github.com/pirl-unc/runplz/issues/485).

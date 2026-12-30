@@ -3,13 +3,18 @@ a container: set RUNPLZ_* env vars, then invoke runplz._bootstrap.main().
 """
 
 import json
+import os
+import runpy
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
-from runplz import _bootstrap
+from runplz import App, Image, _bootstrap
+from runplz.storage.runtime import build_bootstrap_env, read_rpc_result
 
 
 def _user_job(tmp_path: Path) -> Path:
@@ -51,6 +56,64 @@ def test_bootstrap_loads_and_runs_user_function(tmp_path, capsys):
         _bootstrap.main()
     # Function returned 42, bootstrap emits a sentinel.
     assert "[runplz] result: 42" in capsys.readouterr().out
+
+
+def test_bootstrap_runs_function_registered_only_in_driver(tmp_path):
+    """The worker imports a plain module without the driver's App (#485)."""
+    script = tmp_path / "workers.py"
+    script.write_text("def scale(x, *, factor):\n    return {'value': x * factor}\n")
+    worker = runpy.run_path(str(script))["scale"]
+    app = App("driver")
+    registered = app.function(image=Image.from_registry("python:3.12-slim"))(worker)
+    out = tmp_path / "out"
+    env = build_bootstrap_env(
+        script_path=registered.module_file,
+        function_name=registered.name,
+        args=[7],
+        kwargs={"factor": 6},
+        out_path=str(out),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "runplz._bootstrap"],
+        cwd=tmp_path,
+        env={
+            **env,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert read_rpc_result(out) == (True, {"value": 42})
+
+
+def test_bootstrap_does_not_retry_when_local_raises(tmp_path):
+    script = tmp_path / "job.py"
+    script.write_text(
+        textwrap.dedent("""
+        def worker():
+            raise AssertionError("unexpected second invocation")
+
+        def local():
+            raise AttributeError("worker failure")
+
+        worker.local = local
+        """)
+    )
+    env = {**_env_for(script, "worker"), "RUNPLZ_OUT": str(tmp_path / "out")}
+    with mock.patch.dict(os.environ, env), pytest.raises(AttributeError, match="worker failure"):
+        _bootstrap.main()
+
+
+def test_bootstrap_rejects_non_callable_target(tmp_path):
+    script = tmp_path / "job.py"
+    script.write_text("worker = 42\n")
+    env = {**_env_for(script, "worker"), "RUNPLZ_OUT": str(tmp_path / "out")}
+    with mock.patch.dict(os.environ, env), pytest.raises(TypeError, match="worker.*not callable"):
+        _bootstrap.main()
 
 
 def test_bootstrap_missing_script_raises(tmp_path):

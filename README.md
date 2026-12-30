@@ -103,6 +103,12 @@ Ways to invoke a decorated function:
 - `fn.local(*args, **kwargs)` — run in-process with no container or remote dispatch (great for `pytest`).
 - `fn.with_options(...)` — return a non-mutating clone with overridden resources, retries, or `backend_config`.
 
+You can also register a plain function from a separate module in your driver
+with `work = app.function(image=image)(workers.summarize)`. Call
+`work.remote(...)` as usual. Define `summarize` at module level in `workers.py`
+so the worker can load it by name. With runplz 5.29.2 or later **on the worker**,
+`workers.py` can omit the runplz import and App setup.
+
 For attached Docker jobs on GCP, AWS or Brev VMs, use
 `with app.reuse_workers(max_concurrency=2, calls_per_worker=8):`
 around a map to run up to 16 concurrent shards on two VMs.
