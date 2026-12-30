@@ -13,16 +13,20 @@ reviews belong on their PRs; durable operational rules live in
 - Direct callers skipping a build need the ID returned by `prepare_fanout`.
   The App and CLI manage this automatically. No downstream callers of the
   low-level flag were found in the four checked repositories.
-- The interleaved shell test passed for both build forms, fanout reuse and
-  missing or malformed IDs. Next verify direct and detached launches and CI.
+- The [shell regression](../tests/test_ssh_backend.py) passed for both build
+  forms, fanout reuse and missing or malformed IDs. Direct and detached
+  checks passed. Track CI and release evidence on
+  [PR #486](https://github.com/pirl-unc/runplz/pull/486).
 
 ### #484 — Avoid Brev cleanup by name after an ambiguous create
 
 - Codex owns the Brev fix. Require a successful create and unique provider
   ID for new boxes. Check it after startup and before cleanup. Preserve
   explicit selection of existing instances.
-- Offline tests passed for collisions, ID changes and cleanup retries.
-  Next run the complete release checks with #482 and verify PyPI.
+- [Offline tests](../tests/test_brev_backend.py) passed for collisions, ID
+  changes and cleanup retries. Format, lint and two downstream storage
+  checks passed. Track full verification and PyPI publication with #482
+  on [PR #486](https://github.com/pirl-unc/runplz/pull/486).
 
 ### #480 — Support intra-VM multi-shard packing on GCP, AWS and Brev VM pools
 
