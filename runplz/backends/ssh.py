@@ -86,7 +86,7 @@ def prepare_fanout(app, function, *, host: str, outputs_dir: str = "out", **_) -
     )
     ensure_docker(target, ssh_opts=ssh_opts)
     build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
-    return {"skip_image_build": True}
+    return {"skip_image_build": True, "image_build_run_id": remote_run.run_id}
 
 
 def run(
@@ -98,6 +98,7 @@ def run(
     host: str,
     outputs_dir: str = "out",
     skip_image_build: bool = False,
+    image_build_run_id: Optional[str] = None,
 ):
     cfg = resolve_backend_config(app, "ssh", function)
     target, port = _build_ssh_target(host, user=cfg.user, port=cfg.port)
@@ -123,6 +124,7 @@ def run(
             inactivity_action=cfg.inactivity_action,
             ssh_opts=ssh_opts,
             skip_image_build=skip_image_build,
+            image_build_run_id=image_build_run_id,
         )
 
 

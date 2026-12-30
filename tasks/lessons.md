@@ -199,3 +199,18 @@ for both commands. Share that build only within the same map on the same VM.
 The [interleaved command regression](../tests/test_worker_reuse.py) covers
 the packed path. [#482](https://github.com/pirl-unc/runplz/issues/482) tracks
 the separate SSH case.
+
+### 2026-12-30 · SSH · overlapping Docker builds change the shared tag
+
+On persistent hosts, save Docker's immutable image ID in the build's run
+directory and give every shard that build's run ID. This avoids accumulating
+tags on a user-managed host. [The shell regression](../tests/test_ssh_backend.py)
+delays launches until another build has replaced the shared tag.
+
+### 2026-12-30 · Brev · a name conflict after a lost reply is ambiguous
+
+An existing name can belong to another launcher. Only pin the ID after a
+successful create. Recheck the ID before cleanup and use it for every
+stop or delete attempt. If ownership is uncertain, warn about billing and
+leave the instance alone. [The lifecycle tests](../tests/test_brev_backend.py)
+cover conflicts and replacement during boot or cleanup.

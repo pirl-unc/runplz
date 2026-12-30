@@ -140,9 +140,10 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
     # to "delete" so we don't leak a billed stopped box — nothing will
     # ever reuse this name. If the user has explicitly asked for "leave"
     # they're probably debugging; respect that.
+    ephemeral = instance is None
     if reused:
         instance = worker.meta["name"]
-    elif instance is None:
+    elif ephemeral:
         instance = _make_ephemeral_name(app.name, function.name)
         overrides = {"auto_create_instances": True}
         if cfg.on_finish == "stop":
@@ -158,7 +159,7 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
     # lifecycle so its teardown doesn't run — we haven't touched any
     # billable state yet.
     existed = reused or _instance_exists(instance)
-    if worker is not None and not reused and existed:
+    if ephemeral and not reused and existed:
         raise RuntimeError(f"Refusing to adopt existing Brev instance {instance!r}")
     if not existed and not cfg.auto_create_instances:
         raise RuntimeError(
@@ -182,7 +183,10 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
         _refresh_ssh()
         _check_terminal_state(instance)
 
+    created_id = None
+
     def provision():
+        nonlocal created_id
         if reused and worker is not None:
             monitor.event(
                 allocation="reused",
@@ -192,17 +196,19 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
             )
             return worker.connection
         if not existed:
-            if worker is None:
-                _create_instance(instance, cfg=cfg, image=function.image, function=placement)
-            else:
-                # A second launcher can claim a name between ls and create.
-                # Pin the identity returned by the successful create check.
-                snapshot = _create_instance(
-                    instance, cfg=cfg, image=function.image, function=placement, require_new=True
-                )
-                if not snapshot or not snapshot.get("id"):
-                    raise RuntimeError(f"Cannot confirm Brev worker identity for {instance!r}")
-                worker.meta = {"name": instance, "id": snapshot["id"]}
+            # A second launcher can claim a name between ls and create.
+            # Only a successful create and a unique provider ID authorize cleanup.
+            snapshot = _create_instance(instance, cfg=cfg, image=function.image, function=placement)
+            identity = snapshot.get("id") if snapshot else None
+            if (
+                not isinstance(identity, str)
+                or identity == "self"
+                or not re.fullmatch(r"\w[\w.-]*", identity)
+            ):
+                raise RuntimeError(f"Cannot confirm Brev instance identity for {instance!r}")
+            created_id = identity
+            if worker is not None:
+                worker.meta = {"name": instance, "id": created_id}
                 worker.allocated_at = time.time()
                 worker.release = release
                 worker.connection = (instance, None)
@@ -216,21 +222,28 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
         # target and there is no port to pin.
         return (instance, None)
 
+    def verify_worker(target, ssh_opts):
+        # The SSH alias may have changed while the new VM was booting.
+        if created_id is not None:
+            current = _instance_snapshot(target)
+            if current is None or current.get("id") != created_id:
+                raise RuntimeError(f"Brev instance identity changed for {target!r}")
+
     def release(preserve=False):
         assert worker is not None
         finish = dataclasses.replace(cfg, on_finish="stop") if preserve else cfg
         return _apply_on_finish(instance=instance, cfg=finish, expected_id=worker.meta["id"])
 
     def teardown():
-        if worker is None:
-            _apply_on_finish(instance=instance, cfg=cfg)
-        elif worker.connection is None:
+        if not existed and created_id is None:
             monitor.event(allocation="uncertain", teardown="unknown")
             print(
                 f"+ WARNING: could not confirm ownership of {instance!r}. "
                 "Check `brev ls` and billing before retrying. No cleanup by name.",
                 flush=True,
             )
+        elif worker is None:
+            _apply_on_finish(instance=instance, cfg=cfg, expected_id=created_id)
 
     # `brev create` has its own wait-for-ready loop, but on some providers
     # (8-GPU boxes, slow pull of large container images) it returns before
@@ -254,6 +267,7 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
         inactivity_action=cfg.inactivity_action,
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
         refresh_callback=_poll_refresh_and_check,
+        verify_worker=verify_worker,
     )
 
 
@@ -424,10 +438,10 @@ def _instance_snapshot(name: str) -> Optional[dict]:
             f"`brev ls --json` failed while checking {name!r}. "
             f"stderr: {(r.stderr or '').strip()[:500]}"
         )
-    for row in _parse_brev_ls_rows(r.stdout):
-        if row.get("name") == name:
-            return row
-    return None
+    matches = [row for row in _parse_brev_ls_rows(r.stdout) if row.get("name") == name]
+    if len(matches) > 1:
+        raise RuntimeError(f"Multiple Brev instances named {name!r}. Cannot confirm identity.")
+    return matches[0] if matches else None
 
 
 def _verify_post_action_state(
@@ -565,7 +579,7 @@ def _start_instance_if_stopped(name: str) -> None:
     _verify_post_action_state("start", name)
 
 
-def _create_instance(name: str, *, cfg=None, image=None, function=None, require_new=False):
+def _create_instance(name: str, *, cfg=None, image=None, function=None) -> Optional[dict]:
     """Provision a Brev instance.
 
     Picks the instance type in this order:
@@ -574,7 +588,7 @@ def _create_instance(name: str, *, cfg=None, image=None, function=None, require_
        constraints, with the 5% cost-tolerance + availability tiebreaker
        applied via `runplz.selector.pick_machine`.
 
-    With require_new, refuse name conflicts and return the verified create snapshot.
+    Refuse name conflicts and return the verified create snapshot when available.
     """
     # Build the list of candidate types to pass to `brev create`. Brev's
     # CLI natively supports repeated `--type` flags for multi-provider
@@ -621,28 +635,16 @@ def _create_instance(name: str, *, cfg=None, image=None, function=None, require_
     r = _brev_capture(cmd, timeout=600, label=f"brev create {name}")
     if r.returncode == 0:
         snapshot = _verify_post_action_state("create", name)
-        return snapshot if require_new and isinstance(snapshot, dict) else None
+        return snapshot if isinstance(snapshot, dict) else None
 
     err_str = ((r.stderr or "") + (r.stdout or "")).strip()
-    # Idempotency guard: if we retried and Brev says "already exists", the
-    # first attempt succeeded under the hood (HTTP 500 *after* create was
-    # registered, which happens). Verify the instance is really there and
-    # proceed instead of failing.
+    # A lost response followed by a conflict is indistinguishable from
+    # another launcher claiming this name. Listing the name proves neither.
     if _looks_already_exists(err_str):
-        if require_new:
-            raise RuntimeError(f"Cannot establish ownership of existing Brev VM {name!r}")
-        print(
-            f"+ `brev create {name}` reports already exists; verifying via "
-            f"`brev ls` (idempotent-retry path)",
-            flush=True,
+        raise RuntimeError(
+            f"`brev create {name}` reported a conflict. Cannot establish ownership "
+            f"of existing Brev VM {name!r}. {err_str[:500]}"
         )
-        try:
-            if _instance_exists(name):
-                print(f"+ {name!r} confirmed created — treating as success", flush=True)
-                _verify_post_action_state("create", name)
-                return
-        except RuntimeError:
-            pass  # fall through to the hard error below
 
     # Non-retriable org/config gaps (missing OCI cred, provider not enabled,
     # quota exceeded, auth expired) get a reframed error pointing the user
@@ -692,9 +694,7 @@ _BREV_TRANSIENT_PATTERNS = (
     "external nodes: skipping (list failed):",
 )
 
-# Error signatures meaning "Brev already created this instance but we lost
-# the response" — the retry attempt then races into `name already exists`.
-# Caller treats this as success after verifying the instance actually exists.
+# A name conflict cannot establish ownership, even after a transient failure.
 _BREV_ALREADY_EXISTS_PATTERNS = (
     "already exists",
     "name is taken",
@@ -826,6 +826,13 @@ def _brev_capture(
     """
     label = label or " ".join(str(c) for c in cmd[:3])
     policy = dataclasses.replace(BREV_RETRY_POLICY, waits=retry_waits)
+    if cmd[:2] == ["brev", "create"]:
+        # A conflict ends this launch even if the same diagnostic contains
+        # a transient error from a previous provider attempt.
+        policy = dataclasses.replace(
+            policy,
+            is_non_retriable=lambda err: _looks_already_exists(err) or _looks_non_retriable(err),
+        )
     return run_with_retries(cmd, label=label, timeout=timeout, policy=policy)
 
 
@@ -886,15 +893,18 @@ def _apply_on_finish(*, instance: str, cfg, expected_id=None) -> bool:
                 return
             if snapshot.get("id") != expected_id:
                 raise RuntimeError(f"Refusing cleanup of a different Brev VM {instance!r}")
-        print(f"+ on_finish={action}: running `brev {action} {instance}`", flush=True)
+        # Use the pinned ID for every CLI attempt, including retries after
+        # an ambiguous response. Explicitly selected existing boxes keep their name.
+        target = expected_id or instance
+        print(f"+ on_finish={action}: running `brev {action} {target}`", flush=True)
         r = _brev_capture(
-            ["brev", action, instance],
+            ["brev", action, target],
             timeout=120,
-            label=f"brev {action} {instance}",
+            label=f"brev {action} {target}",
         )
         if r.returncode != 0:
             raise CloudCliError(
-                f"`brev {action} {instance}` exited {r.returncode}. "
+                f"`brev {action} {target}` exited {r.returncode}. "
                 f"stderr: {(r.stderr or '').strip()[:500]}"
             )
         confirmed = _verify_post_action_state(action, instance)

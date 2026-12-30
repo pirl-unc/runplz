@@ -869,7 +869,6 @@ def provider(vm, request, monkeypatch, tmp_path):
         vm.brev_id = "original"
 
         def create(name, **kw):
-            assert kw["require_new"]
             vm.creates.append(kw["function"])
             return {"id": vm.brev_id}
 
@@ -1115,11 +1114,13 @@ def test_brev_pool_refuses_changed_identity(vm, tmp_path, monkeypatch):
         monkeypatch.setattr(brev, name, Mock())
     monkeypatch.setattr(brev, "_instance_exists", lambda _: False)
     monkeypatch.setattr(brev, "_create_instance", Mock(return_value={"id": "ours"}))
-    monkeypatch.setattr(brev, "_instance_snapshot", Mock(return_value={"id": "other"}))
+    snapshot = Mock(return_value={"id": "ours"})
+    monkeypatch.setattr(brev, "_instance_snapshot", snapshot)
     action = Mock()
     monkeypatch.setattr(brev, "_brev_capture", action)
     with vm.app.reuse_workers():
         vm.fn.remote()
+        snapshot.return_value = {"id": "other"}
         with pytest.raises(RuntimeError, match="identity changed"):
             vm.fn.remote()
     assert len(vm.calls) == 1
@@ -1148,7 +1149,9 @@ def test_brev_pool_needs_a_confirmed_create(vm, tmp_path, monkeypatch, outcome, 
     snapshot = {"status": "RUNNING"}
     if outcome == "verified":
         snapshot["id"] = "unique"
-    monkeypatch.setattr(brev, "_instance_snapshot", Mock(side_effect=[snapshot, snapshot, None]))
+    monkeypatch.setattr(
+        brev, "_instance_snapshot", Mock(side_effect=[snapshot, snapshot, snapshot, None])
+    )
     with vm.app.reuse_workers():
         if outcome == "verified":
             vm.fn.remote()

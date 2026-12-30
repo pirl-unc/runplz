@@ -271,6 +271,7 @@ def test_delivery_guard_on_actual_shell(tmp_path, mode, publication):
     if mode == "native":
         cmd = sc._wrap_remote_command_for_logging("exit 17", rr, post_exit_hook=hook)
     else:
+        (tmp_path / rr.run_root_rel / "image.id").write_text("sha256:" + "a" * 64)
         with mock.patch.object(sc, "launch_detached_and_wait") as launcher:
             sc.run_container_detached(
                 target="box",
@@ -290,7 +291,7 @@ def test_delivery_guard_on_actual_shell(tmp_path, mode, publication):
     shell = """
 gcloud() { echo "$*" >> "$HOME/actions"; }
 timeout() { shift; "$@"; }
-sudo() { if [[ "$2" == wait ]]; then echo 17; fi; }
+sudo() { if [[ "$1" == cat ]]; then cat "$2"; elif [[ "$2" == wait ]]; then echo 17; fi; }
 curl() { exit 98; }
 sleep() { /bin/sleep 0.05; }
 """
