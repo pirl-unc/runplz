@@ -177,6 +177,14 @@ estimates across candidates. Each unknown component makes that range
 time visible. Check `ok` and require a known `total_usd` before comparing
 its upper value with a budget.
 
+With [worker reuse](reuse-and-retention.md#run-multiple-shards-per-vm),
+`fn.plan` uses the active scope or an explicit `reuse=WorkerReuse(...)`.
+Candidates and quota checks describe one VM sized for all slots.
+The summary limits concurrent shards to the pool capacity and charges
+compute per occupied VM in each batch, assuming a cold start each time.
+Transfers are counted for every shard. Allow separately for idle time
+and retries. AWS and Brev pool lifetimes require a live driver.
+
 ## Account for transfers
 
 `plan_transfers(..., worker_region=..., worker_zone=...)` also works

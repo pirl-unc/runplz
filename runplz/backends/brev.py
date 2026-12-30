@@ -100,9 +100,33 @@ def run(
     *,
     instance: Optional[str] = None,
     outputs_dir: str = "out",
+    pool=None,
 ):
-    _require_brev_cli()
-    _skip_onboarding()
+    if pool is None:
+        return _run(app, function, args, kwargs, instance, outputs_dir, function)
+    if instance is not None:
+        raise ValueError("Brev worker pools create their own VMs. Omit instance=.")
+    with pool.call(function, outputs_dir, _healthy) as (worker, lease, placement):
+        return _run(app, function, args, kwargs, None, outputs_dir, placement, worker, lease)
+
+
+def _healthy(meta):
+    snapshot = _instance_snapshot(meta["name"])
+    if snapshot is None:
+        return False
+    if snapshot.get("id") != meta["id"]:
+        raise RuntimeError(f"Brev worker identity changed for {meta['name']}")
+    status = (_snapshot_status(snapshot) or "").strip().lower()
+    if not status:
+        raise RuntimeError(f"Cannot confirm Brev worker state for {meta['name']}")
+    return status not in _BREV_STOPPED_STATES | _BREV_TERMINAL_FAILED_STATES | {"deleted"}
+
+
+def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=None, lease=None):
+    reused = worker is not None and worker.connection is not None
+    if not reused:
+        _require_brev_cli()
+        _skip_onboarding()
 
     from runplz.config import resolve_backend_config
 
@@ -116,7 +140,9 @@ def run(
     # to "delete" so we don't leak a billed stopped box — nothing will
     # ever reuse this name. If the user has explicitly asked for "leave"
     # they're probably debugging; respect that.
-    if instance is None:
+    if reused:
+        instance = worker.meta["name"]
+    elif instance is None:
         instance = _make_ephemeral_name(app.name, function.name)
         overrides = {"auto_create_instances": True}
         if cfg.on_finish == "stop":
@@ -131,7 +157,9 @@ def run(
     # Typo guard (pre-provision): raise BEFORE handing off to the shared
     # lifecycle so its teardown doesn't run — we haven't touched any
     # billable state yet.
-    existed = _instance_exists(instance)
+    existed = reused or _instance_exists(instance)
+    if worker is not None and not reused and existed:
+        raise RuntimeError(f"Refusing to adopt existing Brev instance {instance!r}")
     if not existed and not cfg.auto_create_instances:
         raise RuntimeError(
             f"Brev instance {instance!r} not found. Nothing was created.\n"
@@ -155,9 +183,25 @@ def run(
         _check_terminal_state(instance)
 
     def provision():
+        if reused and worker is not None:
+            monitor.event(
+                allocation="reused",
+                allocated_at=worker.allocated_at,
+                no_worker_created=0,
+                machine=cfg.instance_type,
+            )
+            return worker.connection
         if not existed:
-            _create_instance(instance, cfg=cfg, image=function.image, function=function)
+            _create_instance(instance, cfg=cfg, image=function.image, function=placement)
             monitor.event(allocated=True, machine=cfg.instance_type)
+            if worker is not None:
+                snapshot = _instance_snapshot(instance)
+                if not snapshot or not snapshot.get("id"):
+                    raise RuntimeError(f"Cannot confirm Brev worker identity for {instance!r}")
+                worker.meta = {"name": instance, "id": snapshot["id"]}
+                worker.allocated_at = time.time()
+                worker.release = release
+                worker.connection = (instance, None)
         else:
             # Existing instance — may have been stopped by a previous run's
             # `on_finish="stop"`. Resume it before SSH.
@@ -167,8 +211,16 @@ def run(
         # target and there is no port to pin.
         return (instance, None)
 
+    def release(preserve=False):
+        assert worker is not None
+        finish = dataclasses.replace(cfg, on_finish="stop") if preserve else cfg
+        released = _apply_on_finish(instance=instance, cfg=finish, expected_id=worker.meta["id"])
+        for path in worker.receipts:
+            monitor.observe(path, teardown="released" if released else "failed")
+
     def teardown():
-        _apply_on_finish(instance=instance, cfg=cfg)
+        if worker is None or worker.connection is None:
+            _apply_on_finish(instance=instance, cfg=cfg)
 
     # `brev create` has its own wait-for-ready loop, but on some providers
     # (8-GPU boxes, slow pull of large container images) it returns before
@@ -181,6 +233,8 @@ def run(
         kwargs=kwargs,
         backend="brev",
         label=instance,
+        manifest_extra={"worker": lease} if lease else None,
+        worker=worker,
         provision=provision,
         teardown=teardown,
         outputs_dir=outputs_dir,
@@ -372,7 +426,7 @@ def _verify_post_action_state(
     *,
     timeout_s: int = 20,
     poll_interval_s: int = 5,
-) -> None:
+) -> bool:
     deadline = time.monotonic() + timeout_s
     last_snapshot: Optional[dict] = None
     while True:
@@ -384,29 +438,29 @@ def _verify_post_action_state(
                 f"{type(exc).__name__}: {exc}",
                 flush=True,
             )
-            return
+            return False
         status = (_snapshot_status(last_snapshot) or "").strip().lower()
         if action == "create" and last_snapshot is not None:
             print(
                 f"+ verified create: {_format_instance_snapshot(last_snapshot)}",
                 flush=True,
             )
-            return
+            return True
         if action == "start" and last_snapshot is not None and status not in _BREV_STOPPED_STATES:
             print(
                 f"+ verified start: {_format_instance_snapshot(last_snapshot)}",
                 flush=True,
             )
-            return
+            return True
         if action == "stop" and (
             last_snapshot is None or status in _BREV_STOPPED_STATES or status == "deleted"
         ):
             suffix = _format_instance_snapshot(last_snapshot)
             print(f"+ verified stop: {suffix}", flush=True)
-            return
+            return True
         if action == "delete" and last_snapshot is None:
             print(f"+ verified delete: {name!r} no longer listed by `brev ls`", flush=True)
-            return
+            return True
         if time.monotonic() >= deadline:
             break
         time.sleep(poll_interval_s)
@@ -416,6 +470,7 @@ def _verify_post_action_state(
         f"state is still {_format_instance_snapshot(last_snapshot)}",
         flush=True,
     )
+    return False
 
 
 def _instance_status(name: str) -> Optional[str]:
@@ -796,7 +851,7 @@ def _refresh_ssh():
     _brev_sh(["brev", "refresh"], label="brev refresh")
 
 
-def _apply_on_finish(*, instance: str, cfg) -> None:
+def _apply_on_finish(*, instance: str, cfg, expected_id=None) -> bool:
     """Stop / delete / leave the Brev box per `cfg.on_finish`.
 
     Runs under the shared teardown contract (see
@@ -807,7 +862,18 @@ def _apply_on_finish(*, instance: str, cfg) -> None:
     box really reached the state we asked for.
     """
 
+    released = False
+
     def _act(action: str) -> None:
+        nonlocal released
+        if expected_id is not None:
+            snapshot = _instance_snapshot(instance)
+            if snapshot is None:
+                released = True
+                monitor.event(teardown="released")
+                return
+            if snapshot.get("id") != expected_id:
+                raise RuntimeError(f"Refusing cleanup of a different Brev VM {instance!r}")
         print(f"+ on_finish={action}: running `brev {action} {instance}`", flush=True)
         r = _brev_capture(
             ["brev", action, instance],
@@ -819,7 +885,10 @@ def _apply_on_finish(*, instance: str, cfg) -> None:
                 f"`brev {action} {instance}` exited {r.returncode}. "
                 f"stderr: {(r.stderr or '').strip()[:500]}"
             )
-        _verify_post_action_state(action, instance)
+        confirmed = _verify_post_action_state(action, instance)
+        if expected_id is not None and not confirmed:
+            raise CloudCliError(f"Cannot confirm Brev {action} of {instance}")
+        released = True
         monitor.event(teardown="released")
 
     apply_teardown(
@@ -828,6 +897,7 @@ def _apply_on_finish(*, instance: str, cfg) -> None:
         run_action=_act,
         check_hint="brev ls",
     )
+    return released
 
 
 # --- Brev instance-type picker -------------------------------------------

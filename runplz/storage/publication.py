@@ -47,7 +47,7 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Union
+from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, Union
 
 from runplz import telemetry
 from runplz.storage.collection import (
@@ -83,7 +83,10 @@ _VALID_CONFLICTS = ("fail", "overwrite", "skip_verified")
 
 @dataclass(frozen=True)
 class OutputDestination:
-    """Opt-in durable publication target for a named subset of ``RUNPLZ_OUT``."""
+    """Opt-in durable publication target for a named subset of ``RUNPLZ_OUT``.
+
+    Use ``retention="retain"`` (default) or ``"ephemeral"`` for temporary outputs.
+    """
 
     name: str
     target: StorageRef
@@ -91,7 +94,7 @@ class OutputDestination:
     exclude: tuple[str, ...] = ()
     collection_profile: Optional[str] = None
     required: bool = True
-    retention: str = "retain"
+    retention: Literal["retain", "ephemeral"] = "retain"
     conflict_policy: str = "fail"
     isolate_runs: bool = True
     volume_id: Optional[str] = None
@@ -164,7 +167,7 @@ class OutputDestination:
             exclude=tuple(str(p) for p in (data.get("exclude") or ())),
             collection_profile=data.get("collection_profile"),
             required=bool(data.get("required", True)),
-            retention=str(data.get("retention", "retain")),
+            retention=data.get("retention", "retain"),
             retention_profile=data.get("retention_profile"),
             grace_seconds=data.get("grace_seconds"),
             conflict_policy=str(data.get("conflict_policy", "fail")),

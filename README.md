@@ -103,6 +103,11 @@ Ways to invoke a decorated function:
 - `fn.local(*args, **kwargs)` — run in-process with no container or remote dispatch (great for `pytest`).
 - `fn.with_options(...)` — return a non-mutating clone with overridden resources, retries, or `backend_config`.
 
+For attached Docker jobs on GCP, AWS or Brev VMs, use
+`with app.reuse_workers(max_concurrency=2, calls_per_worker=8):`
+around a map to run up to 16 concurrent shards on two VMs.
+See [VM sizing and cleanup](docs/reuse-and-retention.md#run-multiple-shards-per-vm).
+
 ## CLI cheat sheet
 
 ```bash
@@ -197,7 +202,7 @@ Backends shell out to standard vendor CLIs you already authenticate with (`docke
 
 ## Documentation
 
-- [**Worker reuse and intermediate cleanup**](docs/reuse-and-retention.md) covers bounded GCE scopes, pre-staging verified inputs on idle workers, retention classes and exact-version expiry.
+- [**Worker reuse and intermediate cleanup**](docs/reuse-and-retention.md) covers VM pools, pre-staging verified inputs on idle GCE workers, retention classes and exact-version expiry.
 - [**Discover hardware and estimate performance**](docs/planning.md#discover-hardware-and-estimate-performance) covers `runplz hardware`, measurements from real jobs, throughput and candidate-specific cost estimates.
 - [**Request accelerators by capability**](docs/planning.md#request-accelerators-by-capability) covers device memory, runtimes, precision, CUDA compute capability and site-defined Slurm devices.
 - [**Compare independent targets**](docs/planning.md#compare-independent-targets-for-one-function) shows how to schedule one function on different machines and backends with `with_options(...).for_backend(...)`.

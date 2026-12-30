@@ -6,6 +6,24 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### #480 — Support intra-VM multi-shard packing on GCP, AWS and Brev VM pools
+
+- Owner is Codex. Allow bounded concurrent calls on each scoped VM while
+  keeping the existing one-call default and independent shard results.
+- Dependencies include placement planning, the shared SSH dispatcher,
+  provider ownership and cleanup, and the retry and receipt paths.
+- Add zero-argument defaults and `calls_per_worker`. Reserve slots only on
+  ready compatible workers, isolate runs and GPU assignments, and drain
+  failed workers before retirement. Keep provider deadlines explicit.
+- Verify cold starts, capacity limits, output and retry isolation, warm-up,
+  failure and cleanup on offline VMs. Check downstream API compatibility,
+  formatting, lint, the full suite and CI before release.
+- Verified the initial base and PyPI version (5.28.2). The shared lease
+  lifecycle and three drivers passed the offline overlap, failure, cleanup
+  and GPU tests. See [the regression suite](../tests/test_worker_reuse.py).
+  Packed builds use a separate tag per submission to address [#482](https://github.com/pirl-unc/runplz/issues/482).
+  Next verify the full suite and CI.
+
 ### 5.28.0 — pre-stage verified inputs on idle workers (#473)
 
 - [x] Accept a mapping of input names to pinned file references or handoff

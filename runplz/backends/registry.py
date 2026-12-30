@@ -80,6 +80,7 @@ BACKENDS = {
         BackendSpec(
             name="brev",
             stages_with_rsync=True,
+            supports_reuse=True,
             module="runplz.backends.brev",
             listing=ListingSpec(),
             # instance=None is meaningful: ephemeral mode, where runplz
@@ -161,6 +162,7 @@ BACKENDS = {
         BackendSpec(
             name="aws",
             stages_with_rsync=True,
+            supports_reuse=True,
             module="runplz.backends.aws",
             required_config_attr="aws_config",
             listing=ListingSpec(

@@ -608,15 +608,6 @@ def run(
             detach=detach,
             worker_lifetime_seconds=worker_lifetime_seconds,
         )
-    plan = function.plan(
-        "gcp", reuse=pool.policy, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
-    )
-    if not plan["ok"]:
-        raise ValueError(plan["worker"].get("error") or plan["blocked_reasons"])
-    cfg = resolve_backend_config(app, "gcp", function)
-    first = plan["candidates"][0]
-    lifetime = plan["worker"]["lifetime"]["worker_lifetime_seconds"]
-    key = (cfg, plan["worker"]["placement"], first["boot_gb"], first["local_ssd_gb"], lifetime)
 
     def healthy(meta):
         state = instance_state(meta)
@@ -626,8 +617,14 @@ def run(
             raise WorkerLost("Worker state is uncertain. Check the VM before replacing it.")
         return state == "RUNNING"
 
-    producer = function.name if warm_cancel is None else None
-    with pool.lease(key, producer, healthy, lifetime=lifetime) as worker:
+    with pool.call(
+        function,
+        outputs_dir,
+        healthy,
+        warm=warm_cancel is not None,
+        detach=detach,
+        worker_lifetime_seconds=worker_lifetime_seconds,
+    ) as (worker, lease, placement):
         _run(
             app,
             function,
@@ -635,34 +632,15 @@ def run(
             kwargs,
             outputs_dir=outputs_dir,
             detach=False,
-            worker_lifetime_seconds=lifetime,
+            worker_lifetime_seconds=worker.lifetime,
             worker=worker,
+            lease=lease,
+            placement=placement,
             preserve_at_deadline=pool.policy.preserve_on_error,
-            shared=pool.policy.share_scratch,
             warm_cancel=warm_cancel,
         )
         if warm_cancel is not None:
             return worker.id
-        host_out = app.require_repo_root() / outputs_dir
-        worker.receipts.append(host_out)
-        required = [dest for dest in function_outputs(function) if dest.required]
-        if required:
-            from runplz.storage.publication import read_publication_receipt
-
-            receipt = read_publication_receipt(host_out / ".runplz/publication.json")
-            manifest = json.loads((host_out / ".runplz/run.json").read_text())
-            if (
-                receipt.run_id != manifest["run_id"]
-                or not receipt.delivery_ok
-                or any(receipt.destination(d.name).status != "published" for d in required)
-            ):
-                raise RuntimeError("Required publication unconfirmed.")
-        cache = host_out / ".runplz/cache.json"
-        if cache.is_file():
-            counts = json.loads(cache.read_text())
-            monitor.event(cache_hits=counts["hits"], cache_misses=counts["misses"])
-        if not pool.policy.single_use:
-            monitor.event(teardown="retained")
 
 
 # Speculative warm-up should free its slot promptly on a stalled control plane.
@@ -829,9 +807,11 @@ def _run(
     worker_lifetime_seconds: Optional[int] = None,
     worker=None,
     preserve_at_deadline=False,
-    shared=False,
+    lease=None,
+    placement=None,
     warm_cancel=None,
 ):
+    placement = placement or function
     cfg = resolve_backend_config(app, "gcp", function)
     detached = cfg.detach if detach is None else bool(detach)
     if detached and cfg.native_environment:
@@ -857,7 +837,7 @@ def _run(
             )
     reused = worker is not None and worker.connection is not None
     name = worker.meta["instance"] if reused else make_instance_name(app.name, function.name)
-    attempts = placements(cfg, function)
+    attempts = placements(cfg, placement)
     if reused:
         cfg = replace(cfg, zone=worker.meta["zone"], fallback_zones=())
         attempts = [(worker.meta["machine_type"], worker.meta["accelerator"], cfg.zone)]
@@ -879,7 +859,7 @@ def _run(
 
     creation = "none"
     warm_ssh_deadline = None
-    local_ssd = function_local_nvme_gb(function) is not None
+    local_ssd = function_local_nvme_gb(placement) is not None
     meta = {
         "instance": name,
         "project": cfg.project,
@@ -900,7 +880,6 @@ def _run(
             meta.update(termination_action="STOP", protected_outputs=True)
         if reused:
             meta.update(worker.meta)
-        monitor.event(worker_id=worker.id, worker_reused=int(reused))
     launch_id = uuid.uuid4().hex
     submission = {}
 
@@ -972,7 +951,7 @@ def _run(
                     from runplz.planning import hardware
 
                     choice = placement_policy(
-                        cfg, cand_machine, cand_accel, function_local_nvme_gb(function)
+                        cfg, cand_machine, cand_accel, function_local_nvme_gb(placement)
                     )
                     local_ssd = bool(choice["local_ssd_gb"])
                     if cfg.minimum_driver_major is not None:
@@ -1024,7 +1003,7 @@ def _run(
                         return worker.connection
                     command = build_create_command(
                         cfg,
-                        function,
+                        placement,
                         name=name,
                         machine_type=cand_machine,
                         accelerator=cand_accel,
@@ -1339,7 +1318,7 @@ def _run(
                 verify_worker(target, opts, min(budget(), 60))
             assert worker is not None
             scratch = None
-            if function_local_nvme_gb(function) is not None:
+            if function_local_nvme_gb(placement) is not None:
                 scratch = ssh.prepare_local_nvme_scratch(target, ssh_opts=opts)
             worker.cache_dir = ssh.worker_cache_dir(worker.id, scratch)
             if cfg.native_environment:
@@ -1402,9 +1381,7 @@ def _run(
     )
     manifest_extra = {"detached": detached, "gcp": meta}
     if worker is not None:
-        manifest_extra["worker"] = {"id": worker.id, "shared": shared, "reused": reused}
-        if worker.prestaged:
-            manifest_extra["worker"]["prestage_cache"] = worker.cache_dir
+        manifest_extra["worker"] = lease
 
     run_on_provisioned_vm(
         app=app,
@@ -1430,6 +1407,7 @@ def _run(
         detach=detached,
         post_exit_hook=post_exit_hook,
         manifest_extra=manifest_extra,
+        worker=worker,
         record_launch=record_launch if detached or iap else None,
     )
     if detached:

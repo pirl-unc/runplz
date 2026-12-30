@@ -57,7 +57,7 @@ __all__ = [
 import hashlib
 import importlib
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
 from runplz.storage.errors import (
     StorageConfigError,
@@ -217,12 +217,15 @@ def output(
     profile: Optional[str] = None,
     endpoint_url: Optional[str] = None,
     required: bool = True,
-    retention: str = "retain",
+    retention: Literal["retain", "ephemeral"] = "retain",
     conflict_policy: str = "fail",
     isolate_runs: bool = True,
     volume_id: Optional[str] = None,
 ) -> OutputDestination:
-    """Create a validated, serializable :class:`OutputDestination` from a ref, path, or URI."""
+    """Create a validated, serializable :class:`OutputDestination` from a ref, path, or URI.
+
+    Use ``retention="retain"`` (default) or ``"ephemeral"`` for temporary outputs.
+    """
     resolved_ref = ref(target, profile=profile, endpoint_url=endpoint_url, kind="prefix")
     return OutputDestination(
         name=name,

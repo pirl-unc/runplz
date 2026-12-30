@@ -60,9 +60,10 @@ def vm(tmp_path, monkeypatch):
             state.creates.append(cmd)
             state.status = "RUNNING"
         elif verb == "describe":
-            launch = next(x for x in state.creates[-1] if x.startswith("--labels=")).split(
-                "runplz-launch="
-            )[1]
+            created = next(c for c in state.creates if c[4] == cmd[4])
+            launch = next(x for x in created if x.startswith("--labels=")).split("runplz-launch=")[
+                1
+            ]
             return dict(
                 name=cmd[4],
                 id=str(len(state.creates)),
@@ -793,3 +794,334 @@ def test_eviction_does_not_credit_new_worker_with_old_teardown(vm):
         second = json.loads((pool.outputs[-1] / ".runplz/run.json").read_text())["execution"]
         assert second["teardown"] == "retained" and not second.get("released_at")
         assert monitor.group_status("tests")["known_allocated_gpus"] == 1
+
+
+def test_packing_defaults_and_limits(vm):
+    with vm.app.reuse_workers() as pool:
+        assert pool.policy == WorkerReuse(7200, 300)
+        assert vm.fn.plan()["worker"]["reuse"]["calls_per_worker"] == 1
+        vm.fn.remote()
+        assert "--max-run-duration=7200s" in vm.creates[0]
+    for value in [False, True, 0, -2, 1.5, "auto"]:
+        with pytest.raises(ValueError, match="calls_per_worker"):
+            WorkerReuse(calls_per_worker=value)
+    for options in [dict(single_use=True), dict(share_scratch=True, affinity="require")]:
+        with pytest.raises(ValueError, match="calls_per_worker"):
+            WorkerReuse(calls_per_worker=2, **options)
+
+
+def test_packing_plan_sizes_the_vm_and_counts_waves(vm):
+    job = vm.fn.with_options(
+        gpu=None,
+        min_cpu=1,
+        min_memory=2,
+        volumes={},
+        backend_config={"gcp": {"machine_type": "n2d-standard-224"}},
+    )
+    policy = WorkerReuse(calls_per_worker=200, max_concurrency=2)
+    plan = job.plan(reuse=policy, n_shards=805, max_concurrency=600, duration_seconds=90)
+    assert plan["ok"]
+    assert plan["worker"]["reuse"]["calls_per_worker"] == 200
+    assert plan["candidates"][0]["vcpus"] == 224
+    summary = plan["summary"]
+    assert summary["max_concurrency"] == 400 and summary["batches"] == 3
+    assert summary["wall_seconds"] == [270, 270]
+    assert not job.with_options(min_cpu=2).plan(reuse=policy)["ok"]
+    assert not job.with_options(min_memory=5).plan(reuse=policy)["ok"]
+    assert not job.with_options(min_disk=1).plan(reuse=policy)["ok"]
+    smaller = job.with_options(
+        backend_config={"gcp": {"machine_type": "n2-standard-4", "boot_disk_type": "pd-balanced"}}
+    )
+    plan = smaller.plan(reuse=WorkerReuse(calls_per_worker=2), n_shards=3, duration_seconds=90)
+    cost = plan["candidates"][0]["estimate"]["allocation_usd"]
+    assert plan["summary"]["allocation_usd"] == [v * 2 for v in cost]
+    assert not vm.creates
+
+
+@pytest.fixture(params=["gcp", "aws", "brev"])
+def provider(vm, request, monkeypatch, tmp_path):
+    """Exercise each driver's real plan, allocation and cleanup against offline CLIs."""
+    from runplz import AwsConfig, BrevConfig
+    from runplz.backends import aws, brev
+
+    vm.backend = request.param
+    if vm.backend == "aws":
+        vm.app.aws_config = AwsConfig(region="us-east-1", key_name="test")
+
+        def ec2(cmd, **kw):
+            verb = cmd[2]
+            if verb == "run-instances":
+                vm.creates.append(cmd)
+                return {"Instances": [{"InstanceId": f"i-{len(vm.creates)}"}]}
+            if verb == "describe-instances":
+                return SimpleNamespace(stdout="192.0.2.1")
+            if verb == "terminate-instances":
+                vm.deletes.append(cmd)
+            elif verb == "stop-instances":
+                vm.stops.append(cmd)
+            else:
+                assert verb == "wait"
+
+        monkeypatch.setattr(aws, "run_cli", ec2)
+        monkeypatch.setattr(aws, "resolve_ami", lambda *_: "ami-example")
+    if vm.backend == "brev":
+        vm.app.brev_config = BrevConfig(mode="vm")
+        vm.brev_id = "original"
+
+        def create(name, **kw):
+            vm.creates.append(kw["function"])
+
+        def finish(cmd, **kw):
+            if cmd[1] == "delete":
+                vm.deletes.append(cmd)
+            else:
+                assert cmd[1] == "stop"
+                vm.stops.append(cmd)
+            return SimpleNamespace(returncode=0)
+
+        for name in (
+            "_require_brev_cli",
+            "_skip_onboarding",
+            "_refresh_ssh",
+            "_verify_post_action_state",
+        ):
+            monkeypatch.setattr(brev, name, Mock())
+        monkeypatch.setattr(brev, "_instance_exists", lambda _: False)
+        monkeypatch.setattr(
+            brev, "_instance_snapshot", lambda _: {"id": vm.brev_id, "status": "RUNNING"}
+        )
+        monkeypatch.setattr(brev, "_create_instance", create)
+        monkeypatch.setattr(brev, "_brev_capture", finish)
+    vm.app.bind(vm.backend, group_id="tests", repo_root=tmp_path)
+    vm.fn = vm.fn.with_options(gpu=None, min_cpu=2, volumes={})
+    return vm
+
+
+def test_packed_map_reuses_one_vm_with_isolated_results(provider, monkeypatch):
+    from runplz.storage.runtime import write_rpc_result
+
+    vm = provider
+    pair = threading.Barrier(2, timeout=10)
+    collect = ssh.rsync_down
+
+    def finish(target, local_out, *, remote_run, **kw):
+        collect(target, local_out, remote_run=remote_run, **kw)
+        call = next(c for c in vm.calls if c["remote_run"] == remote_run)
+        write_rpc_result(local_out, call["args"][0] * 10)
+
+    monkeypatch.setattr(ssh, "rsync_down", finish)
+    monkeypatch.setattr(ssh, "stream_and_wait", lambda *a, **kw: (pair.wait(), 0)[1])
+    with vm.app.reuse_workers(calls_per_worker=2) as pool:
+        worker = vm.fn.plan()["worker"]
+        assert worker["reuse_supported"] and worker["reuse"]["calls_per_worker"] == 2
+        if vm.backend != "gcp":
+            assert not worker["lifetime"]["survives_launcher_loss"]
+            assert worker["reuse"]["deadline_action"] is None
+            with pytest.raises(ValueError, match="only on GCP"):
+                pool.warm(vm.fn)
+        results = vm.fn.map(range(4), max_concurrency=10)
+        assert [r.index for r in results] == list(range(4))
+        assert [r.value for r in results] == [0, 10, 20, 30]
+        assert len({r.outputs_dir for r in results}) == 4
+        assert len({c["remote_run"].out_rel for c in vm.calls}) == 4
+        assert len({c["container_name"] for c in vm.calls}) == 4
+        assert all(c["gpu_flag"] == "" for c in vm.calls)
+        assert len({c["target"] for c in vm.calls}) == len(vm.creates) == 1
+        assert not vm.deletes and not vm.stops
+        assert ssh.build_image.call_count == ssh.ensure_docker.call_count == 1
+        tag = ssh.build_image.call_args.kwargs["remote_run"].image_tag
+        assert {c["remote_run"].image_tag for c in vm.calls} == {tag}
+        assert tag != ssh.REMOTE_IMAGE_TAG
+        manifests = [c.kwargs["manifest"]["worker"] for c in ssh.prepare_remote_run.call_args_list]
+        assert {m["slot"] for m in manifests} == {0, 1}
+        assert sum(m["reused"] for m in manifests) == 3
+        executions = [
+            json.loads((r.outputs_dir / ".runplz/run.json").read_text())["execution"]
+            for r in results
+        ]
+        assert len({e["worker_id"] for e in executions}) == 1
+        assert sorted(e["shard"] for e in executions) == list(range(4))
+        vm.fn.starmap([(4,), (5,)])
+        assert ssh.build_image.call_count == 2
+        assert tag != vm.calls[-1]["remote_run"].image_tag
+        if vm.backend == "brev":
+            assert vm.creates[0].min_cpu == 4
+        elif vm.backend == "aws":
+            assert "m6i.xlarge" in vm.creates[0]
+        else:
+            assert "--machine-type=n2-standard-4" in vm.creates[0]
+    assert len(vm.deletes) == 1 and not vm.stops
+    assert all(job["teardown"] == "released" for job in monitor.group_status("tests")["jobs"])
+
+
+def test_packed_retry_drains_worker_before_replacement(provider, monkeypatch):
+    vm = provider
+    started = threading.Barrier(2, timeout=10)
+    archived = threading.Event()
+    real_start = ssh.run_container_detached
+
+    def start(**kw):
+        real_start(**kw)
+        if len(vm.creates) == 1:
+            started.wait()
+            if kw["args"][0] == 1:
+                raise RuntimeError("failed shard")
+            assert archived.wait(timeout=10)
+            assert not vm.stops and not vm.deletes
+            assert len(vm.creates) == 1
+
+    monkeypatch.setattr(ssh, "run_container_detached", start)
+    with vm.app.reuse_workers(calls_per_worker=2) as pool:
+        archive = pool.archive_attempt
+
+        def save(path, attempt):
+            archive(path, attempt)
+            archived.set()
+
+        monkeypatch.setattr(pool, "archive_attempt", save)
+        results = vm.fn.map([0, 1], retries=Retries(1, delay=0))
+        assert [r.attempts for r in results] == [1, 2]
+        assert len(vm.creates) == 2 and len(vm.stops) == 1
+        assert len(set(pool.outputs)) == 3
+        assert all((path / ".runplz/run.json").is_file() for path in pool.outputs)
+        assert vm.calls[0]["target"] == vm.calls[1]["target"]
+        assert not vm.deletes
+    assert len(vm.deletes) == 1
+
+
+def test_packed_gpu_slots_warm_and_isolate_scratch(vm, monkeypatch):
+    from runplz import Accelerator
+
+    vm.app.gcp_config = replace(vm.app.gcp_config, machine_type="g2-standard-48")
+    job = vm.fn.with_options(
+        gpu=None, accelerator=Accelerator(count=2, min_memory_gb=24), local_nvme_gb=50, volumes={}
+    )
+    pair = threading.Barrier(2, timeout=10)
+    monkeypatch.setattr(ssh, "stream_and_wait", lambda *a, **kw: (pair.wait(), 0)[1])
+    monkeypatch.setattr(ssh, "prepare_local_nvme_scratch", Mock(return_value="/local"))
+    monkeypatch.setattr(ssh, "ssh_exec", Mock())
+    with vm.app.reuse_workers(calls_per_worker=2) as pool:
+        worker_id = pool.warm(job).result(timeout=10)
+        job.map([0, 1])
+        assert len(vm.creates) == 1
+        assert {shlex.split(c["gpu_flag"])[1] for c in vm.calls} == {'"device=0,1"', '"device=2,3"'}
+        assert all(c["function"].env["RUNPLZ_ACCELERATOR_COUNT"] == "2" for c in vm.calls)
+        for call in vm.calls:
+            run = call["remote_run"]
+            assert f"/local/runplz-{worker_id}/{run.run_id}:/scratch:rw" in call["bind_mounts"]
+        assert monitor.group_status("tests")["known_allocated_gpus"] == 4
+    assert monitor.group_status("tests")["known_allocated_gpus"] == 0
+
+
+def test_packed_rejects_unsafe_vm_modes(vm, tmp_path):
+    from runplz import AwsConfig, BrevConfig
+
+    vm.app.brev_config = BrevConfig()
+    vm.app.bind("brev", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="mode='vm'"):
+        with vm.app.reuse_workers():
+            pass
+    vm.app.brev_config = BrevConfig(mode="vm")
+    vm.app.bind("brev", instance="existing", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="instance"):
+        with vm.app.reuse_workers(calls_per_worker=2):
+            pass
+    vm.app.aws_config = AwsConfig(region="us-east-1", key_name="test", use_docker=False)
+    vm.app.bind("aws", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="Docker"):
+        with vm.app.reuse_workers(calls_per_worker=2):
+            pass
+    assert not vm.creates
+
+
+def test_packed_map_fills_two_workers_and_expires_only_when_idle(vm, monkeypatch):
+    from collections import Counter
+
+    ready = threading.Barrier(2, timeout=10)
+    running = threading.Barrier(4, timeout=10)
+    monkeypatch.setattr(ssh, "ensure_docker", lambda *a, **kw: ready.wait())
+    with vm.app.reuse_workers(**LIMITS, max_concurrency=2, calls_per_worker=2) as pool:
+
+        def check(*args, **kw):
+            if running.wait() == 0:
+                vm.now += 31
+                pool.expire_idle()
+                assert not vm.deletes
+            running.wait()
+            return 0
+
+        monkeypatch.setattr(ssh, "stream_and_wait", check)
+        vm.fn.map(range(4), max_concurrency=4)
+        assert sorted(Counter(c["target"] for c in vm.calls).values()) == [2, 2]
+        assert len(vm.creates) == ssh.build_image.call_count == 2
+        assert not vm.deletes
+        vm.now += 31
+        pool.expire_idle()
+        assert len(vm.deletes) == 2
+    assert len(vm.deletes) == 2
+
+
+def test_packed_spawns_use_distinct_images_and_survive_scope_close(vm, monkeypatch):
+    reached = threading.Barrier(3, timeout=10)
+    finish = threading.Event()
+
+    def wait(*a, **kw):
+        reached.wait()
+        assert finish.wait(timeout=10)
+        return 0
+
+    monkeypatch.setattr(ssh, "stream_and_wait", wait)
+    try:
+        with vm.app.reuse_workers(calls_per_worker=2):
+            one = vm.fn.spawn(0)
+            two = vm.fn.with_options(image=Image.from_registry("python:3.12")).spawn(1)
+            reached.wait()
+            assert len(vm.creates) == 1
+            builds = {
+                c.args[1].base: c.kwargs["remote_run"].image_tag
+                for c in ssh.build_image.call_args_list
+            }
+            assert len(set(builds.values())) == 2
+            for call in vm.calls:
+                assert call["remote_run"].image_tag == builds[call["function"].image.base]
+        assert not vm.deletes
+    finally:
+        finish.set()
+        vm.app.shutdown_spawn_pool()
+    one.get()
+    two.get()
+    assert len(vm.deletes) == 1
+
+
+def test_packed_host_setup_failure_never_hands_out_a_half_ready_vm(vm, monkeypatch):
+    monkeypatch.setattr(ssh, "ensure_docker", Mock(side_effect=[RuntimeError("setup"), None]))
+    with vm.app.reuse_workers(calls_per_worker=2):
+        results = vm.fn.map([0, 1], return_exceptions=True)
+        assert sorted(r.ok for r in results) == [False, True]
+        assert len(vm.creates) == 2 and len(vm.calls) == len(vm.stops) == 1
+        assert vm.creates[1][4] in vm.calls[0]["target"]
+    assert len(vm.deletes) == 1
+
+
+def test_brev_pool_refuses_changed_identity(vm, tmp_path, monkeypatch):
+    from runplz import BrevConfig
+    from runplz.backends import brev
+
+    vm.app.brev_config = BrevConfig(mode="vm")
+    vm.app.bind("brev", repo_root=tmp_path)
+    for name in ("_skip_onboarding", "_require_brev_cli", "_create_instance", "_refresh_ssh"):
+        monkeypatch.setattr(brev, name, Mock())
+    monkeypatch.setattr(brev, "_instance_exists", lambda _: False)
+    monkeypatch.setattr(
+        brev,
+        "_instance_snapshot",
+        Mock(side_effect=[{"id": "ours"}, {"id": "other"}, {"id": "other"}]),
+    )
+    action = Mock()
+    monkeypatch.setattr(brev, "_brev_capture", action)
+    with vm.app.reuse_workers():
+        vm.fn.remote()
+        with pytest.raises(RuntimeError, match="identity changed"):
+            vm.fn.remote()
+    assert len(vm.calls) == 1
+    action.assert_not_called()

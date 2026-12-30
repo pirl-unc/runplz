@@ -371,6 +371,15 @@ class RemoteRunContext:
     heartbeat_rel: str
     last_log_rel: str
     detached: bool = False
+    image_id: str = ""
+
+    @property
+    def image_tag(self):
+        if not self.image_id:
+            return REMOTE_IMAGE_TAG
+        if not re.fullmatch("[a-f0-9]{32}", self.image_id):
+            raise ValueError("Invalid Docker build ID")
+        return f"{REMOTE_IMAGE_TAG}-{self.image_id}"
 
     def _shell_path(self, rel: str) -> str:
         return f"$HOME/{rel}"
@@ -2076,6 +2085,7 @@ def build_image(
     """Build a docker image on the remote — either from the user's
     Dockerfile or from a synthesized one (Image.from_registry + DSL ops)."""
     remote_repo = _remote_repo_shell(remote_run)
+    tag = remote_run.image_tag if remote_run else REMOTE_IMAGE_TAG
     with _remote_build_lock_for(target):
         _record_remote_event(target, remote_run, "build_image_start", ssh_opts=ssh_opts)
         if image.dockerfile is not None:
@@ -2084,14 +2094,14 @@ def build_image(
                 f"set -euo pipefail; "
                 f'cd "{remote_repo}" && '
                 f"sudo docker build -f {shlex.quote(image.dockerfile)} "
-                f"-t {REMOTE_IMAGE_TAG} {shlex.quote(context)}"
+                f"-t {tag} {shlex.quote(context)}"
             )
         else:
             df = image.render_dockerfile()
             build = (
                 f"set -euo pipefail; "
                 f'cd "{remote_repo}" && '
-                f"cat <<'__EOF__' | sudo docker build -f - -t {REMOTE_IMAGE_TAG} .\n"
+                f"cat <<'__EOF__' | sudo docker build -f - -t {tag} .\n"
                 f"{df}\n"
                 f"__EOF__"
             )
@@ -2203,7 +2213,8 @@ def run_container_detached(
         f"{bind_flags + ' ' if bind_flags else ''}"
         f"{env_file_flag}"
         f"{env_flags} "
-        f"{REMOTE_IMAGE_TAG} python -m runplz._bootstrap >/dev/null; "
+        f"{remote_run.image_tag if remote_run else REMOTE_IMAGE_TAG} "
+        "python -m runplz._bootstrap >/dev/null; "
         f"{rm_secrets_cmd}"
     )
     if remote_run and (remote_run.detached or post_exit_hook):
@@ -4029,6 +4040,7 @@ def dispatch_to_target(
     detach: bool = False,
     post_exit_hook: Optional[str] = None,
     manifest_extra: Optional[dict[str, Any]] = None,
+    worker=None,
     record_launch: Optional[Callable[[Path, dict, Optional[SshOptions]], None]] = None,
 ) -> DispatchResult:
     """Run one function on an already-reachable box, start to finish.
@@ -4073,6 +4085,10 @@ def dispatch_to_target(
     )
     if detach:
         remote_run = dataclasses.replace(remote_run, detached=True)
+    lease = (manifest_extra or {}).get("worker")
+    packed = worker is not None and lease and "slot" in lease
+    if packed:
+        remote_run = dataclasses.replace(remote_run, image_id=app._fanout_id or uuid.uuid4().hex)
     manifest = build_remote_run_manifest(
         remote_run=remote_run,
         repo=repo,
@@ -4094,9 +4110,8 @@ def dispatch_to_target(
     if native:
         with _environment_setup_events(target, remote_run, ssh_opts):
             ssh_exec(target, "command -v rsync >/dev/null", ssh_opts=ssh_opts)
-    else:
+    elif not packed:
         ensure_remote_rsync(target, ssh_opts=ssh_opts)
-    lease = (manifest_extra or {}).get("worker")
     exclude_out = app._backend_kwargs["outputs_dir"] if lease else outputs_dir
     rsync_up(
         repo,
@@ -4166,7 +4181,9 @@ def dispatch_to_target(
             )
 
         scratch_host_dir: Optional[str] = None
-        if function_local_nvme_gb(function) is not None:
+        if packed:
+            scratch_host_dir = worker.scratch
+        elif function_local_nvme_gb(function) is not None:
             scratch_host_dir = prepare_local_nvme_scratch(
                 target, remote_run=remote_run, ssh_opts=ssh_opts
             )
@@ -4210,10 +4227,25 @@ def dispatch_to_target(
             if detach and exit_code is None:
                 detached_launched = True
         elif mode == "docker":
-            ensure_docker(target, ssh_opts=ssh_opts)
-            gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
+            if packed:
+                gpu_flag = ""
+                if function.gpu or function.min_gpu_memory:
+                    count = function.min_gpus
+                    start = lease["slot"] * count
+                    devices = ",".join(str(i) for i in range(start, start + count))
+                    # Docker parses --gpus as CSV, including the inner quotes.
+                    gpu_flag = "--gpus " + shlex.quote(f'"device={devices}"')
+                with worker.build_lock:
+                    if remote_run.image_id not in worker.built_images:
+                        build_image(
+                            target, function.image, remote_run=remote_run, ssh_opts=ssh_opts
+                        )
+                        worker.built_images.add(remote_run.image_id)
+            else:
+                ensure_docker(target, ssh_opts=ssh_opts)
+                gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
             container_name = make_container_name(function.name)
-            if not skip_image_build:
+            if not packed and not skip_image_build:
                 build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
             run_container_detached(
                 target=target,
@@ -4428,6 +4460,7 @@ def run_on_provisioned_vm(
     detach: bool = False,
     post_exit_hook: Optional[str | Callable[[], Optional[str]]] = None,
     manifest_extra: Optional[dict[str, Any]] = None,
+    worker=None,
     record_launch: Optional[Callable[[Path, dict, Optional[SshOptions]], None]] = None,
 ) -> None:
     """Provision a box, run one function on it, then always tear it down.
@@ -4464,14 +4497,28 @@ def run_on_provisioned_vm(
                     base,
                     **{k: v for k, v in learned.to_dict().items() if v is not None},
                 )
-            wait_until_ssh_reachable(
-                target,
-                ssh_opts=ssh_opts,
-                max_wait_s=ssh_ready_wait_seconds,
-                refresh_callback=refresh_callback,
-            )
-            if verify_worker is not None:
-                verify_worker(target, ssh_opts)
+            packed = worker is not None and "slot" in (manifest_extra or {}).get("worker", {})
+            if not packed or not worker.ready:
+                wait_until_ssh_reachable(
+                    target,
+                    ssh_opts=ssh_opts,
+                    max_wait_s=ssh_ready_wait_seconds,
+                    refresh_callback=refresh_callback,
+                )
+                if verify_worker is not None:
+                    verify_worker(target, ssh_opts)
+                if packed:
+                    # Only the first lease can install host packages or
+                    # format the scratch device. Publish slots afterwards.
+                    from runplz.storage.runtime import function_local_nvme_gb
+
+                    if not worker.initialized:
+                        ensure_remote_rsync(target, ssh_opts=ssh_opts)
+                        ensure_docker(target, ssh_opts=ssh_opts)
+                        if function_local_nvme_gb(function) is not None:
+                            worker.scratch = prepare_local_nvme_scratch(target, ssh_opts=ssh_opts)
+                        worker.initialized = True
+                    worker.mark_ready()
             try:
                 dispatch_to_target(
                     app=app,
@@ -4493,6 +4540,7 @@ def run_on_provisioned_vm(
                         else post_exit_hook()
                     ),
                     manifest_extra=manifest_extra,
+                    worker=worker,
                     record_launch=record_launch,
                 )
                 if detach:

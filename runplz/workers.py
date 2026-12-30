@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
+import math
 import threading
 import time
 import uuid
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from runplz.backends import registry
 
@@ -21,17 +23,36 @@ class WorkerLost(RuntimeError):
 
 @dataclass(frozen=True)
 class WorkerReuse:
-    """Bounded reuse of compatible placements, with optional hard worker affinity."""
+    """Limit the VMs and simultaneous calls in one attached worker scope.
 
-    lifetime_seconds: int
-    idle_seconds: int
+    Parameters
+    ----------
+    lifetime_seconds : int
+        Stop accepting new work after this many seconds. Only GCE also
+        enforces a hard provider deadline.
+    idle_seconds : int
+        Retire the VM this long after the last call finishes.
+    max_concurrency : int
+        Maximum number of VMs, including ones being started or retired.
+    calls_per_worker : int
+        Number of concurrent Docker calls per VM. Each has its own output
+        directory and, for GPU requests, its own devices.
+    """
+
+    lifetime_seconds: int = 7200
+    idle_seconds: int = 300
     max_concurrency: int = 1
     affinity: str = "prefer"
     share_scratch: bool = False
     preserve_on_error: bool = True
     single_use: bool = False
+    calls_per_worker: int = 1
 
     def __post_init__(self):
+        if type(self.calls_per_worker) is not int or self.calls_per_worker < 1:
+            raise ValueError("calls_per_worker must be a positive integer")
+        if self.calls_per_worker > 1 and (self.single_use or self.share_scratch):
+            raise ValueError("calls_per_worker > 1 conflicts with single_use or shared scratch")
         for value in (self.lifetime_seconds, self.idle_seconds, self.max_concurrency):
             if type(value) is not int or value <= 0:
                 raise ValueError("Worker limits must be positive integers")
@@ -55,48 +76,67 @@ class WorkerReuse:
     def validate(self, backend, cfg, detached):
         if not backend or not registry.get(backend).supports_reuse:
             raise ValueError(f"{backend} does not support scoped worker reuse")
-        if (
-            not cfg
-            or detached
-            or cfg.dry_run
-            or cfg.on_finish == "leave"
-            or (not cfg.use_docker and not cfg.native_environment)
+        if not cfg or detached or getattr(cfg, "dry_run", False) or cfg.on_finish == "leave":
+            raise ValueError("Worker reuse requires attached VM execution with cleanup")
+        if backend == "brev" and cfg.mode != "vm":
+            raise ValueError("Brev worker reuse requires BrevConfig(mode='vm')")
+        if not cfg.use_docker and not (
+            backend == "gcp" and cfg.native_environment and self.calls_per_worker == 1
         ):
-            raise ValueError(
-                "Worker reuse requires attached GCE Docker or a NativeEnvironment with cleanup"
-            )
+            raise ValueError("Use Docker for VM pools or a single-call GCE NativeEnvironment")
+
+    def placement_function(self, fn):
+        """Size a VM for all slots. Keep per-call runtime requirements unchanged."""
+        n = self.calls_per_worker
+        if n == 1:
+            return fn
+        options = dict(min_cpu=math.ceil((fn.min_cpu or 1) * n))
+        for name in ("min_memory", "min_disk", "local_nvme_gb"):
+            value = getattr(fn, name)
+            if value is not None:
+                options[name] = value * n
+        if fn.accelerator:
+            options["accelerator"] = replace(fn.accelerator, count=fn.accelerator.count * n)
+        elif fn.gpu or fn.min_gpu_memory:
+            options["min_gpus"] = fn.min_gpus * n
+        return fn.with_options(**options)
 
     def validate_candidates(self, fn, candidates):
-        from runplz.backends.provisioning import GCP_GPUS, resolve_gpu_labels
+        from runplz.backends.provisioning import AWS_GPUS, GCP_GPUS, resolve_gpu_labels
 
-        if fn.accelerator:
-            from runplz.accelerators import resolve
+        backend = candidates[0]["provider"]
+        # Brev's live selector uses the aggregate requirements. Pinned
+        # Brev types have no offline capacity catalogue.
+        if backend != "brev":
+            if fn.accelerator:
+                from runplz.accelerators import resolve
 
-            fn, _ = resolve(fn, "gcp")
-        labels = resolve_gpu_labels(fn, GCP_GPUS) if fn.gpu or fn.min_gpu_memory else ()
-        for c in candidates:
-            if (
-                not c["vcpus"]
-                or c["vcpus"] < (fn.min_cpu or 0)
-                or c["memory_gb"] < (fn.min_memory or 0)
-            ):
-                raise ValueError("Unverified CPU or memory capacity for worker reuse")
-            if (c["boot_gb"] or 0) < (fn.min_disk or 0):
-                raise ValueError("Insufficient boot disk for worker reuse")
-            if labels and (c["gpu"] not in labels or c["gpu_count"] != fn.min_gpus):
-                raise ValueError("Incompatible accelerator for worker reuse")
+                fn, _ = resolve(fn, backend)
+            table = GCP_GPUS if backend == "gcp" else AWS_GPUS
+            labels = resolve_gpu_labels(fn, table) if fn.gpu or fn.min_gpu_memory else ()
+            for c in candidates:
+                if (
+                    not c["vcpus"]
+                    or c["vcpus"] < (fn.min_cpu or 0)
+                    or c["memory_gb"] < (fn.min_memory or 0)
+                ):
+                    raise ValueError("Unverified CPU or memory capacity for worker reuse")
+                if (c["boot_gb"] or 0) < (fn.min_disk or 0):
+                    raise ValueError("Insufficient boot disk for worker reuse")
+                if labels and (c["gpu"] not in labels or c["gpu_count"] != fn.min_gpus):
+                    raise ValueError("Incompatible accelerator for worker reuse")
         for spec in (fn.volumes or {}).values():
             source = getattr(spec, "source", None)
             if getattr(source, "scheme", None) == "worker":
                 raise ValueError("Use explicit shared scratch for worker-local files")
 
-    def describe(self, *, on_finish="delete"):
+    def describe(self, *, on_finish="delete", backend="gcp"):
         action = "STOP" if self.preserve_on_error or on_finish == "stop" else "DELETE"
-        return {**asdict(self), "deadline_action": action, "calls_per_worker": 1}
+        return {**asdict(self), "deadline_action": action if backend == "gcp" else None}
 
 
 class _Worker:
-    def __init__(self, key, lifetime):
+    def __init__(self, key, lifetime, condition):
         self.lifetime = lifetime
         self.id = uuid.uuid4().hex
         self.key = key
@@ -107,7 +147,15 @@ class _Worker:
         self.meta = {}
         self.release = None
         self.timer = None
-        self.busy = True
+        self.condition = condition
+        self.slots: set[int] = set()
+        self.ready = False
+        self.draining = False
+        self.preserve = False
+        self.build_lock = threading.Lock()
+        self.built_images: set[str] = set()
+        self.initialized = False
+        self.scratch = None
         self.receipts = []
         self.cache_dir = None
         self.cache_python = "python3"
@@ -116,6 +164,16 @@ class _Worker:
         self.transfers = ThreadPoolExecutor(max_workers=1)
         self.prestaged = False
         self.prefetch_cancel = threading.Event()
+
+    @property
+    def busy(self):
+        return bool(self.slots) or self.draining
+
+    def mark_ready(self):
+        """Publish the connection only after exclusive host setup finishes."""
+        with self.condition:
+            self.ready = True
+            self.condition.notify_all()
 
     def remaining(self):
         return self.lifetime - (time.monotonic() - self.started)
@@ -129,6 +187,7 @@ class WorkerPool:
         self.policy = policy
         self._lock = threading.Condition()
         self._workers: list[_Worker] = []
+        self._waiting = []
         self._closed = False
         self._closing = threading.Event()
         self._executor = ThreadPoolExecutor(max_workers=policy.max_concurrency)
@@ -146,6 +205,8 @@ class WorkerPool:
             cfg,
             self.app._backend_kwargs.get("detach", getattr(cfg, "detach", False)),
         )
+        if self.app._backend_kwargs.get("instance") is not None:
+            raise ValueError("Brev worker pools create their own VMs. Omit instance=.")
         bound = self.app._backend_kwargs.get("worker_lifetime_seconds")
         self._lifetime = (
             min(self.policy.lifetime_seconds, bound) if bound else self.policy.lifetime_seconds
@@ -164,6 +225,8 @@ class WorkerPool:
         with self._lock:
             if self._closed or self.app.worker_pool is not self or fn.app is not self.app:
                 raise ValueError("Warm a function of this App inside its active worker scope")
+            if self.app._backend != "gcp":
+                raise ValueError("Explicit worker warm-up is supported only on GCP")
             if len(self._warming) >= self.policy.max_concurrency:
                 raise ValueError("Worker warm-up limit reached")
             _, _, concrete = self.app._validate_dispatch_target(fn)
@@ -223,7 +286,11 @@ class WorkerPool:
 
         with self._lock:
             index = self.outputs.index(path)
-            self.outputs[index] = archive_attempt_output(path, attempt)
+            archived = archive_attempt_output(path, attempt)
+            self.outputs[index] = archived
+            for worker in self._workers:
+                if path in worker.receipts:
+                    worker.receipts[worker.receipts.index(path)] = archived
 
     def __exit__(self, *exc):
         with self._lock:
@@ -269,7 +336,7 @@ class WorkerPool:
                 return
             if not self._closed and not self._expired(worker):
                 return
-            worker.busy = True
+            worker.draining = True
             worker.prefetch_cancel.set()
             worker.timer.cancel()
         self._retire(worker)
@@ -281,36 +348,81 @@ class WorkerPool:
         for worker in workers:
             self._expire(worker)
 
-    def _acquire(self, key, lifetime):
+    def _acquire(self, key, lifetime, *, warm):
         with self._lock:
-            while True:
-                if self._closed:
-                    raise WorkerLost("Worker scope closed before dispatch")
-                idle = [w for w in self._workers if not w.busy]
-                eligible = [w for w in idle if w.key == key and not self._expired(w)]
-                if eligible or idle and len(self._workers) >= self.policy.max_concurrency:
-                    worker = (eligible or idle)[0]
-                    worker.busy = True
-                    worker.prefetch_cancel.set()
-                    assert worker.timer
-                    worker.timer.cancel()
-                    return worker
-                if len(self._workers) < self.policy.max_concurrency:
-                    if self.policy.affinity == "require" and self._producer:
-                        raise WorkerLost(
-                            f"Worker lost or expired. Restore a committed input or "
-                            f"rerun producer {self._producer} in a new scope."
+            self._waiting.append(key)
+            try:
+                while True:
+                    if self._closed:
+                        raise WorkerLost("Worker scope closed before dispatch")
+                    worker = self._select(key, lifetime, warm)
+                    if worker is not None:
+                        first = not worker.slots
+                        if first:
+                            worker.prefetch_cancel.set()
+                            if worker.timer:
+                                worker.timer.cancel()
+                        slot = next(
+                            i for i in range(self.policy.calls_per_worker) if i not in worker.slots
                         )
-                    worker = _Worker(key, min(self._lifetime, lifetime or self._lifetime))
-                    self._workers.append(worker)
-                    return worker
-                self._lock.wait()
+                        worker.slots.add(slot)
+                        return worker, slot, first
+                    self._lock.wait()
+            finally:
+                self._waiting.remove(key)
 
-    def _idle(self, worker, *, after_call=False):
+    def _select(self, key, lifetime, warm):
+        # Reserve the other slots on a booting VM before starting another
+        # one. Enough queued calls can still start several VMs in parallel.
+        idle = []
+        compatible = None
+        pending_slots = 0
+        for worker in self._workers:
+            if not worker.busy:
+                idle.append(worker)
+                if worker.key == key and not self._expired(worker):
+                    compatible = worker
+            elif (
+                not warm
+                and not worker.draining
+                and worker.key == key
+                and worker.remaining() > 0
+                and len(worker.slots) < self.policy.calls_per_worker
+            ):
+                if worker.ready:
+                    return worker
+                pending_slots += self.policy.calls_per_worker - len(worker.slots)
+        if pending_slots and pending_slots >= self._waiting.count(key):
+            return None
+        if compatible:
+            return compatible
+        if len(self._workers) >= self.policy.max_concurrency:
+            return idle[0] if idle else None
+        if self.policy.affinity == "require" and self._producer:
+            raise WorkerLost(
+                f"Worker lost or expired. Restore a committed input or "
+                f"rerun producer {self._producer} in a new scope."
+            )
+        worker = _Worker(key, min(self._lifetime, lifetime or self._lifetime), self._lock)
+        self._workers.append(worker)
+        return worker
+
+    def _finish(self, worker, slot, *, producer=None, failed=False, preserve=False):
         with self._lock:
+            worker.slots.remove(slot)
+            worker.preserve |= preserve
             remaining = worker.remaining()
-            if not self._closed and remaining > 0 and not (after_call and self.policy.single_use):
-                worker.busy = False
+            worker.draining |= (
+                failed
+                or self._closed
+                or remaining <= 0
+                or (producer is not None and self.policy.single_use)
+            )
+            if not failed:
+                self._producer = self._producer or producer
+            retire = worker.draining and not worker.slots
+            if not worker.draining and not worker.slots:
+                worker.ready = False
                 worker.prefetch_cancel = threading.Event()
                 worker.idle_since = time.monotonic()
                 worker.timer = threading.Timer(
@@ -318,32 +430,103 @@ class WorkerPool:
                 )
                 worker.timer.daemon = True
                 worker.timer.start()
-                self._lock.notify_all()
-                return
-        self._retire(worker, current=after_call)
+            self._lock.notify_all()
+        if retire:
+            self._retire(worker, preserve=worker.preserve, current=producer is not None)
+        elif producer is not None:
+            from runplz import monitor
+
+            monitor.event(teardown="retained")
 
     @contextlib.contextmanager
-    def lease(self, key, producer, healthy, *, lifetime=None):
+    def lease(self, key, producer, healthy, *, lifetime=None, manifest=None):
+        """Reserve one slot. Warm-up and the first health check are exclusive."""
         while True:
-            worker = self._acquire(key, lifetime)
-            if worker.connection is None:
+            worker, slot, first = self._acquire(key, lifetime, warm=producer is None)
+            if not first or worker.connection is None:
                 break
             if worker.key != key and self.policy.affinity == "require":
-                self._idle(worker)
+                self._finish(worker, slot)
                 raise ValueError("Incompatible resources or placement for required worker")
             try:
                 if worker.key == key and not self._expired(worker) and healthy(worker.meta):
                     break
             except BaseException:
-                self._retire(worker, preserve=True)
+                self._finish(worker, slot, failed=True, preserve=True)
                 raise
-            self._retire(worker)
-        after_call = producer is not None
+            self._finish(worker, slot, failed=True)
         try:
+            if manifest is not None:
+                manifest.update(
+                    id=worker.id,
+                    shared=self.policy.share_scratch,
+                    reused=worker.connection is not None,
+                )
+                if self.policy.calls_per_worker > 1:
+                    manifest.update(slot=slot, calls_per_worker=self.policy.calls_per_worker)
+                if worker.prestaged:
+                    manifest["prestage_cache"] = worker.cache_dir
             yield worker
         except BaseException:
-            self._retire(worker, preserve=after_call or bool(worker.receipts), current=after_call)
+            self._finish(
+                worker,
+                slot,
+                producer=producer,
+                failed=True,
+                preserve=producer is not None or bool(worker.receipts),
+            )
             raise
         else:
-            self._producer = self._producer or producer
-            self._idle(worker, after_call=after_call)
+            self._finish(worker, slot, producer=producer)
+
+    @contextlib.contextmanager
+    def call(self, fn, outputs_dir, healthy, *, warm=False, **options):
+        """Lease the planned VM and verify the individual call before returning its slot."""
+        from runplz import monitor
+        from runplz.storage.runtime import function_outputs
+
+        backend = fn.app._backend
+        plan = fn.plan(reuse=self.policy, **options)
+        if not plan["ok"]:
+            raise ValueError(plan["worker"].get("error") or plan["blocked_reasons"])
+        cfg = fn.app.resolve_config(backend, fn)
+        first = plan["candidates"][0]
+        lifetime = plan["worker"]["lifetime"]["worker_lifetime_seconds"]
+        key = (
+            cfg,
+            plan["worker"]["placement"],
+            first["boot_gb"],
+            first["local_ssd_gb"],
+            first["scratch_gb"],
+            lifetime,
+        )
+        if backend == "brev":
+            key += (fn.min_cpu, fn.min_memory, fn.min_disk, fn.gpu, fn.min_gpu_memory, fn.min_gpus)
+        lease = {}
+        with self.lease(
+            key, None if warm else fn.name, healthy, lifetime=lifetime, manifest=lease
+        ) as worker:
+            monitor.event(worker_id=worker.id, worker_reused=int(lease["reused"]))
+            if not warm:
+                host_out = (fn.app.require_repo_root() / outputs_dir).resolve()
+                with self._lock:
+                    worker.receipts.append(host_out)
+            yield worker, lease, self.policy.placement_function(fn)
+            if warm:
+                return
+            required = [dest for dest in function_outputs(fn) if dest.required]
+            if required:
+                from runplz.storage.publication import read_publication_receipt
+
+                receipt = read_publication_receipt(host_out / ".runplz/publication.json")
+                manifest = json.loads((host_out / ".runplz/run.json").read_text())
+                if (
+                    receipt.run_id != manifest["run_id"]
+                    or not receipt.delivery_ok
+                    or any(receipt.destination(d.name).status != "published" for d in required)
+                ):
+                    raise RuntimeError("Required publication unconfirmed.")
+            cache = host_out / ".runplz/cache.json"
+            if cache.is_file():
+                counts = json.loads(cache.read_text())
+                monitor.event(cache_hits=counts["hits"], cache_misses=counts["misses"])
