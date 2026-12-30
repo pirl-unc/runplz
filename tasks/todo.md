@@ -17,8 +17,8 @@ reviews belong on their PRs; durable operational rules live in
   downstream workaround and release through the normal CI and PyPI gates.
 - Reproduced the missing `.local` failure on 5.29.1. With the fix, 39
   focused tests passed. Four downstream tests passed both with and without
-  the compatibility wrapper in isolated copies. Next verify the full suite,
-  CI and the 5.29.2 release.
+  the compatibility wrapper in isolated copies. Track the full suite, CI
+  and 5.29.2 release evidence on [PR #488](https://github.com/pirl-unc/runplz/pull/488).
 
 ### #482 — Concurrent Docker dispatches can launch another build's image
 
