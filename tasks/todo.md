@@ -1523,5 +1523,12 @@ Verified offline eviction, idle expiry, single-use admission and queued waiters.
 Planner and worker tests passed, including a shorter binding deadline. The
 CLI and bootstrap tests covered both registration styles, parsing and JSON.
 All 47 Python snippets parsed and all 36 local document links resolved.
-Format, lint and two downstream prewarm controller tests passed. Next step is
-to verify the full suite and release checks.
+Format, lint and two downstream prewarm controller tests passed. The README
+worker returned the expected 250 steps from a fresh directory. Both offline
+5.30.0 distributions passed Twine validation and the built wheel passed an
+isolated import and pool limit check.
+
+The sandbox run passed 3,139 tests with 22 skips and 95.66% coverage. Five
+prestage fixtures could not bind localhost. They passed in the earlier 255-test
+worker and planning run with loopback enabled. Next step is to rerun the full
+suite with loopback access and confirm the remote base, PR and release.
