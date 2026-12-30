@@ -2,11 +2,13 @@
 
 ## Use one worker for compatible calls
 
-Calls normally allocate independently. To reuse a VM, bind an App and put
-the calls in a worker scope. The first supported backend is attached GCE
-with Docker or a preinstalled `NativeEnvironment` (`use_docker=False`).
-Ad hoc host installation is unsupported. A scope belongs to one trusted application run. It never
-discovers or borrows an existing VM by name.
+Calls normally allocate independently. Bind an App and use
+`with app.reuse_workers():` for one VM, one call at a time, with a
+two-hour lifetime and a five-minute idle timeout. Use attached Docker
+execution on GCE, EC2 or Brev. On Brev set `BrevConfig(mode="vm")` and
+omit `instance=` so the scope creates its own VMs. GCE also supports a
+preinstalled `NativeEnvironment` with `use_docker=False` for serial calls.
+Keep each scope within one trusted application run.
 
 ```python
 from runplz import App, GcpConfig, Image, storage
@@ -45,17 +47,14 @@ with app.reuse_workers(**limits) as scope:
     print(scope.outputs)
 ```
 
-A lease handles one call at a time. Increase `max_concurrency` to allow
-multiple VMs for independent work. Finish spawned futures inside the scope.
-Closing it releases idle workers, refuses queued requests and retires busy
-workers when their calls return. Avoid rebinding the app during a scope.
+Finish spawned futures inside the scope. Closing it releases idle workers,
+refuses queued requests and retires busy workers when their calls return.
+Avoid rebinding the app during a scope.
 
-- The default `affinity="prefer"` tries compatible idle workers first.
-  Compatibility requires matching effective GCP configuration, ordered
-  hardware and zone candidates, boot and local SSD sizes and lifetime.
-  Requests for smaller or different hardware can allocate separately. The
-  region and zone choices come solely from the call's GCP configuration.
-  A lost VM can be replaced and a committed input staged again.
+- The default `affinity="prefer"` tries compatible workers first.
+  Matching includes effective backend configuration, placement candidates,
+  disk sizes and lifetime. Requests for different hardware can allocate
+  separately. A lost VM can be replaced and a committed input staged again.
 - Use `affinity="require"` with one worker if the next task needs that
   exact machine. Also set `share_scratch=True` to share `RUNPLZ_SCRATCH`
   at `/scratch` between those calls. Use the same local SSD request
@@ -73,14 +72,66 @@ workers when their calls return. Avoid rebinding the app during a scope.
   counts. Placement estimates assume cold starts. Inspect receipts to see
   which allocations and transfers were shared.
 
-The idle timer runs on the driver. By default, the maximum lifetime uses
-a GCE STOP deadline starting at VM startup. A shorter bound set at bind time
-wins. Successful scope exit honors `on_finish`. Failure or cancellation
-requests a stop to keep the boot disk recoverable. The same deadline
-protects against launcher loss. Stopped VMs can incur disk charges and
-lose local SSD contents. Inspect the instance and run ID in the receipt,
-recover required files, and explicitly retire the stopped instance when
-safe. A hard deadline can interrupt a long-running call.
+## Run multiple shards per VM
+
+Set `max_concurrency` on the **pool** to limit VMs and `calls_per_worker`
+to set the number of calls each VM can run at once. Set `max_concurrency`
+on **map** or **starmap** to limit concurrent shards across that batch
+(default 32). The smaller of the map limit and the pool's total slots wins.
+Other concurrent calls in the scope also use these slots.
+
+For example, this runs up to 16 shards on two VMs with eight slots each.
+The function requests one vCPU and 2 GB of memory per shard, so each VM
+needs at least eight vCPUs and 16 GB of memory.
+
+```python
+@app.function(image=image, min_cpu=1, min_memory=2)
+def square(index):
+    return index * index
+
+if __name__ == "__main__":
+    app.bind("gcp")
+    with app.reuse_workers(max_concurrency=2, calls_per_worker=8):
+        plan = square.plan(n_shards=100, max_concurrency=16)
+        if not plan["ok"]:
+            raise ValueError(plan["worker"].get("error") or plan["blocked_reasons"])
+        results = square.map(range(100), max_concurrency=16, retries=1)
+```
+
+- Packing requires Docker. Choose a positive integer slot count. The
+  planner sizes the VM for all slots even for a partial batch. It multiplies
+  CPU (default one vCPU per slot), memory, boot disk, scratch and GPU
+  requests by that count. GPU memory stays per device. These CPU and
+  memory requests size the VM. Each container can still use spare capacity.
+  Set thread limits in the job if its libraries use every core by default.
+- For example, two slots with `gpu="L4", min_gpus=2` need four GPUs.
+  The containers get devices 0–1 and 2–3 respectively. GCE and EC2 check
+  known shapes before launch. Brev passes the combined requirements to its
+  live selector. Check the capacity yourself when pinning a Brev type.
+- A packed map builds its image once per VM. Each shard still has its own
+  container, run ID, `RUNPLZ_OUT`, scratch directory when requested, and
+  local receipt. Results retain input order and per-shard attempt counts.
+  `single_use=True` and `share_scratch=True` each require one slot.
+- A failed call closes the VM to new work. Its siblings finish before
+  retirement. Only failed shards retry, subject to their retry policy.
+  Idle time starts after the last active call returns.
+
+## Lifetime and cleanup
+
+The driver retires idle workers and stops admitting calls when a VM reaches
+`lifetime_seconds`. On EC2 and Brev, running calls can finish after this
+limit. **Launcher loss can leave these VMs billing.** Check the provider
+after an interruption. Successful retirement honors `on_finish` on GCE and
+EC2. Brev deletes pool-created VMs on success, as for other ephemeral runs.
+If Brev cannot confirm a new VM's identity, the pool refuses dispatch and
+cleanup by name. Check `brev ls` for billable resources before retrying.
+
+GCE also enforces a provider deadline starting at VM startup. A shorter
+bound set at bind time wins. The deadline can interrupt all active calls on
+that VM, even if the launcher is gone. By default, failure or cancellation
+requests a stop to keep the boot disk recoverable. The default GCE deadline
+action is also STOP. Stopped VMs can incur disk charges and lose local SSD
+contents. Recover required files before deleting the stopped instance.
 
 ### Retire a prewarmed worker after one call
 
@@ -112,7 +163,9 @@ with app.reuse_workers(
 Both options are independent. Inspect `job.plan()["worker"]["lifetime"]`
 inside the scope to check the provider action before allocating a worker.
 
-## Prepare the next stage
+## Prepare the next stage on GCE
+
+Explicit warm-up and pre-staging are GCE-only.
 
 ```python
 with app.reuse_workers(**limits) as pool:
@@ -219,8 +272,8 @@ outputs = (
 Pass `outputs` to the producer's decorator. A root can also be a
 `storage.ref(..., profile="...")` for a named transport profile.
 Supply each root once. Only the chosen destinations are serialized.
-`None` means retain indefinitely. The ordinary `storage.output` default
-is retained. Legacy ephemeral receipts have no expiry authority.
+`None` means retain indefinitely. Use `retention="retain"` (the default) or
+`retention="ephemeral"` on `storage.output` and `OutputDestination`. Legacy ephemeral receipts have no expiry authority.
 
 Load the local publication receipt and use a committed file reference as
 above. File references pin the recorded version or generation where

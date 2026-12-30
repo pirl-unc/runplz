@@ -1223,6 +1223,13 @@ class Function:
             else min(DEFAULT_MAP_MAX_CONCURRENCY, len(shard_specs))
         )
 
+        if self.app.worker_pool:
+            reuse = self.app.worker_pool.policy
+            workers = min(workers, reuse.max_concurrency * reuse.calls_per_worker)
+            # The submission owns a private copy of the App. Share one
+            # Docker build per VM within this map, never across submissions.
+            self.app._fanout_id = uuid.uuid4().hex
+
         invocations = [monitor.Invocation(self, shard=spec[0]) for spec in shard_specs]
 
         def _run_one(spec: tuple[int, tuple, dict, str, Path]) -> ShardResult:
@@ -1357,6 +1364,7 @@ class App:
         self._backend: Optional[str] = None
         self._backend_kwargs: dict = {}
         self.worker_pool = None
+        self._fanout_id = None
         # Two values, because three things can set a repo root and they do
         # not have the same lifetime:
         #   _repo_root_value    what dispatch uses (per-bind)
@@ -1465,6 +1473,11 @@ class App:
 
     def reuse_workers(self, **limits):
         """Scope attached calls using the limits in :class:`runplz.workers.WorkerReuse`.
+
+        Defaults to one VM, one call at a time, a two-hour lifetime and
+        five minutes idle. Set max_concurrency for the VM limit and
+        calls_per_worker for parallel Docker calls per VM. Only GCE
+        enforces a provider deadline after launcher loss.
 
         Set single_use=True to retire workers after one call. With
         preserve_on_error=False, on_finish applies even after failure or at
@@ -1694,7 +1707,25 @@ class App:
         # env and secrets may have been edited since decoration. Check them
         # before a batch can allocate workers.
         _validate_secrets(function.name, function.secrets, env_keys=function.env)
-        concrete, _ = accelerators.resolve(function, self._backend)
+        if (
+            function.accelerator
+            and self.worker_pool
+            and self.worker_pool.policy.calls_per_worker > 1
+        ):
+            # Resolve capabilities against the whole VM, but expose only
+            # the devices assigned to one call to the bootstrap.
+            placement = self.worker_pool.policy.placement_function(function)
+            resolved, _ = accelerators.resolve(placement, self._backend)
+            count = function.accelerator.count
+            concrete = function.with_options(
+                accelerator=None,
+                gpu=resolved.gpu,
+                min_gpus=count,
+                min_gpu_memory=resolved.min_gpu_memory,
+                env={**resolved.env, "RUNPLZ_ACCELERATOR_COUNT": str(count)},
+            )
+        else:
+            concrete, _ = accelerators.resolve(function, self._backend)
         if registry.get(self._backend).stages_with_rsync and not getattr(
             self.resolve_config(self._backend, concrete), "dry_run", False
         ):

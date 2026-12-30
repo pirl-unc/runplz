@@ -260,8 +260,16 @@ def _estimate(candidate, transfers, prices, duration, supplied):
     )
 
 
-def _shard_summary(candidates, n_shards, max_concurrency):
-    batches = (n_shards + max_concurrency - 1) // max_concurrency
+def _shard_summary(candidates, n_shards, max_concurrency, reuse=None):
+    slots = 1
+    if reuse:
+        slots = reuse.calls_per_worker
+        max_concurrency = min(max_concurrency, reuse.max_concurrency * slots)
+    full, tail = divmod(n_shards, max_concurrency)
+    # Assume cold workers in each wave. Compute is billed per VM, but
+    # transfers are still per call, including in a partially filled wave.
+    allocations = full * ((max_concurrency + slots - 1) // slots) + (tail + slots - 1) // slots
+    batches = full + bool(tail)
 
     def bounds(field, multiplier):
         # Placements are alternatives. An unpriced fallback prevents a
@@ -276,13 +284,18 @@ def _shard_summary(candidates, n_shards, max_concurrency):
             max(v[1] for v in values) * multiplier,
         ]
 
+    compute = bounds("allocation_usd", allocations)
+    transfer = bounds("transfer_usd", n_shards)
+    total = None
+    if compute is not None and transfer is not None:
+        total = [compute[i] + transfer[i] for i in (0, 1)]
     return dict(
         n_shards=n_shards,
         max_concurrency=max_concurrency,
         batches=batches,
-        allocation_usd=bounds("allocation_usd", n_shards),
-        transfer_usd=bounds("transfer_usd", n_shards),
-        total_usd=bounds("total_usd", n_shards),
+        allocation_usd=compute,
+        transfer_usd=transfer,
+        total_usd=total if slots > 1 else bounds("total_usd", n_shards),
         wall_seconds=bounds("duration_seconds", batches),
     )
 
@@ -344,7 +357,8 @@ def plan_call(
 ):
     """Return the same JSON-compatible object as runplz plan --json.
 
-    Candidates describe one shard. The summary covers all shards, using
+    Candidates describe one VM for a pool, or one shard otherwise.
+    The summary covers all shards, using
     the Function.map concurrency default when no limit is supplied.
     """
     if not backend:
@@ -371,7 +385,7 @@ def plan_call(
 
     if reuse is None and fn.app.worker_pool:
         reuse = fn.app.worker_pool.policy
-    if reuse:
+    if reuse and backend == "gcp":
         bound = (
             fn.app._backend_kwargs.get("worker_lifetime_seconds")
             if backend == fn.app._backend
@@ -384,12 +398,18 @@ def plan_call(
     try:
         if reuse and not registry.get(backend).supports_reuse:
             raise ValueError(f"{backend} does not support scoped worker reuse")
+        if reuse:
+            if backend == "brev" and fn.app._backend_kwargs.get("instance") is not None:
+                raise ValueError("Brev worker pools create their own VMs. Omit instance=.")
+            fn = reuse.placement_function(fn)
         worker = fn.worker_plan(
             backend, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
         )
         if reuse:
             reuse.validate(backend, fn.app.resolve_config(backend, fn), worker["detached"])
-            if reuse.preserve_on_error:
+            if backend == "brev":
+                worker["on_finish"] = "delete"  # ephemeral Brev VM
+            if backend == "gcp" and reuse.preserve_on_error:
                 worker["lifetime"].update(
                     termination_action="STOP",
                     storage="Preserve boot disk on deadline. Local SSD is discarded.",
@@ -397,7 +417,9 @@ def plan_call(
     except (ValueError, prov.CloudCliError) as exc:
         worker = {"backend": backend, "error": str(exc)}
     worker["reuse_supported"] = registry.get(backend).supports_reuse
-    worker["reuse"] = reuse.describe(on_finish=worker.get("on_finish")) if reuse else None
+    worker["reuse"] = (
+        reuse.describe(on_finish=worker.get("on_finish"), backend=backend) if reuse else None
+    )
     candidates = placements_for(fn, worker)
     devices = {d["name"]: d for d in worker.get("devices", ())}
     for candidate in candidates:
@@ -494,5 +516,5 @@ def plan_call(
         ),
         "worker": worker,
         "candidates": candidates,
-        "summary": _shard_summary(candidates, n_shards, max_concurrency),
+        "summary": _shard_summary(candidates, n_shards, max_concurrency, reuse),
     }

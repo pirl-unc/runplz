@@ -18,6 +18,8 @@ import json
 import math
 import re
 import subprocess
+import time
+from dataclasses import replace
 
 from runplz import monitor
 from runplz.backends.listing import JobRecord
@@ -148,7 +150,21 @@ def _verify_instance(cfg, instance, name, instance_id, machine):
         raise ProvisioningError("EC2 instance identity or placement could not be confirmed")
 
 
-def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
+def run(app, function, args, kwargs, *, outputs_dir: str = "out", pool=None):
+    if pool is None:
+        return _run(app, function, args, kwargs, outputs_dir, function)
+    cfg = resolve_backend_config(app, "aws", function)
+
+    def healthy(meta):
+        # A stopped instance can start again with a different public IP.
+        # Never send inputs to an address that no longer belongs to it.
+        return _public_ip(cfg, meta["instance_id"]) == meta["ip"]
+
+    with pool.call(function, outputs_dir, healthy) as (worker, lease, placement):
+        return _run(app, function, args, kwargs, outputs_dir, placement, worker, lease)
+
+
+def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease=None):
     cfg = resolve_backend_config(app, "aws", function)
     if not (cfg.key_name or "").strip():
         # Raise before anything is created: no billable state exists yet, so
@@ -165,13 +181,14 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
             "or named in your ~/.ssh/config."
         )
 
-    name = make_instance_name(app.name, function.name)
+    reused = worker is not None and worker.connection is not None
+    name = worker.meta["name"] if reused else make_instance_name(app.name, function.name)
     if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.instance_type:
-        type_candidates = resolve_instance_types(cfg, function)
+        type_candidates = resolve_instance_types(cfg, placement)
     else:
-        type_candidates = [resolve_instance_type(cfg, function)]
+        type_candidates = [resolve_instance_type(cfg, placement)]
     instance_type = type_candidates[0]
-    state = {"instance_id": None, "machine": None}
+    state = worker.meta if reused else {"instance_id": None, "machine": None, "name": name}
 
     print(
         f"+ aws: name={name} region={cfg.region} instance-type={instance_type} "
@@ -180,9 +197,23 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
     )
 
     def provision():
-        ami = cfg.ami or resolve_ami(cfg, function)
-        created = None
         from runplz.planning import hardware
+
+        if reused and worker is not None:
+            monitor.event(
+                "provisioning",
+                machine=state["machine"],
+                region=cfg.region,
+                zone=state["zone"],
+                provisioning="spot" if cfg.spot else "on_demand",
+                **hardware("aws", state["machine"], None),
+            )
+            monitor.event(
+                allocation="reused", allocated_at=worker.allocated_at, no_worker_created=0
+            )
+            return worker.connection
+        ami = cfg.ami or resolve_ami(cfg, placement)
+        created = None
 
         for idx, cand_type in enumerate(type_candidates):
             monitor.event(
@@ -201,7 +232,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
                 created = run_cli(
                     build_run_instances_command(
                         cfg,
-                        function,
+                        placement,
                         name=name,
                         instance_type=cand_type,
                         ami=ami,
@@ -261,10 +292,28 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
             raise ProvisioningError(str(exc)) from exc
         # The target is only knowable after the box exists, so the options
         # travel back with it.
-        return (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
+        connection = (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
+        if worker is not None:
+            state.update(ip=ip, zone=zone)
+            worker.meta = state
+            worker.allocated_at = time.time()
+            worker.release = release
+            worker.connection = connection
+        return connection
+
+    def release(preserve=False):
+        finish = replace(cfg, on_finish="stop") if preserve else cfg
+        return apply_on_finish(
+            finish,
+            state["instance_id"],
+            name=name,
+            machine=state["machine"],
+            confirm=worker is not None,
+        )
 
     def teardown():
-        apply_on_finish(cfg, state["instance_id"], name=name, machine=state["machine"])
+        if worker is None or worker.connection is None:
+            release()
 
     if cfg.dry_run:
         # Show the whole command sequence without creating or dispatching
@@ -325,6 +374,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out"):
         kwargs=kwargs,
         backend="aws",
         label=name,
+        manifest_extra={"worker": lease} if lease else None,
+        worker=worker,
         provision=provision,
         teardown=teardown,
         outputs_dir=outputs_dir,
@@ -596,7 +647,7 @@ def _public_ip(cfg, instance_id: str) -> str:
     return ip
 
 
-def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
+def apply_on_finish(cfg, instance_id, *, name: str, machine=None, confirm=False) -> bool:
     """Terminate / stop / leave the instance per `cfg.on_finish`."""
     if instance_id is None and not cfg.dry_run:
         # run-instances never got far enough to return an id. Nothing to
@@ -609,9 +660,12 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
             f"--filters Name=tag:Name,Values={name}",
             flush=True,
         )
-        return
+        return False
+
+    released = False
 
     def _act(on_finish: str) -> None:
+        nonlocal released
         if cfg.placement and not cfg.dry_run:
             response = run_cli(
                 [
@@ -657,7 +711,7 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
             dry_run=cfg.dry_run,
         )
         monitor.event(teardown="requested")
-        if cfg.placement and not cfg.dry_run:
+        if (cfg.placement or confirm) and not cfg.dry_run:
             terminal = "instance-terminated" if on_finish == "delete" else "instance-stopped"
             run_cli(
                 [
@@ -674,6 +728,7 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
                 label=f"confirm EC2 {terminal}",
                 timeout=660,
             )
+            released = True
             monitor.event(teardown="released")
 
     apply_teardown(
@@ -686,3 +741,4 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None) -> None:
             f"{' '.join(_profile(cfg))} --instance-ids {instance_id}"
         ),
     )
+    return released

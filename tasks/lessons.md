@@ -190,3 +190,12 @@
 - An SSH launcher can return status 1 while a detached worker is running.
   Reconcile every nonzero response against the run-specific start event.
   Verify the principal behind provider deletion before crediting guest cleanup.
+
+### 2026-12-30 · VM pools · overlapping calls can use another build
+
+Serializing Docker builds leaves time for another build to replace the
+host tag before launch. Give each packed submission its own tag and use it
+for both commands. Share that build only within the same map on the same VM.
+The [interleaved command regression](../tests/test_worker_reuse.py) covers
+the packed path. [#482](https://github.com/pirl-unc/runplz/issues/482) tracks
+the separate SSH case.
