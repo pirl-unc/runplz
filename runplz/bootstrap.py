@@ -5,14 +5,15 @@ or a remote process, sets the environment below, and runs::
 
     python -m runplz._bootstrap
 
-`bootstrap` then imports the user's job script by file path and calls the
-named Function's `.local(*args, **kwargs)`.
+`bootstrap` imports the user's job script by file path. It invokes the named
+worker through `.local(*args, **kwargs)` when available, or directly when
+the driver registered a plain module-level callable.
 
 Environment contract — backends MUST set these:
 
 ===================  =====================================================
 `RUNPLZ_SCRIPT`      absolute path to the user's script inside the container
-`RUNPLZ_FUNCTION`    function name, matching an `@app.function` in it
+`RUNPLZ_FUNCTION`    module-level name of the worker in that script
 `RUNPLZ_OUT`         outputs directory; **user code reads this** and it is
                      documented in the README as public API
 `RUNPLZ_SCRATCH`     optional fast local scratch directory provisioned when
@@ -338,7 +339,6 @@ def main():
         signal.signal(signal.SIGTERM, _flush_on_sigterm)
         installed_sigterm = True
 
-    # fn is a Function wrapper; call the underlying callable directly.
     user_exc: BaseException | None = None
     started_mono = time.monotonic()
     ru_self_before = _resource.getrusage(_resource.RUSAGE_SELF) if _resource is not None else None
@@ -347,8 +347,14 @@ def main():
     )
     callable_seconds = None
     try:
+        # Registration may happen only in the driver. Resolve the entry point
+        # before invoking it so a worker exception never triggers a second call.
+        local = getattr(fn, "local", None)
+        call_fn = local if callable(local) else fn
+        if not callable(call_fn):
+            raise TypeError(f"Worker {function_name!r} in {script_path} is not callable")
         call_start = time.monotonic() if perf_id else None
-        result = fn.local(*args, **kwargs)
+        result = call_fn(*args, **kwargs)
         if call_start is not None:
             callable_seconds = time.monotonic() - call_start
         if result is not None:

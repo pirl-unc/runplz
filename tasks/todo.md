@@ -6,6 +6,20 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### #485 — Invoke plain callables registered dynamically with App.function
+
+- Codex owns the bootstrap fix. Allow a driver to register a module-level
+  worker without requiring the worker module to construct an App at import.
+- Keep the existing script path, function name and argument encoding. Prefer
+  a callable `.local` and otherwise call the module attribute directly.
+- Verify dynamic registration in a fresh Python worker, structured results,
+  decorated functions, error propagation and invalid targets. Check the
+  downstream workaround and release through the normal CI and PyPI gates.
+- Reproduced the missing `.local` failure on 5.29.1. With the fix, 39
+  focused tests passed. Four downstream tests passed both with and without
+  the compatibility wrapper in isolated copies. Next verify the full suite,
+  CI and the 5.29.2 release.
+
 ### #482 — Concurrent Docker dispatches can launch another build's image
 
 - Codex owns the SSH fix. Pin Docker's build result within each existing
