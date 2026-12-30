@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from runplz import App, FlexStart, GcpConfig, Image, WorkerBootError
+from runplz import App, FlexStart, GcpConfig, Image, WorkerBootError, monitor
 from runplz.backends import gcp, provisioning, ssh_common
 
 CFG = GcpConfig(project="proj", zone="us-central1-b", no_address=True, iap_tunnel=False)
@@ -381,3 +381,25 @@ def test_teardown_retries_unreadable_identity_without_losing_the_pin(cloud, fore
     gcp.run(cloud.app, cloud.job, [], {})
     assert cloud.deletes == ([] if foreign else cloud.creates)
     ssh_common.dispatch_to_target.assert_called_once()
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_group_replay_separates_replacement_from_previous_release(cloud, stuck):
+    cloud.stuck = stuck
+    gcp.resolve_private_ssh.side_effect = [dead_boot(), ("user@replacement", None)]
+    future = cloud.job.spawn()
+    error = future.exception(timeout=5)
+    events = future.events()
+    if stuck:
+        assert isinstance(error, WorkerBootError)
+        assert monitor.replay(events)["jobs"][0]["teardown"] == "failed"
+    else:
+        assert error is None
+        allocations = [
+            i
+            for i, event in enumerate(events)
+            if event["allocation"] == "allocated" and event["teardown"] == "unknown"
+        ]
+        assert len(allocations) == 2
+        assert monitor.replay(events[: allocations[1] + 1])["known_allocated_gpus"] == 1
+        assert monitor.replay(events)["known_allocated_gpus"] == 0

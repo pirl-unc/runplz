@@ -1433,11 +1433,16 @@ ordinary and Flex-start allocation with and without prewarming. It compared
 the new worker to the deleted worker's numeric ID. The same stale ID blocked
 Flex-start cleanup. A failed confirmation could also cause two delete calls.
 
+Replaying the event stream exposed two more failures in #478. The monitor
+carried the release across placements and could hide a failed deletion
+behind an earlier success event. Both replay cases now pass. A live
+replacement counts as one GPU and failed confirmation stays visible.
+
 The regression tests now use distinct provider IDs and exercise the real
 verifier. They cover lost and incomplete responses, foreign identities,
 SSH stalls, scope exit and deletion that cannot be confirmed. Format and
-lint passed. The full suite passed with 3,095 tests, 6 skips and 95.87%
-coverage. Two downstream prewarm controller tests passed using the checkout.
+lint and 83 focused tests passed. Two downstream prewarm controller tests
+passed using the checkout. The full suite results are tracked on the PR.
 Only existing provider operation and audit records were read. The tests
 created no cloud resources. See [PR #481](https://github.com/pirl-unc/runplz/pull/481)
 for CI and release evidence.

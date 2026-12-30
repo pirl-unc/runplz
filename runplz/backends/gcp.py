@@ -1269,8 +1269,8 @@ def _run(
             if not released:
                 monitor.event(teardown="failed", released_at=None)
                 print(f"+ WARNING: unconfirmed GCE cleanup for {name}", file=sys.stderr)
-            else:
-                monitor.event(teardown="released")
+        if released:
+            monitor.event(teardown="released")
         if worker is not None:
             for out in worker.receipts:
                 monitor.observe(out, teardown="released" if released else "failed")
@@ -2085,7 +2085,9 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> bool:
             dry_run=cfg.dry_run,
         )
         released = True
-        monitor.event(teardown="requested" if cfg.flex_start else "released")
+        # The caller owns confirmation. A premature "released" would mask
+        # a failed post-delete check when the group history is replayed.
+        monitor.event(teardown="requested")
 
     apply_teardown(
         on_finish=cfg.on_finish,
