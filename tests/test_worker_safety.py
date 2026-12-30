@@ -132,21 +132,19 @@ def test_attached_rechecks_identity_before_cleanup(tmp_path, bad):
 @pytest.mark.parametrize("error", ["already exists", "timed out", "HTTP 503"])
 def test_ambiguous_or_foreign_create_never_advances(tmp_path, error):
     app, fn = job(tmp_path, fallback_zones=["us-east1-c"])
+    foreign = {"id": "10", "labels": {"runplz": "1"}, "name": "foreign"}
     with (
         mock.patch.object(
             gcp,
             "run_cli",
-            side_effect=[
-                provisioning.CloudCliError(error),
-                {"id": "10", "labels": {"runplz": "1"}, "name": "foreign"},
-            ],
+            side_effect=[provisioning.CloudCliError(error), foreign, foreign],
         ) as calls,
         mock.patch.object(gcp, "_config_ssh") as connect,
         mock.patch.object(gcp, "apply_on_finish") as cleanup,
         pytest.raises(provisioning.CloudCliError, match="ownership"),
     ):
         gcp.run(app, fn, [], {})
-    assert [c.args[0][3] for c in calls.call_args_list] == ["create", "describe"]
+    assert [c.args[0][3] for c in calls.call_args_list] == ["create", "describe", "describe"]
     connect.assert_not_called()
     cleanup.assert_not_called()
 
@@ -169,7 +167,11 @@ def test_non_capacity_fail_closed(tmp_path, error):
         pytest.raises(provisioning.CloudCliError),
     ):
         gcp.run(app, fn, [], {})
-    assert calls.call_count == 1
+    verbs = [c.args[0][3] for c in calls.call_args_list]
+    if error == "RESOURCE_EXHAUSTED" or "unknown failure" in error:
+        assert verbs == ["create", "describe"]  # inconclusive create, cleanup only
+    else:
+        assert verbs == ["create"]
 
 
 def test_zone_order_and_ownership(tmp_path, capsys):

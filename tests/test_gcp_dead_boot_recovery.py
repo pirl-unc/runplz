@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from runplz import App, GcpConfig, Image, WorkerBootError
-from runplz.backends import gcp, provisioning
+from runplz import App, FlexStart, GcpConfig, Image, WorkerBootError, monitor
+from runplz.backends import gcp, provisioning, ssh_common
 
 CFG = GcpConfig(project="proj", zone="us-central1-b", no_address=True, iap_tunnel=False)
 
@@ -149,191 +151,255 @@ def test_resolve_private_ssh_keeps_non_boot_errors_as_plain_cloud_cli_error(monk
     assert not isinstance(exc_info.value, WorkerBootError)
 
 
-def _make_app(tmp_path, **gcp_overrides):
-    defaults = {
-        "project": "proj",
-        "zone": "us-central1-b",
-        "fallback_zones": ("us-central1-c",),
-        "no_address": True,
-        "iap_tunnel": False,
-        "on_finish": "delete",
-        "ssh_ready_wait_seconds": 300,
-    }
-    defaults.update(gcp_overrides)
-    cfg = GcpConfig(**defaults)
-    app = App("deadboot-test", gcp_config=cfg)
+@pytest.fixture
+def cloud(tmp_path, monkeypatch):
+    """Use the real allocation and release paths, including both ownership reads."""
+    cfg = replace(CFG, fallback_zones=("us-central1-c",), dns_fallback_nameservers=())
+    app = App("boot", gcp_config=cfg)
 
-    @app.function(image=Image.from_registry("ubuntu:24.04"), min_cpu=4)
-    def noop():
-        return "ok"
+    @app.function(image=Image.from_registry("python"), gpu="T4", min_cpu=4)
+    def job():
+        pass
 
-    return app, noop
+    script = tmp_path / "job.py"
+    script.touch()
+    job.module_file = str(script)
+    app.bind("gcp", repo_root=tmp_path)
+    provider = SimpleNamespace(
+        app=app,
+        job=job,
+        creates=[],
+        deletes=[],
+        stops=[],
+        live={},
+        reads=[],
+        after_create=None,
+        before_read=None,
+        stuck=False,
+        missing_error=None,
+        include_id=True,
+    )
 
-
-def test_allocate_replaces_confirmed_deleted_dead_boot_vm_in_fallback_zone(tmp_path, monkeypatch):
-    app, fn = _make_app(tmp_path)
-    created_calls: list[tuple[str, str]] = []
-    deleted_names: list[str] = []
-    ssh_calls: list[tuple[str, str]] = []
-    dispatched: list[str] = []
-
-    def fake_run_cli(cmd, **kw):
-        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
-            inst = cmd[4]
-            zone = next(tok.split("=", 1)[1] for tok in cmd if tok.startswith("--zone="))
-            created_calls.append((inst, zone))
-            return _ok_proc(cmd, stdout="{}")
-        return _ok_proc(cmd, stdout="{}")
-
-    def fake_resolve_ssh(cfg, name):
-        ssh_calls.append((name, cfg.zone))
-        if len(ssh_calls) == 1:
-            raise WorkerBootError(
-                f"instance {name} produced 0 bytes on serial port 1",
-                worker_released=False,
-                reason="dead_boot_silent_serial",
+    def run(cmd, **kwargs):
+        assert cmd[:3] == ["gcloud", "compute", "instances"]
+        verb, name = cmd[3:5]
+        zone = next(x.split("=")[1] for x in cmd if x.startswith("--zone="))
+        assert "--project=proj" in cmd
+        key = zone, name
+        if verb == "create":
+            assert not provider.live
+            provider.creates.append(key)
+            launch = next(x for x in cmd if x.startswith("--labels=")).split("=")[-1]
+            vm = dict(
+                name=name,
+                id=str(100 + len(provider.creates)),
+                status="RUNNING",
+                labels={"runplz": "1", "runplz-launch": launch},
             )
-        return (f"user@{name}", None)
+            provider.live[key] = vm
+            if provider.after_create:
+                provider.after_create(vm)
+            if "--async" in cmd:
+                op = dict(
+                    name="operation-" + vm["id"],
+                    status="DONE",
+                    operationType="insert",
+                    targetLink=f"/projects/proj/zones/{zone}/instances/{name}",
+                )
+                if provider.include_id:
+                    op["targetId"] = vm["id"]
+                return _ok_proc(cmd, json.dumps([op]))
+            return _ok_proc(cmd, json.dumps([vm] if provider.include_id else []))
+        if verb == "describe":
+            provider.reads.append(kwargs["timeout"])
+            if key not in provider.live:
+                return _err_proc(
+                    cmd,
+                    provider.missing_error
+                    or f"The resource 'zones/{zone}/instances/{name}' was not found",
+                )
+            vm = provider.live[key].copy()
+            if provider.before_read:
+                provider.before_read(vm, cmd, kwargs["timeout"])
+            return _ok_proc(cmd, json.dumps(vm))
+        if verb == "delete":
+            provider.deletes.append(key)
+            if not provider.stuck:
+                del provider.live[key]
+        elif verb == "stop":
+            provider.stops.append(key)
+            provider.live[key]["status"] = "TERMINATED"
+        else:
+            pytest.fail(cmd)
+        return _ok_proc(cmd)
 
-    def fake_apply_on_finish(cfg, name, *, local_ssd=False):
-        deleted_names.append((name, cfg.on_finish))
-        return True
-
-    def fake_run_on_vm(*, provision, teardown, **kw):
-        try:
-            target, _ = provision()
-            dispatched.append(target)
-        finally:
-            teardown()
-
-    monkeypatch.setattr(gcp, "run_cli", fake_run_cli)
-    monkeypatch.setattr(gcp, "_owned", lambda meta, lid: None)
-    monkeypatch.setattr(gcp, "resolve_private_ssh", fake_resolve_ssh)
-    monkeypatch.setattr(gcp, "apply_on_finish", fake_apply_on_finish)
-    monkeypatch.setattr(gcp, "instance_state", lambda meta: "DELETED")
-    monkeypatch.setattr(gcp, "run_on_provisioned_vm", fake_run_on_vm)
-
-    gcp.run(app, fn, [], {})
-
-    assert len(created_calls) == 2
-    # Dead VM #1 in us-central1-b was deleted; VM #2 launched fresh in us-central1-c.
-    assert created_calls[0][1] == "us-central1-b"
-    assert created_calls[1][1] == "us-central1-c"
-    assert created_calls[0][0] != created_calls[1][0]
-    assert deleted_names == [(created_calls[0][0], "delete")]
-    assert dispatched == [f"user@{created_calls[1][0]}"]
-
-
-def test_allocate_refuses_replacement_when_dead_boot_cleanup_unconfirmed(tmp_path, monkeypatch):
-    app, fn = _make_app(tmp_path)
-    created_calls: list[str] = []
-
-    def fake_run_cli(cmd, **kw):
-        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
-            created_calls.append(cmd[4])
-        return _ok_proc(cmd, stdout="{}")
-
-    def fake_resolve_ssh(cfg, name):
-        raise WorkerBootError("dead boot", worker_released=False, reason="dead_boot_silent_serial")
-
-    def fake_run_on_vm(*, provision, teardown, **kw):
-        try:
-            provision()
-        finally:
-            teardown()
-
-    monkeypatch.setattr(gcp, "run_cli", fake_run_cli)
-    monkeypatch.setattr(gcp, "_owned", lambda meta, lid: None)
-    monkeypatch.setattr(gcp, "resolve_private_ssh", fake_resolve_ssh)
-    monkeypatch.setattr(gcp, "apply_on_finish", lambda cfg, name, *, local_ssd=False: True)
-    # Delete succeeded nominally, but state verification still reports RUNNING -> refuse 2nd VM!
-    monkeypatch.setattr(gcp, "instance_state", lambda meta: "RUNNING")
-    monkeypatch.setattr(gcp, "run_on_provisioned_vm", fake_run_on_vm)
-
-    with pytest.raises(WorkerBootError) as exc_info:
-        gcp.run(app, fn, [], {})
-
-    assert exc_info.value.worker_released is False
-    assert len(created_calls) == 1
+    monkeypatch.setattr(gcp.subprocess, "run", run)
+    monkeypatch.setattr(gcp, "resolve_private_ssh", Mock(return_value=("user@box", None)))
+    for method in ("wait_until_ssh_reachable", "ensure_docker", "ssh_exec", "dispatch_to_target"):
+        monkeypatch.setattr(ssh_common, method, Mock())
+    return provider
 
 
-def test_allocate_caps_dead_boot_replacements_and_reports_worker_released_true(
-    tmp_path, monkeypatch
+def dead_boot():
+    return WorkerBootError("dead boot", reason="dead_boot_silent_serial")
+
+
+@pytest.mark.parametrize("flex", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
+def test_replacement_has_its_own_identity(cloud, flex, warm):
+    cloud.include_id = warm  # Without an insert ID the describe must pin the fresh VM.
+    if flex:
+        cloud.app.gcp_config = replace(
+            CFG, flex_start=FlexStart(90, 900), dns_fallback_nameservers=()
+        )
+    gcp.resolve_private_ssh.side_effect = [dead_boot(), ("user@replacement", None)]
+    if warm:
+        with cloud.app.reuse_workers(lifetime_seconds=900, idle_seconds=30) as pool:
+            assert pool.warm(cloud.job).result(timeout=5)
+            assert cloud.deletes == cloud.creates[:1]
+            assert list(cloud.live.values())[0]["id"] == "102"
+            ssh_common.dispatch_to_target.assert_not_called()
+    else:
+        gcp.run(cloud.app, cloud.job, [], {})
+        ssh_common.dispatch_to_target.assert_called_once()
+        dispatch = ssh_common.dispatch_to_target.call_args.kwargs
+        assert dispatch["target"] == "user@replacement"
+        assert dispatch["manifest_extra"]["gcp"]["instance_id"] == "102"
+    first, second = cloud.creates
+    assert first[1] != second[1]
+    assert first[0] == CFG.zone and second[0] == (CFG.zone if flex else "us-central1-c")
+    assert cloud.deletes == cloud.creates and not cloud.live
+
+
+@pytest.mark.parametrize(
+    "mode", ["stuck", "foreign", "leave", "stop", "missing-project", "exhausted"]
+)
+def test_dead_boot_replacement_requires_confirmed_safe_deletion(cloud, mode):
+    if mode in ("leave", "stop"):
+        cloud.app.gcp_config = replace(CFG, on_finish=mode)
+    if mode == "missing-project":
+        cloud.missing_error = "Project was not found"
+    cloud.stuck = mode == "stuck"
+
+    def fail_ssh(cfg, name):
+        if mode == "foreign":
+            cloud.live[cfg.zone, name]["id"] = "999"
+        raise dead_boot()
+
+    gcp.resolve_private_ssh.side_effect = fail_ssh
+    with pytest.raises(WorkerBootError) as exc:
+        gcp.run(cloud.app, cloud.job, [], {})
+    assert exc.value.worker_released == (mode == "exhausted")
+    assert exc.value.reason == "dead_boot_silent_serial"
+    assert len(cloud.creates) == (1 + gcp.MAX_DEAD_BOOT_REPLACEMENTS if mode == "exhausted" else 1)
+    assert cloud.deletes == ([] if mode in ("leave", "stop", "foreign") else cloud.creates)
+    assert cloud.stops == (cloud.creates if mode == "stop" else [])
+    ssh_common.dispatch_to_target.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["normal", "spot", "flex"])
+@pytest.mark.parametrize("failure", ["lost", "incomplete", "changed-id", "foreign", "timeout"])
+def test_failed_ownership_reconciles_only_the_original_vm(
+    cloud, monkeypatch, capsys, mode, failure
 ):
-    app, fn = _make_app(tmp_path)
-    created_calls: list[str] = []
-    deleted_names: list[str] = []
-
-    def fake_run_cli(cmd, **kw):
-        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
-            created_calls.append(cmd[4])
-        return _ok_proc(cmd, stdout="{}")
-
-    def fake_resolve_ssh(cfg, name):
-        raise WorkerBootError("dead boot", worker_released=False, reason="dead_boot_silent_serial")
-
-    def fake_apply_on_finish(cfg, name, *, local_ssd=False):
-        deleted_names.append(name)
-        return True
-
-    def fake_run_on_vm(*, provision, teardown, **kw):
-        try:
-            provision()
-        finally:
-            teardown()
-
-    monkeypatch.setattr(gcp, "run_cli", fake_run_cli)
-    monkeypatch.setattr(gcp, "_owned", lambda meta, lid: None)
-    monkeypatch.setattr(gcp, "resolve_private_ssh", fake_resolve_ssh)
-    monkeypatch.setattr(gcp, "apply_on_finish", fake_apply_on_finish)
-    monkeypatch.setattr(gcp, "instance_state", lambda meta: "DELETED")
-    monkeypatch.setattr(gcp, "run_on_provisioned_vm", fake_run_on_vm)
-
-    with pytest.raises(WorkerBootError) as exc_info:
-        gcp.run(app, fn, [], {})
-
-    assert exc_info.value.worker_released is True
-    assert exc_info.value.reason == "dead_boot_silent_serial"
-    # At most 1 replacement (2 total VM boots) and both confirmed deleted.
-    assert len(created_calls) == 1 + gcp.MAX_DEAD_BOOT_REPLACEMENTS
-    assert deleted_names == created_calls
-
-
-def test_allocate_honors_on_finish_leave_without_replacing_dead_boot_vm(tmp_path, monkeypatch):
-    app, fn = _make_app(tmp_path, on_finish="leave")
-    created_calls: list[str] = []
-    deleted_names: list[str] = []
-
-    def fake_run_cli(cmd, **kw):
-        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
-            created_calls.append(cmd[4])
-        return _ok_proc(cmd, stdout="{}")
-
-    def fake_run_on_vm(*, provision, teardown, **kw):
-        try:
-            provision()
-        finally:
-            teardown()
-
-    monkeypatch.setattr(gcp, "run_cli", fake_run_cli)
-    monkeypatch.setattr(gcp, "_owned", lambda meta, lid: None)
-    monkeypatch.setattr(
-        gcp,
-        "resolve_private_ssh",
-        lambda cfg, name: (_ for _ in ()).throw(
-            WorkerBootError("dead boot", worker_released=False, reason="dead_boot_silent_serial")
-        ),
+    cloud.app.gcp_config = replace(
+        CFG, spot=mode == "spot", flex_start=FlexStart(90, 900) if mode == "flex" else None
     )
-    monkeypatch.setattr(
-        gcp,
-        "apply_on_finish",
-        lambda cfg, name, *, local_ssd=False: deleted_names.append((name, cfg.on_finish)) or True,
+    sleeps = []
+    monkeypatch.setattr(provisioning.time, "sleep", sleeps.append)
+
+    def after_create(vm):
+        if failure == "lost":
+            raise subprocess.TimeoutExpired("gcloud", 900)
+
+    def before_read(vm, cmd, timeout):
+        if failure == "changed-id":
+            vm["id"] = "999"
+        elif failure == "foreign":
+            vm["labels"]["runplz-launch"] = "different"
+        elif failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        elif failure == "incomplete" and len(cloud.reads) == 1:
+            vm.pop("labels")
+        elif failure == "lost" and len(cloud.reads) == 1:
+            raise OSError("lost response")
+
+    cloud.after_create = after_create
+    cloud.before_read = before_read
+    with cloud.app.reuse_workers(lifetime_seconds=900, idle_seconds=30) as pool:
+        with pytest.raises(provisioning.ProvisioningError):
+            pool.warm(cloud.job).result(timeout=5)
+        assert not pool.outputs
+    assert len(cloud.creates) == 1
+    gcp.resolve_private_ssh.assert_not_called()
+    ssh_common.dispatch_to_target.assert_not_called()
+    if failure in ("lost", "incomplete"):
+        assert cloud.deletes == cloud.creates and not cloud.live
+    else:
+        assert not cloud.deletes and not cloud.stops and cloud.live
+        assert "might still be billing" in capsys.readouterr().err
+    if failure == "timeout":
+        assert sum(cloud.reads) + sum(sleeps) <= 45
+
+
+@pytest.mark.parametrize("requested", [60, 1800])
+def test_prewarm_ssh_shares_one_short_budget_and_releases_the_lease(cloud, monkeypatch, requested):
+    cloud.app.gcp_config = replace(
+        CFG, ssh_ready_wait_seconds=requested, dns_fallback_nameservers=()
     )
-    monkeypatch.setattr(gcp, "run_on_provisioned_vm", fake_run_on_vm)
+    clock = [0]
+    monkeypatch.setattr(gcp, "monotonic", lambda: clock[0])
 
-    with pytest.raises(WorkerBootError) as exc_info:
-        gcp.run(app, fn, [], {})
+    def authorize(cfg, name):
+        assert cfg.ssh_ready_wait_seconds == min(requested, 180)
+        clock[0] += 32
+        return "user@replacement", None
 
-    assert exc_info.value.worker_released is False
-    assert len(created_calls) == 1
-    assert all(action == "leave" for _, action in deleted_names)
+    gcp.resolve_private_ssh.side_effect = authorize
+    ssh_common.wait_until_ssh_reachable.side_effect = [RuntimeError("SSH failed"), None]
+    with cloud.app.reuse_workers(lifetime_seconds=900, idle_seconds=30) as pool:
+        with pytest.raises(RuntimeError, match="SSH failed"):
+            pool.warm(cloud.job).result(timeout=5)
+        assert cloud.deletes == cloud.creates and not cloud.live
+        assert (
+            ssh_common.wait_until_ssh_reachable.call_args.kwargs["max_wait_s"]
+            == min(requested, 180) - 32
+        )
+        assert pool.warm(cloud.job).result(timeout=5)
+    assert len(cloud.creates) == 2 and cloud.deletes == cloud.creates
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_teardown_retries_unreadable_identity_without_losing_the_pin(cloud, foreign):
+    def before_read(vm, cmd, timeout):
+        if len(cloud.reads) == 2:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if foreign and len(cloud.reads) > 2:
+            vm["id"] = "999"
+
+    cloud.before_read = before_read
+    gcp.run(cloud.app, cloud.job, [], {})
+    assert cloud.deletes == ([] if foreign else cloud.creates)
+    ssh_common.dispatch_to_target.assert_called_once()
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_group_replay_separates_replacement_from_previous_release(cloud, stuck):
+    cloud.stuck = stuck
+    gcp.resolve_private_ssh.side_effect = [dead_boot(), ("user@replacement", None)]
+    future = cloud.job.spawn()
+    error = future.exception(timeout=5)
+    events = future.events()
+    if stuck:
+        assert isinstance(error, WorkerBootError)
+        assert monitor.replay(events)["jobs"][0]["teardown"] == "failed"
+    else:
+        assert error is None
+        allocations = [
+            i
+            for i, event in enumerate(events)
+            if event["allocation"] == "allocated" and event["teardown"] == "unknown"
+        ]
+        assert len(allocations) == 2
+        assert monitor.replay(events[: allocations[1] + 1])["known_allocated_gpus"] == 1
+        assert monitor.replay(events)["known_allocated_gpus"] == 0

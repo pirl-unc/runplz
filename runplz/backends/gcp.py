@@ -665,13 +665,20 @@ def run(
             monitor.event(teardown="retained")
 
 
-def _owned(meta, launch_id):
+# Speculative warm-up should free its slot promptly on a stalled control plane.
+# Leave the provider's configured Flex-start queue window intact.
+_WARM_READ_POLICY = replace(GCP_RETRY_POLICY, waits=(0, 1))
+_WARM_READ_TIMEOUT = 10
+_WARM_SSH_SECONDS = 180
+
+
+def _owned(meta, launch_id, *, warm=False):
     info = run_cli(
         _describe_command(meta),
         label=f"verify {meta['instance']}",
-        timeout=30,
+        timeout=_WARM_READ_TIMEOUT if warm else 30,
         parse_json=True,
-        policy=GCP_RETRY_POLICY,
+        policy=_WARM_READ_POLICY if warm else GCP_RETRY_POLICY,
     )
     return verify_owned(info, meta, launch_id)
 
@@ -680,12 +687,14 @@ def verify_owned(info, meta, launch_id):
     """Verify a described instance and pin its numeric identity for later checks."""
     if (
         not isinstance(info, dict)
-        or not str(info.get("id", "")).isdigit()
+        or not re.fullmatch(r"[0-9]+", str(info.get("id", "")))
+        or not launch_id
+        or meta.get("launch_id", launch_id) != launch_id
         or info.get("name") != meta["instance"]
         or not isinstance(info.get("labels"), dict)
         or info["labels"].get("runplz") != "1"
         or info["labels"].get("runplz-launch") != launch_id
-        or (meta.get("instance_id") and str(info["id"]) != meta["instance_id"])
+        or ("instance_id" in meta and str(info["id"]) != meta["instance_id"])
     ):
         raise CloudCliError(
             f"Cannot establish ownership of {meta['instance']}. Check GCE manually."
@@ -721,6 +730,11 @@ def _flex_result(operation, meta, launch_id, start, warm_cancel=None):
                     )
                 ):
                     raise ProvisioningError("Unexpected GCE insert target")
+                # Pin the insert target even if a later poll is lost.
+                if operation.get("targetId") is not None:
+                    ident = str(operation["targetId"])
+                    if meta.setdefault("instance_id", ident) != ident:
+                        raise ProvisioningError("GCE insert target ID changed")
                 if operation.get("status") == "DONE":
                     if operation.get("error"):
                         error = operation["error"]
@@ -740,7 +754,7 @@ def _flex_result(operation, meta, launch_id, start, warm_cancel=None):
                         raise ProvisioningError("Unconfirmed GCE insert failure")
                     op_name = None
             if not op_name:
-                state = _owned(meta, launch_id)
+                state = _owned(meta, launch_id, warm=warm_cancel is not None)
                 if state == "RUNNING":
                     return None
                 if state not in ("PENDING", "PROVISIONING", "STAGING"):
@@ -765,9 +779,9 @@ def _flex_result(operation, meta, launch_id, start, warm_cancel=None):
                         "--format=json",
                     ],
                     label="GCE insert status",
-                    timeout=30,
+                    timeout=_WARM_READ_TIMEOUT if warm_cancel is not None else 30,
                     parse_json=True,
-                    policy=GCP_RETRY_POLICY,
+                    policy=_WARM_READ_POLICY if warm_cancel is not None else GCP_RETRY_POLICY,
                 )
     return None
 
@@ -863,7 +877,8 @@ def _run(
         flush=True,
     )
 
-    created = {"ok": False, "unverified": False}
+    creation = "none"
+    warm_ssh_deadline = None
     local_ssd = function_local_nvme_gb(function) is not None
     meta = {
         "instance": name,
@@ -894,44 +909,29 @@ def _run(
         submission.update({key: manifest[key] for key in ("run_id", "backend", "target", "gcp")})
         submission["launch_state"] = "submitted"
 
+    def warm_ssh_budget():
+        assert worker is not None
+        remaining = min(_WARM_SSH_SECONDS, cfg.ssh_ready_wait_seconds, worker.remaining())
+        if warm_ssh_deadline is not None:
+            remaining = min(remaining, warm_ssh_deadline - monotonic())
+        if remaining <= 0:
+            raise ProvisioningError("SSH readiness deadline expired during warm-up")
+        return math.ceil(remaining)
+
     def provision():
         try:
             return allocate()
         except (CapacityExhausted, ProvisioningError):
             raise
         except (CloudCliError, OSError) as exc:
-            if created["unverified"]:
+            if creation == "unverified":
                 monitor.event(allocation="uncertain", reason="transport")
             # A job-level retry cannot safely replay a create or an
             # inconclusive ownership check, even for a single placement.
             raise ProvisioningError(str(exc)) from exc
 
     def allocate():
-        nonlocal cfg, local_ssd, name, launch_id
-
-        def _delete_confirmed_dead_boot() -> bool:
-            if cfg.dry_run or cfg.on_finish == "leave":
-                return False
-            delete_cfg = replace(cfg, on_finish="delete", native_environment=None)
-            deleted = apply_on_finish(delete_cfg, name, local_ssd=local_ssd)
-            if not deleted:
-                monitor.event(teardown="failed", released_at=None)
-                return False
-            try:
-                observed = instance_state(meta)
-            except RuntimeError:
-                observed = "UNKNOWN"
-            if observed != "DELETED":
-                monitor.event(teardown="failed", released_at=None)
-                print(
-                    f"+ WARNING: unconfirmed GCE cleanup for dead-boot worker {name} "
-                    f"(state={observed}); refusing replacement",
-                    file=sys.stderr,
-                )
-                return False
-            created.update(ok=False, unverified=False)
-            monitor.event(teardown="released")
-            return True
+        nonlocal cfg, local_ssd, name, launch_id, creation, warm_ssh_deadline
 
         boot_replacements = 0
         tried_boot_zones: set[str] = set()
@@ -989,6 +989,9 @@ def _run(
                         wait.count += 1
                     monitor.event(
                         "provisioning",
+                        allocated_at=None,
+                        released_at=None,
+                        teardown="unknown",
                         capacity_attempts=0 if reused else wait.count,
                         provisioning=cfg.provisioning,
                         request_valid_for_seconds=meta["request_valid_for_seconds"],
@@ -1012,30 +1015,37 @@ def _run(
                                 f"Environment setup blocked by {status} readiness evidence"
                             )
                     if worker is not None and reused:
-                        created["ok"] = True
+                        creation = "owned"
                         monitor.event(
                             allocated_at=worker.allocated_at,
                             allocation="reused",
                             no_worker_created=0,
                         )
                         return worker.connection
+                    command = build_create_command(
+                        cfg,
+                        function,
+                        name=name,
+                        machine_type=cand_machine,
+                        accelerator=cand_accel,
+                        detached=detached,
+                        launch_id=launch_id,
+                        preserve_at_deadline=preserve_at_deadline,
+                        worker_lifetime_seconds=worker_lifetime_seconds,
+                    )
+                    # Only rejection or confirmed deletion gets us to another
+                    # insert. Keep the dict shared with the receipt, but scope
+                    # every identity pin to this insert, including replacements.
+                    meta.pop("instance_id", None)
+                    meta.pop("launch_id", None)
                     start = monotonic()
-                    created["unverified"] = bool(cfg.flex_start and not cfg.dry_run)
+                    if not cfg.dry_run:
+                        creation = "unverified"
                     failure = None
                     operation = None
                     try:
                         operation = run_cli(
-                            build_create_command(
-                                cfg,
-                                function,
-                                name=name,
-                                machine_type=cand_machine,
-                                accelerator=cand_accel,
-                                detached=detached,
-                                launch_id=launch_id,
-                                preserve_at_deadline=preserve_at_deadline,
-                                worker_lifetime_seconds=worker_lifetime_seconds,
-                            ),
+                            command,
                             label=f"gcloud compute instances create {name}",
                             timeout=max(
                                 900,
@@ -1043,7 +1053,7 @@ def _run(
                                 + 300,
                             ),
                             dry_run=cfg.dry_run,
-                            parse_json=bool(cfg.flex_start),
+                            parse_json=True,
                             # A lost response must not be followed by a second allocation.
                             policy=RetryPolicy(),
                         )
@@ -1068,7 +1078,6 @@ def _run(
                         elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
                             failure = exc
                         else:
-                            created["unverified"] = True
                             raise
                     if cfg.flex_start and not cfg.dry_run and failure is None:
                         # Errors from a status read cannot establish that the insert failed.
@@ -1077,7 +1086,7 @@ def _run(
                     if failure is None:
                         allocated = True
                         break
-                    created["unverified"] = False
+                    creation = "none"
                     monitor.event(
                         allocation="rejected",
                         reason=failure.kind,
@@ -1097,17 +1106,20 @@ def _run(
                     attempts=wait.count,
                     waited_seconds=wait.waited,
                 ) from last_stockout
+            if not cfg.dry_run and not cfg.flex_start:
+                # A synchronous insert may return the new VM. Pin its ID,
+                # but always require live launch labels before dispatch.
+                if isinstance(operation, list) and len(operation) == 1:
+                    operation = operation[0]
+                if isinstance(operation, dict) and operation.get("name") == name:
+                    if operation.get("id") is not None:
+                        meta["instance_id"] = str(operation["id"])
+                _owned(meta, launch_id, warm=warm_cancel is not None)
+            creation = "owned"
             if not cfg.dry_run:
-                # Even an ALREADY_EXISTS retry must prove that this launch owns
-                # the VM before we dispatch or attempt cleanup by name.
-                created["unverified"] = True
-                if not cfg.flex_start:
-                    _owned(meta, launch_id)
-                created["unverified"] = False
                 if worker is not None and cfg.flex_start:
                     worker.started = monotonic()
                 monitor.event(allocated=True, reason="unknown")
-            created["ok"] = True
             if cfg.native_environment and not cfg.dry_run:
                 try:
                     disk = run_cli(
@@ -1135,16 +1147,13 @@ def _run(
                     raise
             if warm_cancel is not None and warm_cancel.is_set():
                 raise CancelledError()
+            ssh_cfg = cfg
+            if warm_cancel is not None:
+                # Registration and the final SSH probe share one budget per
+                # VM, starting only once the provider has allocated it.
+                warm_ssh_deadline = monotonic() + min(_WARM_SSH_SECONDS, cfg.ssh_ready_wait_seconds)
+                ssh_cfg = replace(cfg, ssh_ready_wait_seconds=warm_ssh_budget())
             if private_ssh:
-                ssh_cfg = cfg
-                if warm_cancel is not None:
-                    assert worker is not None
-                    ssh_cfg = replace(
-                        cfg,
-                        ssh_ready_wait_seconds=max(
-                            1, min(cfg.ssh_ready_wait_seconds, int(worker.remaining()))
-                        ),
-                    )
                 try:
                     connection = resolve_private_ssh(ssh_cfg, name)
                 except WorkerBootError as boot_exc:
@@ -1154,7 +1163,7 @@ def _run(
                         zone=cfg.zone,
                         machine=meta["machine_type"],
                     )
-                    if not _delete_confirmed_dead_boot():
+                    if not release(dead_boot=True):
                         raise WorkerBootError(
                             str(boot_exc), worker_released=False, reason=boot_exc.reason
                         ) from boot_exc
@@ -1166,7 +1175,6 @@ def _run(
                         old_name = name
                         name = make_instance_name(app.name, function.name)
                         launch_id = uuid.uuid4().hex
-                        meta["instance"] = name
                         print(
                             f"+ gcp: dead-boot worker {old_name} confirmed deleted; "
                             f"launching replacement {name} "
@@ -1178,7 +1186,7 @@ def _run(
                         str(boot_exc), worker_released=True, reason=boot_exc.reason
                     ) from boot_exc
             else:
-                _config_ssh(cfg)
+                _config_ssh(ssh_cfg)
                 connection = (ssh_alias(cfg, name), None)
             if worker is not None:
                 import time
@@ -1193,49 +1201,52 @@ def _run(
         if worker is None or worker.connection is None:
             release()
 
-    def release(preserve=False):
-        # run_on_provisioned_vm always calls teardown, including when
-        # provision() died before the create landed. Deleting a name that
-        # was never created would warn about a phantom billing leak.
-        if created["unverified"] and cfg.flex_start:
-            # Cancellation, timeout or a lost poll. Act only on this launch,
-            # even if it transitioned from PENDING to RUNNING during cancellation.
-            try:
-                _owned(meta, launch_id)
-            except (CloudCliError, OSError):
-                monitor.event(allocation="uncertain", teardown="unknown")
-            else:
-                created.update(unverified=False, ok=True)
-        if created["unverified"]:
-            print(
-                f"+ WARNING: {name} might still be billing. Check GCE ownership.", file=sys.stderr
-            )
-            return
-        if not created["ok"]:
+    def release(preserve=False, *, dead_boot=False):
+        nonlocal creation
+        if creation == "retired":
+            return False
+        if creation == "none":
             print(
                 f"+ on_finish={cfg.on_finish}: {name} was never created; nothing to tear down.",
                 flush=True,
             )
-            return
+            return False
+
+        # The boot handler and finally block share one teardown. Never
+        # reissue a delete by name if confirmation failed or identity changed.
+        uncertain = creation == "unverified"
+        creation = "retired"
+        state = None
         if not cfg.dry_run and cfg.on_finish != "leave":
             try:
+                if uncertain:
+                    # Lost create response, cancellation or failed verification.
+                    # Reconcile only this exact launch, never dispatch or retry it.
+                    _owned(meta, launch_id, warm=True)
                 state = instance_state(meta)
-            except RuntimeError as exc:
-                monitor.event(teardown="failed")
-                print(f"+ WARNING: {exc}", file=sys.stderr)
-                return
+                if state == "UNKNOWN":
+                    # A transport failure at retirement can strand an otherwise
+                    # verified worker. A fresh read must still match both pins.
+                    state = instance_state(meta)
+            except (RuntimeError, OSError) as exc:
+                monitor.event(teardown="unknown" if uncertain else "failed")
+                print(
+                    f"+ WARNING: {name} in {cfg.project}/{cfg.zone} might still be billing. {exc}",
+                    file=sys.stderr,
+                )
+                return False
             if state == "DELETED":
                 monitor.event(teardown="released")
                 if worker is not None:
                     for out in worker.receipts:
                         monitor.observe(out, teardown="released")
-                return
+                return True
             if state == "UNKNOWN":
                 monitor.event(teardown="unknown")
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
-                return
+                return False
         finish = replace(cfg, on_finish="stop", native_environment=None) if preserve else cfg
-        if not cfg.dry_run and cfg.flex_start and state == "PENDING":
+        if cfg.flex_start and state == "PENDING":
             finish = replace(cfg, on_finish="delete")
         if preserve:
             print(
@@ -1246,7 +1257,8 @@ def _run(
             released = apply_on_finish(finish, name, local_ssd=True)
         else:
             released = apply_on_finish(finish, name)
-        if (cfg.flex_start or cfg.native_environment) and not cfg.dry_run and released:
+        confirm = dead_boot or uncertain or cfg.flex_start or cfg.native_environment
+        if confirm and not cfg.dry_run and released:
             try:
                 observed = instance_state(meta)
             except RuntimeError:
@@ -1257,11 +1269,12 @@ def _run(
             if not released:
                 monitor.event(teardown="failed", released_at=None)
                 print(f"+ WARNING: unconfirmed GCE cleanup for {name}", file=sys.stderr)
-            else:
-                monitor.event(teardown="released")
+        if released:
+            monitor.event(teardown="released")
         if worker is not None:
             for out in worker.receipts:
                 monitor.observe(out, teardown="released" if released else "failed")
+        return released and (not dead_boot or finish.on_finish == "delete")
 
     if cfg.dry_run:
         # Walk the provisioning and teardown commands without dispatching:
@@ -1311,13 +1324,16 @@ def _run(
                 raise ProvisioningError("Worker lifetime expired during warm-up")
             return seconds
 
+        def refresh():
+            _config_ssh(replace(cfg, ssh_ready_wait_seconds=warm_ssh_budget()), quiet=True)
+
         try:
             target, opts = provision()
             ssh.wait_until_ssh_reachable(
                 target,
                 ssh_opts=opts,
-                max_wait_s=min(budget(), cfg.ssh_ready_wait_seconds),
-                refresh_callback=None if private_ssh else lambda: _config_ssh(cfg, quiet=True),
+                max_wait_s=min(budget(), warm_ssh_budget()),
+                refresh_callback=None if private_ssh else refresh,
             )
             if needs_verify:
                 verify_worker(target, opts, min(budget(), 60))
@@ -1343,7 +1359,7 @@ def _run(
         return
 
     def classify_termination() -> Optional[str]:
-        if not cfg.spot or not created["ok"]:
+        if not cfg.spot or creation != "owned":
             return None
         r = subprocess.run(
             [
@@ -1944,6 +1960,7 @@ def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
     # Retry SSH readiness failures while the newly created guest boots, aborting
     # early if GCE explicitly confirms 0 bytes on serial port 1 after grace (#465).
     budget = cfg.ssh_ready_wait_seconds
+    deadline = monotonic() + budget
     aborted_reason: list[Optional[str]] = [None]
     last_serial_probe: list[float] = [0.0]
 
@@ -1956,7 +1973,8 @@ def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
         ):
             return None
         last_serial_probe[0] = elapsed_s
-        if is_serial_console_silent(cfg, name) is True:
+        timeout = min(20, math.ceil(budget - elapsed_s))
+        if timeout > 0 and is_serial_console_silent(cfg, name, timeout=timeout) is True:
             aborted_reason[0] = "dead_boot_silent_serial"
             return (
                 f"instance {name} in {cfg.zone} produced 0 bytes on serial port 1 "
@@ -1985,12 +2003,15 @@ def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
                 str(exc), worker_released=False, reason="ssh_unreachable"
             ) from exc
         raise
+    remaining = min(120, math.ceil(deadline - monotonic()))
+    if remaining <= 0:
+        raise CloudCliError(f"SSH readiness deadline expired while authorizing {name}")
     result = run_cli(
         [*cmd, "--dry-run"],
         label=f"resolve SSH on {name}",
-        timeout=120,
+        timeout=remaining,
         dry_run=cfg.dry_run,
-        policy=_ssh_setup_policy(min(budget, 120)),
+        policy=_ssh_setup_policy(remaining),
     )
     if cfg.dry_run:
         return name, SshOptions()
@@ -2014,11 +2035,12 @@ def resolve_private_ssh(cfg, name: str) -> tuple[str, SshOptions]:
 
 def _config_ssh(cfg, *, quiet: bool = False) -> None:
     """Publish ssh aliases for the project's instances into ~/.ssh/config."""
+    budget = min(120, cfg.ssh_ready_wait_seconds)
     run_cli(
         ["gcloud", "compute", "config-ssh", f"--project={cfg.project}", "--quiet"],
         label="gcloud compute config-ssh",
-        timeout=120,
-        policy=_ssh_setup_policy(120),
+        timeout=budget,
+        policy=_ssh_setup_policy(budget),
         dry_run=cfg.dry_run,
         # During the ssh wait this runs every poll; a transient failure
         # there should not abort a run that is otherwise coming up fine.
@@ -2063,7 +2085,9 @@ def apply_on_finish(cfg, name: str, *, local_ssd: bool = False) -> bool:
             dry_run=cfg.dry_run,
         )
         released = True
-        monitor.event(teardown="requested" if cfg.flex_start else "released")
+        # The caller owns confirmation. A premature "released" would mask
+        # a failed post-delete check when the group history is replayed.
+        monitor.event(teardown="requested")
 
     apply_teardown(
         on_finish=cfg.on_finish,
@@ -2157,7 +2181,12 @@ def instance_state(meta: dict) -> str:
             _describe_command(meta), capture_output=True, text=True, timeout=30, check=False
         )
         if r.returncode:
-            return "DELETED" if resource_not_found(r.stderr) else "UNKNOWN"
+            # An absent project or another missing resource cannot confirm
+            # deletion and authorize a replacement.
+            missing = resource_not_found(r.stderr) and re.search(
+                rf"(?<![\w-]){re.escape(meta['instance'])}(?![\w-])", r.stderr
+            )
+            return "DELETED" if missing else "UNKNOWN"
         info = json.loads(r.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return "UNKNOWN"

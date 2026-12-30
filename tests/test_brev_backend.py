@@ -244,7 +244,7 @@ def test_wait_until_ssh_reachable_raises_after_deadline(monkeypatch):
 
     monkeypatch.setattr(ssh_common, "SSH_OPTS", [])
     clock = [0.0]
-    monkeypatch.setattr("time.time", lambda: clock[0])
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
     monkeypatch.setattr(
         "time.sleep",
         lambda s: clock.__setitem__(0, clock[0] + s),
@@ -266,7 +266,7 @@ def test_wait_until_ssh_reachable_invokes_refresh_callback_periodically(monkeypa
 
     monkeypatch.setattr(ssh_common, "SSH_OPTS", [])
     clock = [0.0]
-    monkeypatch.setattr("time.time", lambda: clock[0])
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
     monkeypatch.setattr("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
 
     probes = []
@@ -2251,7 +2251,7 @@ def test_wait_until_ssh_reachable_bails_on_brev_instance_failed(monkeypatch):
 
     monkeypatch.setattr(ssh_common, "SSH_OPTS", [])
     clock = [0.0]
-    monkeypatch.setattr("time.time", lambda: clock[0])
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
     monkeypatch.setattr("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
 
     def always_refused(cmd, *a, **kw):
@@ -3279,3 +3279,25 @@ def test_brev_teardown_runs_even_when_provisioning_fails(tmp_path):
             brev.run(app, fn, [], {}, instance="box")
 
     assert finished == ["box"], "teardown must still fire when provisioning fails"
+
+
+def test_stalled_ssh_probe_cannot_overrun_readiness_deadline(monkeypatch):
+    from runplz.backends import ssh_common
+
+    clock = [0.0]
+    timeouts = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def stalled(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        advance(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(ssh_common.subprocess, "run", stalled)
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("time.sleep", advance)
+    with pytest.raises(RuntimeError, match="readiness probe timed out"):
+        ssh_common.wait_until_ssh_reachable("box", max_wait_s=35)
+    assert timeouts == [15, 5] and clock[0] == 35

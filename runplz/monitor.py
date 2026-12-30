@@ -589,7 +589,10 @@ def replay(events, *, stale_after=900, now=None, group_id=None):
                 prev, row = row, prev
             if prev["state"] in _TERMINAL and row["state"] not in _TERMINAL:
                 row.update({k: prev[k] for k in ("state", "compute", "delivery")})
-            if prev["teardown"] == "released":
+            # A single job attempt can replace a dead VM. Preserve a release
+            # across later observations of that placement only.
+            same_placement = prev.get("placement_started_at") == row.get("placement_started_at")
+            if same_placement and prev["teardown"] == "released":
                 row["teardown"] = "released"
                 row["released_at"] = prev.get("released_at", prev["timestamp"])
             if "published_bytes" in prev and "published_bytes" not in row:

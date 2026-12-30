@@ -198,11 +198,16 @@ def test_gcp_spot_stockout_falls_back_to_on_demand(tmp_path, monkeypatch, capsys
                 raise CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED")
             return ""
         if "describe" in cmd:
-            return {"name": cmd[4], "id": "12345", "status": "RUNNING", "labels": {}}
+            token = next(x for x in create_calls[-1] if x.startswith("--labels=")).split("=")[-1]
+            return dict(
+                name=cmd[4],
+                id="12345",
+                status="RUNNING",
+                labels={"runplz": "1", "runplz-launch": token},
+            )
         return ""
 
     monkeypatch.setattr(gcp, "run_cli", fake_run_cli)
-    monkeypatch.setattr(gcp, "_owned", lambda meta, lid: "RUNNING")
     monkeypatch.setattr(gcp, "_config_ssh", lambda *_a, **_kw: None)
     monkeypatch.setattr(gcp, "ensure_worker_dns", lambda *_a, **_kw: "ok")
     monkeypatch.setattr(gcp, "instance_state", lambda *_a, **_kw: "RUNNING")

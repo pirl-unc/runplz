@@ -1423,30 +1423,39 @@ def wait_until_ssh_reachable(
         f"+ waiting for {target} SSH to become reachable (up to {max_wait_s}s)...",
         flush=True,
     )
-    deadline = time.time() + max_wait_s
+    deadline = time.monotonic() + max_wait_s
     last_err = ""
     attempt = 0
-    while time.time() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         attempt += 1
-        probe = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                f"ConnectTimeout={probe_interval_s}",
-                *ssh_cmd_opts(ssh_opts),
-                target,
-                "true",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if probe.returncode == 0:
-            print(f"+ {target} SSH ready (attempt {attempt})", flush=True)
-            return
-        last_err = (probe.stderr or probe.stdout or "").strip().splitlines()[-1:] or [""]
-        last_err = last_err[0]
+        try:
+            # ConnectTimeout alone cannot bound a hung proxy or a stall
+            # after the connection opens. Bound the whole readiness probe.
+            probe = subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ConnectTimeout={probe_interval_s}",
+                    *ssh_cmd_opts(ssh_opts),
+                    target,
+                    "true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=min(probe_interval_s, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            last_err = "SSH readiness probe timed out"
+        else:
+            if probe.returncode == 0:
+                print(f"+ {target} SSH ready (attempt {attempt})", flush=True)
+                return
+            lines = (probe.stderr or probe.stdout or "").strip().splitlines()
+            last_err = lines[-1] if lines else ""
+        if time.monotonic() >= deadline:
+            break
         if refresh_callback is not None and attempt % 4 == 0:
             print(
                 f"+ {target} still unreachable after {attempt} probes "
@@ -1474,7 +1483,7 @@ def wait_until_ssh_reachable(
                 if type(exc).__name__ == "BrevInstanceFailed":
                     raise
                 print(f"+ refresh callback raised: {exc}", flush=True)
-        time.sleep(probe_interval_s)
+        time.sleep(max(0, min(probe_interval_s, deadline - time.monotonic())))
     raise RuntimeError(
         f"SSH to {target} never became reachable within {max_wait_s}s (last error: {last_err!r})."
     )
