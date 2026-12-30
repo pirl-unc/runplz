@@ -1502,3 +1502,36 @@ passed using the checkout. The full suite results are tracked on the PR.
 Only existing provider operation and audit records were read. The tests
 created no cloud resources. See [PR #481](https://github.com/pirl-unc/runplz/pull/481)
 for CI and release evidence.
+
+## #489–#496 · Worker execution, VM limits, planning and CLI contracts
+
+Owner is Codex. Goal is reliable admission, dispatch and preview with accurate
+examples. Depends on the 5.29.2 bootstrap protocol and 5.29 VM pools. Preserve
+existing worker environment keys, compatible scripts and pool limit spelling.
+
+- [x] Reproduce the eight findings against 5.29.2 with local scripts and the
+  offline VM fixture. Verify the existing focused tests pass.
+- [x] Stop admissions on failed retirement, share effective placement logic,
+  and accept max_workers alongside the existing pool limit.
+- [x] Validate worker and driver targets, separate CLI argument scopes, fix CPU
+  overrides and keep JSON reports parseable. Test collisions and lazy bodies.
+- [x] Verify standalone examples, reorganize the guides and check links.
+- [x] Run format, lint, tests and downstream compatibility checks. Track the
+  full loopback run and release evidence on [PR #497](https://github.com/pirl-unc/runplz/pull/497).
+
+Verified offline eviction, idle expiry, single-use admission and queued waiters.
+Planner and worker tests passed, including a shorter binding deadline. The
+CLI and bootstrap tests covered both registration styles, parsing and JSON.
+All 47 Python snippets parsed and all 36 local document links resolved.
+Format, lint and two downstream prewarm controller tests passed. The README
+worker returned the expected 250 steps from a fresh directory. Both offline
+5.30.0 distributions passed Twine validation and the built wheel passed an
+isolated import and pool limit check.
+
+The sandbox run passed 3,139 tests with 22 skips and 95.66% coverage. Five
+prestage fixtures could not bind localhost. They passed in the earlier 255-test
+worker and planning run with loopback enabled. GitHub main and PyPI both
+reported 5.29.2 when the branch was pushed. The [PR checks](https://github.com/pirl-unc/runplz/pull/497/checks)
+cover Python 3.10 through 3.12, two Modal SDK ranges and Docker SSH.
+Require a green full run and CI before merge, then verify the
+[5.30.0 release](https://pypi.org/project/runplz/5.30.0/) against its built files.

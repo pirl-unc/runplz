@@ -24,7 +24,7 @@ def summarize():
     from pathlib import Path
     return Path("/input/data").stat().st_size
 
-limits = dict(lifetime_seconds=3600, idle_seconds=120, max_concurrency=1)
+limits = dict(lifetime_seconds=3600, idle_seconds=120, max_workers=1)
 plan = summarize.plan("gcp", reuse=WorkerReuse(**limits))
 print(plan["worker"]["reuse_supported"], plan["worker"].get("error"))
 ```
@@ -74,11 +74,14 @@ Avoid rebinding the app during a scope.
 
 ## Run multiple shards per VM
 
-Set `max_concurrency` on the **pool** to limit VMs and `calls_per_worker`
+Set `max_workers` on the **pool** to limit VMs and `calls_per_worker`
 to set the number of calls each VM can run at once. Set `max_concurrency`
 on **map** or **starmap** to limit concurrent shards across that batch
 (default 32). The smaller of the map limit and the pool's total slots wins.
-Other concurrent calls in the scope also use these slots.
+Other concurrent calls in the scope also use these slots. The original
+pool keyword `max_concurrency` still works. Supply only one spelling.
+`WorkerReuse.max_workers` and `WorkerReuse.max_concurrency` give the same
+limit. Saved policies and the plan's reuse section keep `max_concurrency`.
 
 For example, this runs up to 16 shards on two VMs with eight slots each.
 The function requests one vCPU and 2 GB of memory per shard, so each VM
@@ -91,7 +94,7 @@ def square(index):
 
 if __name__ == "__main__":
     app.bind("gcp")
-    with app.reuse_workers(max_concurrency=2, calls_per_worker=8):
+    with app.reuse_workers(max_workers=2, calls_per_worker=8):
         plan = square.plan(n_shards=100, max_concurrency=16)
         if not plan["ok"]:
             raise ValueError(plan["worker"].get("error") or plan["blocked_reasons"])
@@ -117,6 +120,10 @@ if __name__ == "__main__":
   Idle time starts after the last active call returns.
 
 ## Lifetime and cleanup
+
+If a worker's release cannot be confirmed, the pool stops admitting work.
+Queued and subsequent calls raise `WorkerLost`. Already completed calls keep
+their results. Check the provider for remaining VMs before opening a new scope.
 
 The driver retires idle workers and stops admitting calls when a VM reaches
 `lifetime_seconds`. On EC2 and Brev, running calls can finish after this
@@ -179,7 +186,7 @@ Warm-up is opt-in and can start billing immediately. It checks the job's
 placement, including `Accelerator` requirements and readiness, then leases a
 worker under the normal concurrency and lifetime limits. The Future returns
 the worker ID or raises the setup error. A closed or foreign scope rejects
-requests. At most `max_concurrency` warm requests can be outstanding.
+requests. At most `max_workers` warm requests can be outstanding.
 An available matching worker can be warmed again. Warm-up waits if all
 worker slots are busy. Reserve a slot for overlap within one pool.
 

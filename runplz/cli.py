@@ -10,8 +10,8 @@ Usage:
     runplz tail [--outputs-dir <path>] [--host <host>] [--run-id <id>] [-n N] [-f]
     runplz status [--outputs-dir <path>] [--host <host>] [--run-id <id>]
 
-Extra arguments after <script.py> are passed through to the script's
-@app.local_entrypoint — modal-style:
+Separate job flags from run options with -- when a flag has both meanings.
+Use runplz BACKEND SCRIPT --help to inspect the job parameters.
 
     @app.local_entrypoint()
     def main(steps: int = 100, dataset: str = "small"): ...
@@ -37,9 +37,10 @@ import json
 import sys
 import typing
 import warnings
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 
-from runplz.app import repo_root_for
+from runplz.app import invoke_sync, repo_root_for
 from runplz.backends import listing, registry
 from runplz.backends.listing import JobRecord
 
@@ -84,13 +85,36 @@ def main(argv=None):
     if argv_list and argv_list[0] in ("kill", "cancel"):
         return _kill_main(argv_list[1:], prog=argv_list[0])
 
+    # Split before argparse can consume job flags or drop the separator
+    # differently depending on where the last run option appeared.
+    boundary = argv_list.index("--") if "--" in argv_list else len(argv_list)
+    run_args = argv_list[:boundary]
+    job_args = argv_list[boundary + 1 :]
+    show_help = any(arg in ("--help", "-h") for arg in run_args)
     p = argparse.ArgumentParser(
         prog="runplz",
-        description="Run a Python @app.function on a chosen backend.",
+        description="Run a Python function on a chosen backend.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Commands
+  plan                Preview placement, transfers and cost
+  doctor, hardware    Check setup or inspect local accelerators
+  ps, status, group   List jobs, inspect a run or follow a group
+  tail (logs)         Stream logs
+  kill (cancel)       Stop a run
+  collect             Fetch detached outputs
+
+Use runplz COMMAND --help for command options.
+Use runplz BACKEND SCRIPT --help for job arguments.
+Pass job arguments after -- when a name also belongs to runplz.
+Example: runplz local job.py --stage train -- --stage preprocess""",
         allow_abbrev=False,
     )
-    p.add_argument("backend", choices=list(registry.names()))
-    p.add_argument("script", help="Path to a job script defining an App with @local_entrypoint.")
+    p.add_argument("backend", choices=list(registry.names()), nargs="?" if show_help else None)
+    p.add_argument(
+        "script",
+        nargs="?" if show_help else None,
+        help="Job script defining an App with one function or a local entrypoint.",
+    )
     p.add_argument(
         "--outputs-dir",
         default="out",
@@ -148,7 +172,12 @@ def main(argv=None):
         type=int,
         help="Require a provider-enforced VM lifetime from startup.",
     )
-    args, entrypoint_argv = p.parse_known_args(argv)
+    if show_help:
+        run_args = [arg for arg in run_args if arg not in ("-h", "--help")]
+    args, extra = p.parse_known_args(run_args)
+    if show_help and not args.script:
+        p.print_help()
+        p.exit()
 
     script_path = Path(args.script).resolve()
     if not script_path.is_file():
@@ -163,6 +192,18 @@ def main(argv=None):
     # generic message, and this one names the script and says what to add.
     if app.entrypoint is None:
         _install_default_entrypoint_or_error(app, script_path, p.error)
+
+    if show_help:
+        p.print_help()
+    entrypoint_kwargs = _parse_entrypoint_args(
+        app.entrypoint,
+        extra + job_args,
+        p.error,
+        show_help=show_help,
+        run_flags={arg.partition("=")[0] for arg in set(run_args).difference(extra)}
+        if boundary == len(argv_list)
+        else set(),
+    )
 
     # The CLI binds through App.bind() rather than reimplementing it. It used
     # to set app._backend by hand with its own copy of the validation, and
@@ -194,8 +235,6 @@ def main(argv=None):
     except (ValueError, RuntimeError) as exc:
         p.error(str(exc))
 
-    entrypoint_kwargs = _parse_entrypoint_args(app.entrypoint, entrypoint_argv, p.error)
-
     # Resolve the log path relative to the same outputs-dir we'll hand to
     # the backend. The log-capture has to wrap everything after this point,
     # including the entrypoint and the backend dispatch.
@@ -209,18 +248,18 @@ def main(argv=None):
         app_name=app.name,
     )
     if log_path is None:
-        app.entrypoint(**entrypoint_kwargs)
+        invoke_sync(app.entrypoint, **entrypoint_kwargs)
         return
     print(f"+ logging driver output to {log_path}", flush=True)
     with tee_stdio_to(log_path):
-        app.entrypoint(**entrypoint_kwargs)
+        invoke_sync(app.entrypoint, **entrypoint_kwargs)
 
 
 _TRUTHY = {"true", "yes", "1", "on"}
 _FALSY = {"false", "no", "0", "off"}
 
 
-def _parse_entrypoint_args(entrypoint, extra_argv, fail):
+def _parse_entrypoint_args(entrypoint, extra_argv, fail, *, show_help=False, run_flags=()):
     """Map leftover CLI argv onto the entrypoint's typed signature.
 
     Each `@app.local_entrypoint()` parameter becomes a `--<name>` flag with
@@ -228,7 +267,7 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
     are unsupported. Parameters without a default are required.
     """
     sig = inspect.signature(entrypoint)
-    if not sig.parameters:
+    if not sig.parameters and not show_help:
         if extra_argv:
             fail(
                 f"entrypoint {entrypoint.__name__}() takes no arguments, "
@@ -238,7 +277,8 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
 
     ep = argparse.ArgumentParser(
         prog=f"runplz ... {entrypoint.__name__}",
-        description=f"Arguments for @app.local_entrypoint def {entrypoint.__name__}(...):",
+        description=f"Job arguments for {entrypoint.__name__}{sig}",
+        allow_abbrev=False,
         add_help=False,  # --help is already owned by the outer parser
     )
     hint_target = inspect.unwrap(entrypoint)
@@ -246,7 +286,10 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
         hints = typing.get_type_hints(hint_target)
     except Exception:
         hints = {}
+    job_flags = set()
     for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            fail(f"CLI entrypoint parameter {name!r} is positional-only. Use a keyword parameter.")
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             fail(
                 f"entrypoint {entrypoint.__name__}() uses *args/**kwargs which "
@@ -257,6 +300,12 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
         declared_type = _effective_type(annotation)
         has_default = param.default is not inspect.Parameter.empty
         flag = f"--{name.replace('_', '-')}"
+        flags = {flag}
+        if declared_type is bool:
+            flags.add("--no-" + flag[2:])
+        if job_flags.intersection(flags):
+            fail(f"Duplicate job option for {name!r}. Rename one of the parameters.")
+        job_flags.update(flags)
         if declared_type is bool:
             _add_bool_flag(ep, flag, name, has_default, param.default)
         else:
@@ -267,6 +316,16 @@ def _parse_entrypoint_args(entrypoint, extra_argv, fail):
                 default=param.default if has_default else None,
                 type=_coercer_for(declared_type, param_name=name, fail=fail),
             )
+    if show_help:
+        ep.print_help()
+        ep.exit()
+    collisions = job_flags.intersection(run_flags)
+    if collisions:
+        flag = sorted(collisions)[0]
+        fail(
+            f"{flag} is both a run option and a job argument. "
+            f"Place run options before -- and job arguments after it, e.g. -- {flag} VALUE."
+        )
     try:
         ns = ep.parse_args(extra_argv)
     except SystemExit as exc:
@@ -383,6 +442,7 @@ def _apply_cli_gpu_override(app, raw_gpu: str, fail) -> None:
         fn.gpu = parsed_gpu
         if parsed_gpu is None:
             fn.min_gpu_memory = None
+            fn.min_gpus = 1
 
 
 def _install_default_entrypoint_or_error(app, script_path, fail):
@@ -932,7 +992,9 @@ def _plan_main(argv):
     if not script_path.is_file():
         print(f"Script not found: {script_path}", file=sys.stderr)
         return 2
-    app = _load_app(script_path)
+    # Import-time diagnostics must not prefix the machine-readable report.
+    with redirect_stdout(sys.stderr) if args.as_json else nullcontext():
+        app = _load_app(script_path)
     if args.gpu is not None:
         _apply_cli_gpu_override(app, args.gpu, p.error)
     if not app.functions:

@@ -16,6 +16,7 @@ import pytest
 from runplz import App, GcpConfig, Image, Retries, dashboard, monitor, storage, workers
 from runplz.backends import gcp, prestage
 from runplz.backends import ssh_common as ssh
+from runplz.backends.provisioning import CloudCliError
 from runplz.storage.types import compute_sha256_bytes
 from runplz.storage.volumes import stage_into_container_paths
 from runplz.workers import WorkerLost, WorkerReuse
@@ -1199,3 +1200,73 @@ def test_packed_docker_launch_uses_its_own_build_tag(monkeypatch):
         assert f"-t {run.image_tag} " in commands[i]
         assert f"{run.image_tag} python -m runplz._bootstrap" in commands[i + 2]
     assert runs[0].image_tag != runs[1].image_tag
+
+
+@pytest.mark.parametrize("retirement", ["evict", "idle"])
+def test_unconfirmed_retirement_blocks_new_allocations(vm, retirement):
+    with vm.app.reuse_workers(**LIMITS, max_workers=1, calls_per_worker=2) as pool:
+        vm.fn.remote()
+        vm.status = "UNKNOWN"
+        if retirement == "idle":
+            vm.now += 31
+            pool.expire_idle()
+        with pytest.raises(WorkerLost, match="confirm cleanup"):
+            vm.fn.with_options(gpu="T4").remote(retries=2)
+        assert len(vm.creates) == 1
+        assert not vm.deletes and not vm.stops
+
+
+def test_single_use_cleanup_failure_does_not_repeat_completed_shard(vm, monkeypatch):
+    monkeypatch.setattr(gcp, "apply_on_finish", Mock(return_value=False))
+    with vm.app.reuse_workers(**LIMITS, single_use=True):
+        results = vm.fn.map(range(3), return_exceptions=True, retries=1)
+    assert results[0].error is None
+    assert all(isinstance(r.error, WorkerLost) for r in results[1:])
+    assert len(vm.creates) == len(vm.calls) == 1
+
+
+def test_unconfirmed_retirement_wakes_waiter(vm, monkeypatch):
+    waiting = threading.Event()
+    with vm.app.reuse_workers(**LIMITS, single_use=True) as pool:
+        original = pool._select
+
+        def select(*args):
+            worker = original(*args)
+            if worker is None:
+                waiting.set()
+            return worker
+
+        monkeypatch.setattr(pool, "_select", select)
+        with pool.lease("key", "first", lambda meta: True) as worker:
+            worker.release = lambda preserve: False
+            waiter = vm.fn.spawn()
+            assert waiting.wait(5)
+        with pytest.raises(WorkerLost, match="confirm cleanup"):
+            waiter.get(timeout=5)
+        assert not vm.creates
+
+
+def test_worker_plan_includes_active_sizing_and_bound_deadline(vm, tmp_path):
+    vm.app.bind("gcp", repo_root=tmp_path, worker_lifetime_seconds=180)
+    with vm.app.reuse_workers(**LIMITS, max_workers=2, calls_per_worker=2):
+        worker = vm.fn.worker_plan()
+        assert worker == vm.fn.plan()["worker"]
+        assert worker["placement"][0]["machine"] == "g2-standard-24"
+        assert worker["lifetime"]["worker_lifetime_seconds"] == 180
+        assert worker["lifetime"]["termination_action"] == "STOP"
+        assert worker["reuse"]["max_concurrency"] == 2
+    with vm.app.reuse_workers(**LIMITS, calls_per_worker=3):
+        with pytest.raises(CloudCliError) as error:
+            vm.fn.worker_plan()
+        assert vm.fn.plan()["worker"]["error"] == str(error.value)
+    assert vm.fn.worker_plan()["placement"][0]["machine"] == "g2-standard-4"
+
+
+def test_max_workers_alias_preserves_existing_configurations():
+    policy = WorkerReuse(max_workers=2)
+    assert policy == WorkerReuse(7200, 300, 2) == WorkerReuse(max_concurrency=2)
+    assert replace(policy, max_concurrency=3).max_workers == 3
+    with pytest.raises(ValueError, match="only one"):
+        WorkerReuse(max_workers=2, max_concurrency=1)
+    with pytest.raises(ValueError, match="positive"):
+        WorkerReuse(max_workers=False)

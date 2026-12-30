@@ -21,7 +21,7 @@ class WorkerLost(RuntimeError):
     """The caller must restore a committed input or rerun the named producer."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class WorkerReuse:
     """Limit the VMs and simultaneous calls in one attached worker scope.
 
@@ -32,23 +32,52 @@ class WorkerReuse:
         enforces a hard provider deadline.
     idle_seconds : int
         Retire the VM this long after the last call finishes.
-    max_concurrency : int
+    max_workers : int
         Maximum number of VMs, including ones being started or retired.
+        The original max_concurrency spelling and positional order still work.
     calls_per_worker : int
         Number of concurrent Docker calls per VM. Each has its own output
         directory and, for GPU requests, its own devices.
     """
 
-    lifetime_seconds: int = 7200
-    idle_seconds: int = 300
-    max_concurrency: int = 1
-    affinity: str = "prefer"
-    share_scratch: bool = False
-    preserve_on_error: bool = True
-    single_use: bool = False
-    calls_per_worker: int = 1
+    lifetime_seconds: int
+    idle_seconds: int
+    max_concurrency: int
+    affinity: str
+    share_scratch: bool
+    preserve_on_error: bool
+    single_use: bool
+    calls_per_worker: int
 
-    def __post_init__(self):
+    def __init__(
+        self,
+        lifetime_seconds: int = 7200,
+        idle_seconds: int = 300,
+        max_concurrency: int | None = None,
+        affinity: str = "prefer",
+        share_scratch: bool = False,
+        preserve_on_error: bool = True,
+        single_use: bool = False,
+        calls_per_worker: int = 1,
+        *,
+        max_workers: int | None = None,
+    ):
+        # Keep one stored field so dataclasses.replace and older serialized
+        # configurations retain the original constructor contract.
+        if max_workers is not None:
+            if max_concurrency is not None:
+                raise ValueError("Specify only one of max_workers and max_concurrency")
+            max_concurrency = max_workers
+        object.__setattr__(
+            self, "max_concurrency", 1 if max_concurrency is None else max_concurrency
+        )
+        object.__setattr__(self, "lifetime_seconds", lifetime_seconds)
+        object.__setattr__(self, "idle_seconds", idle_seconds)
+        object.__setattr__(self, "affinity", affinity)
+        object.__setattr__(self, "share_scratch", share_scratch)
+        object.__setattr__(self, "preserve_on_error", preserve_on_error)
+        object.__setattr__(self, "single_use", single_use)
+        object.__setattr__(self, "calls_per_worker", calls_per_worker)
         if type(self.calls_per_worker) is not int or self.calls_per_worker < 1:
             raise ValueError("calls_per_worker must be a positive integer")
         if self.calls_per_worker > 1 and (self.single_use or self.share_scratch):
@@ -64,7 +93,7 @@ class WorkerReuse:
         if self.affinity not in ("prefer", "require"):
             raise ValueError("Worker affinity must be prefer or require")
         if self.affinity == "require" and self.max_concurrency != 1:
-            raise ValueError("Same-worker affinity requires max_concurrency=1")
+            raise ValueError("Same-worker affinity requires max_workers=1")
         for name in ("share_scratch", "preserve_on_error", "single_use"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -72,6 +101,11 @@ class WorkerReuse:
             raise ValueError("single_use cannot guarantee same-worker affinity across calls")
         if self.share_scratch and self.affinity != "require":
             raise ValueError("Shared scratch requires hard same-worker affinity")
+
+    @property
+    def max_workers(self) -> int:
+        """Maximum VMs in the scope, independent of the shard concurrency limit."""
+        return self.max_concurrency
 
     def validate(self, backend, cfg, detached):
         if not backend or not registry.get(backend).supports_reuse:
@@ -189,8 +223,9 @@ class WorkerPool:
         self._workers: list[_Worker] = []
         self._waiting = []
         self._closed = False
+        self._unconfirmed_worker = None
         self._closing = threading.Event()
-        self._executor = ThreadPoolExecutor(max_workers=policy.max_concurrency)
+        self._executor = ThreadPoolExecutor(max_workers=policy.max_workers)
         self._warming = set()
         self._lifetime = policy.lifetime_seconds
         self._producer = None
@@ -227,7 +262,7 @@ class WorkerPool:
                 raise ValueError("Warm a function of this App inside its active worker scope")
             if self.app._backend != "gcp":
                 raise ValueError("Explicit worker warm-up is supported only on GCP")
-            if len(self._warming) >= self.policy.max_concurrency:
+            if len(self._warming) >= self.policy.max_workers:
                 raise ValueError("Worker warm-up limit reached")
             _, _, concrete = self.app._validate_dispatch_target(fn)
             future = self._executor.submit(
@@ -316,6 +351,7 @@ class WorkerPool:
     def _retire(self, worker, *, preserve=False, current=False):
         worker.prefetch_cancel.set()
         worker.transfers.shutdown(wait=False, cancel_futures=True)
+        released = worker.release is None
         try:
             if worker.release:
                 # Only the current call owns synchronous teardown events. An
@@ -331,6 +367,11 @@ class WorkerPool:
                     monitor.observe(path, teardown="released" if released else "failed")
         finally:
             with self._lock:
+                # A failed or interrupted teardown can leave a billable VM.
+                # Wake waiters and refuse further admissions in this scope.
+                # The just-completed call must not be retried for this.
+                if not released:
+                    self._unconfirmed_worker = worker.id
                 self._workers.remove(worker)
                 self._lock.notify_all()
 
@@ -359,6 +400,11 @@ class WorkerPool:
                 while True:
                     if self._closed:
                         raise WorkerLost("Worker scope closed before dispatch")
+                    if self._unconfirmed_worker:
+                        raise WorkerLost(
+                            f"Could not confirm cleanup of worker {self._unconfirmed_worker}. "
+                            "Check the provider for running VMs before starting a new scope."
+                        )
                     worker = self._select(key, lifetime, warm)
                     if worker is not None:
                         first = not worker.slots
@@ -400,7 +446,7 @@ class WorkerPool:
             return None
         if compatible:
             return compatible
-        if len(self._workers) >= self.policy.max_concurrency:
+        if len(self._workers) >= self.policy.max_workers:
             return idle[0] if idle else None
         if self.policy.affinity == "require" and self._producer:
             raise WorkerLost(

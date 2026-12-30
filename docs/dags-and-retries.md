@@ -42,8 +42,8 @@ def main():
 ```
 
 - Each `.spawn()` call receives its own isolated outputs subdirectory (`<outputs_dir>/spawn-<slug>-<id8>`, or custom relative `outputs_subdir=...`).
-- `runplz.gather(...)` **always waits for every sibling future before raising** so active cloud VMs or Slurm jobs are never orphaned mid-teardown. If 1 future fails, `gather()` re-raises that exact exception; if 2+ fail, it raises `GatherError` (with `.futures` and `.failures`). Pass `return_exceptions=True` to collect exceptions alongside values.
-- A queued cancellation counts as finished immediately. `gather(timeout=...)` uses one deadline for all siblings. With `return_exceptions=True`, each cancelled position contains a `CancelledError`.
+- `runplz.gather(...)` waits for all siblings before raising a task failure. If 1 future fails, `gather()` re-raises that exact exception; if 2+ fail, it raises `GatherError` (with `.futures` and `.failures`). Pass `return_exceptions=True` to collect exceptions alongside values.
+- A queued cancellation counts as finished immediately. `gather(timeout=...)` uses one deadline for all siblings. At the deadline it raises `TimeoutError` if work is pending. Pending jobs continue running. Keep their futures to call `.get()` or `gather()` again. With `return_exceptions=True`, each cancelled position contains a `CancelledError`.
 - `RemoteFuture` supports `.get(timeout=...)`, `.result(timeout=...)`, `.done()`, `.running()`, `.exception()`, `.cancel()`, `.cancelled()`, `.outputs_dir`, `.attempts`, `.metrics`, and `.metrics_summary()`.
 
 ## `Retries` and automatic OOM / timeout escalation
@@ -78,7 +78,7 @@ def heavy_stage(sample: str): ...
 Every attempt injects retry metadata into the worker environment across all backends:
 - `RUNPLZ_ATTEMPT` — 1-based attempt number (`1`, `2`, ...)
 - `RUNPLZ_MAX_ATTEMPTS` — total configured attempts (`max_retries + 1`)
-- `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `oom`, `timeout`, or `error`) when `attempt > 1`
+- `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `oom`, `disk_full`, `timeout`, or `error`) when `attempt > 1`
 - `RUNPLZ_CHECKPOINT_DIR` — worker directory synced to/from `Retries(checkpoint_uri=...)` (read this variable in the job)
 
 When `checkpoint_uri` is set (`r2://`, `s3://`, `gs://`, `drive://`, `file://`, local path, or `storage.ref(...)`), `runplz` automatically forwards matching credentials/profiles, pre-stages existing checkpoints into `$RUNPLZ_CHECKPOINT_DIR` before your function starts, and syncs new/modified files back periodically, on `SIGTERM`, and on exit.

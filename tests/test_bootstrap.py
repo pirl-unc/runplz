@@ -158,3 +158,74 @@ def test_bootstrap_default_args_and_kwargs(tmp_path, capsys):
     with mock.patch.dict("os.environ", env, clear=False):
         _bootstrap.main()
     assert "[runplz] result: 'hello'" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "async def work(): return 10",
+        "def work(): yield 10",
+        "async def work(): yield 10",
+        "def work(): return hidden()",
+    ],
+)
+@pytest.mark.parametrize("decorated", [True, False])
+def test_lazy_worker_never_reports_success(tmp_path, definition, decorated):
+    script = tmp_path / "job.py"
+    prefix = """
+from runplz import App, Image
+app = App("lazy")
+async def hidden(): return 10
+"""
+    if decorated:
+        prefix += '@app.function(image=Image.from_registry("python"))\n'
+    script.write_text(prefix + definition)
+    out = tmp_path / "out"
+    out.mkdir()
+    env = {**_env_for(script, "work"), "RUNPLZ_OUT": str(out)}
+    with mock.patch.dict(os.environ, env), pytest.raises(TypeError, match="synchronous"):
+        _bootstrap.main()
+    assert not (out / ".runplz/result.json").exists()
+    assert json.loads((out / ".runplz/metrics.json").read_text())["backend_state"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "definition",
+    ["async def work(x): return x", "def work(x): yield x", "async def work(x): yield x"],
+)
+def test_reject_lazy_worker_before_preparing_backend(tmp_path, definition):
+    script = tmp_path / "job.py"
+    script.write_text(definition)
+    app = App("lazy")
+    work = app.function(image=Image.from_registry("python"))(runpy.run_path(str(script))["work"])
+    app.bind("local", repo_root=tmp_path)
+    with mock.patch("runplz.backends.local.prepare_fanout") as prepare:
+        with pytest.raises(TypeError, match="synchronous"):
+            work.map([1])
+        prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("collision", ["", "def work(): return 'wrong'"])
+def test_nested_registration_keeps_local_but_refuses_remote(tmp_path, collision):
+    script = tmp_path / "job.py"
+    script.write_text(
+        collision
+        + """
+def factory():
+    def work():
+        return "nested"
+    return work
+"""
+    )
+    app = App("nested")
+    work = app.function(image=Image.from_registry("python"))(
+        runpy.run_path(str(script))["factory"]()
+    )
+    assert work.local() == "nested"
+    app.bind("local", repo_root=tmp_path)
+    with mock.patch("runplz.backends.local.run") as run:
+        with pytest.raises(ValueError, match="module level"):
+            work.remote()
+        with pytest.raises(ValueError, match="module level"):
+            work.spawn()
+        run.assert_not_called()

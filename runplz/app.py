@@ -18,6 +18,7 @@ __all__ = [
     "RemoteFuture",
     "GatherError",
     "gather",
+    "invoke_sync",
     "repo_root_for",
     "validate_image_vs_brev_mode",
     "PRECONDITION_KEYS",
@@ -418,6 +419,36 @@ def _validate_wait_timeout(label: str, timeout: Optional[float]) -> None:
         )
 
 
+def _require_sync(fn):
+    if (
+        inspect.iscoroutinefunction(fn)
+        or inspect.isgeneratorfunction(fn)
+        or inspect.isasyncgenfunction(fn)
+    ):
+        raise TypeError(
+            f"{fn.__name__} must be a synchronous function. "
+            "Wrap async work in a synchronous driver and consume generators inside it."
+        )
+
+
+def invoke_sync(fn, /, *args, **kwargs):
+    """Invoke a worker or driver once and reject deferred execution.
+
+    A wrapper may hide an async or generator function from inspection.
+    Check its result before reporting a successful invocation.
+    """
+    _require_sync(fn)
+    result = fn(*args, **kwargs)
+    if inspect.isawaitable(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+        raise TypeError(
+            f"Expected a synchronous result, got {type(result).__name__}. "
+            "Await or consume the result inside the function."
+        )
+    return result
+
+
 def gather(
     *futures: Any,
     return_exceptions: bool = False,
@@ -426,8 +457,9 @@ def gather(
     """Wait for spawned :class:`RemoteFuture` handles and return results in input order (#265).
 
     Accepts variadic futures (``gather(f1, f2, f3)``) or a single iterable of
-    futures (``gather([f1, f2, f3])``). Always waits for every future to finish
-    before raising so sibling cloud/Slurm jobs are not orphaned mid-teardown.
+    futures (``gather([f1, f2, f3])``). Waits for siblings before raising task
+    failures. A timeout limits the wait and leaves unfinished work running.
+    Keep the futures to collect their results later.
 
     When ``return_exceptions=False`` (default):
     - 0 failures -> returns ``[val1, val2, ...]`` in input order.
@@ -952,18 +984,11 @@ class Function:
         worker_lifetime_seconds: Optional[int] = None,
     ) -> dict:
         """Explain effective worker placement and expiry offline, without allocating anything."""
-        from runplz.backends.worker_plan import plan_worker
+        from runplz.planning import plan_worker
 
-        selected = backend or self.app._backend
-        if not selected:
-            raise ValueError("Specify a backend or bind the app before planning.")
-        if selected == self.app._backend:
-            options = self.app._backend_kwargs
-            if detach is None:
-                detach = options.get("detach")
-            if worker_lifetime_seconds is None:
-                worker_lifetime_seconds = options.get("worker_lifetime_seconds")
-        return plan_worker(self, selected, detach, worker_lifetime_seconds)
+        return plan_worker(
+            self, backend, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
+        )
 
     def _submission(self) -> "Function":
         """Capture a consistent binding and configuration for all attempts in this call."""
@@ -1225,7 +1250,7 @@ class Function:
 
         if self.app.worker_pool:
             reuse = self.app.worker_pool.policy
-            workers = min(workers, reuse.max_concurrency * reuse.calls_per_worker)
+            workers = min(workers, reuse.max_workers * reuse.calls_per_worker)
             # The submission owns a private copy of the App. Share one
             # Docker build per VM within this map, never across submissions.
             self.app._fanout_id = uuid.uuid4().hex
@@ -1475,7 +1500,7 @@ class App:
         """Scope attached calls using the limits in :class:`runplz.workers.WorkerReuse`.
 
         Defaults to one VM, one call at a time, a two-hour lifetime and
-        five minutes idle. Set max_concurrency for the VM limit and
+        five minutes idle. Set max_workers (formerly max_concurrency) for the VM limit and
         calls_per_worker for parallel Docker calls per VM. Only GCE
         enforces a provider deadline after launcher loss.
 
@@ -1704,6 +1729,20 @@ class App:
                 f"to the remote and locates the script inside it, so the script "
                 f"must live under it."
             )
+        _require_sync(function.fn)
+        # The wire target is a file and a single module attribute. For an
+        # inferred target, check the binding without importing user code again.
+        # An explicitly substituted script has its own namespace.
+        fn = function.fn
+        if script == Path(inspect.getfile(fn)).resolve():
+            binding = getattr(fn, "__globals__", {}).get(function.name)
+            if isinstance(binding, Function):
+                binding = binding.fn
+            if getattr(fn, "__qualname__", "") != function.name or binding is not fn:
+                raise ValueError(
+                    f"Cannot dispatch {function.name!r} by name in {script}. "
+                    "Define the worker at module level and keep its original name bound."
+                )
         # env and secrets may have been edited since decoration. Check them
         # before a batch can allocate workers.
         _validate_secrets(function.name, function.secrets, env_keys=function.env)
