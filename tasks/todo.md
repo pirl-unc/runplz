@@ -1439,4 +1439,5 @@ SSH stalls, scope exit and deletion that cannot be confirmed. Format and
 lint passed. The full suite passed with 3,095 tests, 6 skips and 95.87%
 coverage. Two downstream prewarm controller tests passed using the checkout.
 Only existing provider operation and audit records were read. The tests
-created no cloud resources. Release evidence will be recorded on the PR.
+created no cloud resources. See [PR #481](https://github.com/pirl-unc/runplz/pull/481)
+for CI and release evidence.
