@@ -165,6 +165,12 @@ Three instance paths:
 2. **`--instance my-box` (exists):** attaches (auto-starting if stopped).
 3. **`--instance my-box` (missing):** fails fast (typo guard) unless `BrevConfig(auto_create_instances=True)`.
 
+For a new box, runplz checks the Brev instance ID after creation, before
+dispatch and before cleanup. Stop and delete requests use that ID. If a
+create reports a name conflict or the ID cannot be confirmed, runplz
+refuses to use or clean up the box by name. Check `brev ls --json` and
+billing before retrying. A lost response can leave a running instance.
+
 | Field | Default | Notes |
 |---|---|---|
 | `auto_create_instances` | `False` | Opt in to auto-creating missing named instances |
@@ -181,6 +187,12 @@ Three instance paths:
 ## `SshConfig`
 
 Requires `--host <target>` (or `app.bind("ssh", host=...)`). User-owned box — `on_finish` is pinned to `"leave"`. Probes hardware before launch and warns on spec mismatches. Supports `user`, `port`, `ssh_key_path`, `use_docker=True`, `max_runtime_seconds`, `max_inactivity_seconds`, `inactivity_action`, `ssh_ready_wait_seconds`.
+
+SSH Docker jobs launch the image ID recorded by their build. All shards
+of one `.map()` or `.starmap()` share a single build, even when other jobs
+build images on the same host. If you call the SSH driver directly, pass
+the entire result of `prepare_fanout()` to `run()` as keyword arguments.
+Setting `skip_image_build=True` alone cannot identify the prepared image.
 
 ## `GcpConfig`
 

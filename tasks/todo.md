@@ -6,6 +6,28 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### #482 — Concurrent Docker dispatches can launch another build's image
+
+- Codex owns the SSH fix. Pin Docker's build result within each existing
+  remote run directory. Share the preparation run ID across map shards.
+- Direct callers skipping a build need the ID returned by `prepare_fanout`.
+  The App and CLI manage this automatically. No downstream callers of the
+  low-level flag were found in the four checked repositories.
+- The [shell regression](../tests/test_ssh_backend.py) passed for both build
+  forms, fanout reuse and missing or malformed IDs. Direct and detached
+  checks passed. Track CI and release evidence on
+  [PR #486](https://github.com/pirl-unc/runplz/pull/486).
+
+### #484 — Avoid Brev cleanup by name after an ambiguous create
+
+- Codex owns the Brev fix. Require a successful create and unique provider
+  ID for new boxes. Check it after startup and before cleanup. Preserve
+  explicit selection of existing instances.
+- [Offline tests](../tests/test_brev_backend.py) passed for collisions, ID
+  changes and cleanup retries. Format, lint and two downstream storage
+  checks passed. Track full verification and PyPI publication with #482
+  on [PR #486](https://github.com/pirl-unc/runplz/pull/486).
+
 ### #480 — Support intra-VM multi-shard packing on GCP, AWS and Brev VM pools
 
 - Owner is Codex. Allow bounded concurrent calls on each scoped VM while

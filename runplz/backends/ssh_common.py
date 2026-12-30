@@ -2075,6 +2075,13 @@ def _remote_build_lock_for(target: str) -> threading.Lock:
         return lock
 
 
+def _image_id_file(build_run_id: str) -> str:
+    if build_run_id in ("", ".", ".."):
+        raise ValueError("Expected a Docker build run ID")
+    validate_run_id(build_run_id, what="Docker build run ID")
+    return f"$HOME/{REMOTE_RUNS_DIR}/{build_run_id}/image.id"
+
+
 def build_image(
     target: str,
     image,
@@ -2086,6 +2093,11 @@ def build_image(
     Dockerfile or from a synthesized one (Image.from_registry + DSL ops)."""
     remote_repo = _remote_repo_shell(remote_run)
     tag = remote_run.image_tag if remote_run else REMOTE_IMAGE_TAG
+    # Packed workers already own a private tag. On persistent hosts, keep
+    # the familiar tag but pin each build without accumulating extra tags.
+    iid_flag = ""
+    if remote_run and not remote_run.image_id:
+        iid_flag = f'--iidfile "{_image_id_file(remote_run.run_id)}" '
     with _remote_build_lock_for(target):
         _record_remote_event(target, remote_run, "build_image_start", ssh_opts=ssh_opts)
         if image.dockerfile is not None:
@@ -2094,14 +2106,14 @@ def build_image(
                 f"set -euo pipefail; "
                 f'cd "{remote_repo}" && '
                 f"sudo docker build -f {shlex.quote(image.dockerfile)} "
-                f"-t {tag} {shlex.quote(context)}"
+                f"{iid_flag}-t {tag} {shlex.quote(context)}"
             )
         else:
             df = image.render_dockerfile()
             build = (
                 f"set -euo pipefail; "
                 f'cd "{remote_repo}" && '
-                f"cat <<'__EOF__' | sudo docker build -f - -t {tag} .\n"
+                f"cat <<'__EOF__' | sudo docker build -f - {iid_flag}-t {tag} .\n"
                 f"{df}\n"
                 f"__EOF__"
             )
@@ -2144,6 +2156,7 @@ def run_container_detached(
     gpu_flag,
     app_name: Optional[str] = None,
     remote_run: Optional[RemoteRunContext] = None,
+    image_build_run_id: Optional[str] = None,
     ssh_opts=None,
     staged_volumes=(),
     bind_mounts=(),
@@ -2204,8 +2217,21 @@ def run_container_detached(
     # comment in the old brev.py for the GPU-SSH-wedging backstory.
     env_file_flag = f'--env-file "{secrets_file_shell}" ' if secrets_file_shell else ""
     rm_secrets_cmd = f'rm -f "{secrets_file_shell}"; ' if secrets_file_shell else ""
+    image_ref = remote_run.image_tag if remote_run else REMOTE_IMAGE_TAG
+    read_image = ""
+    if remote_run and not remote_run.image_id:
+        # Read on the host, even for a detached launch. A missing or malformed
+        # ID must fail the launch before Docker can resolve the mutable tag.
+        iid_file = _image_id_file(image_build_run_id or remote_run.run_id)
+        read_image = (
+            f'runplz_image=$(sudo cat "{iid_file}"); '
+            '[[ "$runplz_image" =~ ^sha256:[0-9a-f]{64}$ ]] || '
+            '{ echo "Invalid Docker image ID" >&2; exit 1; }; '
+        )
+        image_ref = '--pull=never "$runplz_image"'
     start = (
         f"set -euo pipefail; "
+        f"{read_image}"
         f'mkdir -p "{out_dir}" && '
         f"sudo docker run -d --name {container_name} {label_flags} "
         f"--network=host {gpu_flag} "
@@ -2213,7 +2239,7 @@ def run_container_detached(
         f"{bind_flags + ' ' if bind_flags else ''}"
         f"{env_file_flag}"
         f"{env_flags} "
-        f"{remote_run.image_tag if remote_run else REMOTE_IMAGE_TAG} "
+        f"{image_ref} "
         "python -m runplz._bootstrap >/dev/null; "
         f"{rm_secrets_cmd}"
     )
@@ -4037,6 +4063,7 @@ def dispatch_to_target(
     inactivity_action: str = "diagnose",
     ssh_opts: Optional[SshOptions] = None,
     skip_image_build: bool = False,
+    image_build_run_id: Optional[str] = None,
     detach: bool = False,
     post_exit_hook: Optional[str] = None,
     manifest_extra: Optional[dict[str, Any]] = None,
@@ -4059,11 +4086,16 @@ def dispatch_to_target(
       container mode), so the Image DSL ops are applied inline over ssh and
       the bootstrap is invoked without docker-in-docker.
 
+    To reuse a Docker build, pass both ``skip_image_build`` and
+    ``image_build_run_id`` from the SSH driver's ``prepare_fanout`` result.
+
     Owns its own container cleanup and failure-tail capture, because both have
     to happen before a caller tears the box down — afterwards the logs are
     gone. Provisioning backends wrap this in their own try/finally for the box
     itself; see :func:`run_on_provisioned_vm`.
     """
+    if mode == "docker" and skip_image_build and not image_build_run_id:
+        raise ValueError("skip_image_build requires image_build_run_id from prepare_fanout()")
     repo = app.require_repo_root(context="dispatch_to_target()")
     from runplz.storage.runtime import (
         function_local_nvme_gb,
@@ -4257,6 +4289,7 @@ def dispatch_to_target(
                 gpu_flag=gpu_flag,
                 app_name=app.name,
                 remote_run=remote_run,
+                image_build_run_id=image_build_run_id if skip_image_build else None,
                 ssh_opts=ssh_opts,
                 staged_volumes=staged_volumes,
                 bind_mounts=bind_mounts,

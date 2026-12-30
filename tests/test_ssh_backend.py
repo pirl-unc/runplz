@@ -4,6 +4,7 @@ the spec-mismatch probe.
 Subprocess/ssh/rsync are mocked; we never touch a real remote.
 """
 
+import subprocess
 import types
 from unittest import mock
 
@@ -455,6 +456,107 @@ def test_spec_probe_never_raises_on_ssh_failure(capsys):
 
 
 # --- ssh.run dispatch end-to-end -----------------------------------------
+
+
+def test_interleaved_ssh_builds_and_fanout_launch_their_own_image(tmp_path, monkeypatch):
+    """Run the generated shell with a local Docker double. Delay every launch
+    until the next build has overwritten the shared tag.
+    """
+    app = _app(tmp_path)
+    job = _job_inside(tmp_path)
+    first = _function(app, Image.from_registry("python:3.11"), module_file=job)
+    second = first.with_options(image=Image.from_dockerfile("Dockerfile"))
+    launches = []
+    builds = []
+
+    def shell(command, image_id=""):
+        script = """
+sudo() {
+    if [[ $1 == cat ]]; then cat "$2"; return; fi
+    case "$2" in
+        build)
+            if [[ $4 == - ]]; then cat >/dev/null; fi
+            while (( $# )); do
+                if [[ $1 == --iidfile ]]; then echo "$IMAGE" > "$2"; fi
+                shift
+            done
+            echo "$IMAGE" > "$HOME/tag"
+            ;;
+        run) echo "${@: -4:1}" >> "$HOME/launched" ;;
+        wait) echo 0 ;;
+    esac
+}
+"""
+        subprocess.run(
+            ["bash", "-s"],
+            input=script + command + "\nwait\n",
+            text=True,
+            capture_output=True,
+            env={"HOME": str(tmp_path), "PATH": "/bin:/usr/bin", "IMAGE": image_id},
+            check=True,
+            timeout=5,
+        )
+
+    def execute(target, command, **kwargs):
+        if "docker run -d" in command:
+            launches.append(command)
+        elif "docker build" in command:
+            builds.append(f"sha256:{len(builds) + 1:064x}")
+            shell(command, builds[-1])
+        else:
+            shell(command)
+
+    for module in (ssh, ssh_common):
+        for name in (
+            "wait_until_ssh_reachable",
+            "ensure_remote_rsync",
+            "rsync_up",
+            "ensure_docker",
+        ):
+            monkeypatch.setattr(module, name, mock.Mock())
+    monkeypatch.setattr(ssh, "_warn_on_spec_mismatch", mock.Mock())
+    monkeypatch.setattr(ssh_common, "ssh_exec", execute)
+    monkeypatch.setattr(ssh_common, "ssh_capture", mock.Mock())
+    monkeypatch.setattr(ssh_common, "remote_has_nvidia", lambda *a, **kw: False)
+    monkeypatch.setattr(ssh_common, "stream_and_wait", lambda *a, **kw: 0)
+    monkeypatch.setattr(ssh_common, "rsync_down", mock.Mock())
+
+    ssh.run(app, first, [], {}, host="vm")
+    prepared = ssh.prepare_fanout(app, second, host="vm")
+    ssh.run(app, first, [], {}, host="vm")
+    for _ in range(2):
+        ssh.run(app, second, [], {}, host="vm", **prepared)
+    assert len(builds) == 3
+    assert (tmp_path / "tag").read_text().strip() == builds[-1]
+    for launch in launches:
+        shell(launch)
+    expected = [builds[0], builds[2], builds[1], builds[1]]
+    assert (tmp_path / "launched").read_text().splitlines() == expected
+
+    # Reject corrupt or missing build results even when the shared tag exists.
+    iid = tmp_path / ssh_common.REMOTE_RUNS_DIR / prepared["image_build_run_id"] / "image.id"
+    iid.write_text(ssh_common.REMOTE_IMAGE_TAG)
+    with pytest.raises(subprocess.CalledProcessError):
+        shell(launches[-1])
+    iid.unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        shell(launches[-1])
+    assert (tmp_path / "launched").read_text().splitlines() == expected
+
+
+def test_skip_image_build_requires_a_prepared_run(tmp_path):
+    app = _app(tmp_path)
+    fn = _function(app, Image.from_registry("python:3.11"), module_file=_job_inside(tmp_path))
+    with pytest.raises(ValueError, match="image_build_run_id"):
+        ssh_common.dispatch_to_target(
+            app=app,
+            function=fn,
+            args=[],
+            kwargs={},
+            target="vm",
+            backend="ssh",
+            skip_image_build=True,
+        )
 
 
 def test_ssh_run_vm_docker_happy_path(tmp_path):

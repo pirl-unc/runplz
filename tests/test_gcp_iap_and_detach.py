@@ -872,7 +872,8 @@ def test_real_detached_monitor_retries_wait_before_teardown_and_mirrors_logs(tmp
     tools = tmp_path / "bin"
     tools.mkdir()
     commands = {
-        "sudo": """case "$2" in
+        "sudo": """if [[ $1 == cat ]]; then exec cat "$2"; fi
+case "$2" in
 run) echo run >> "$HOME/actions";;
 logs) echo from-docker;;
 wait)
@@ -891,6 +892,8 @@ esac
         path = tools / name
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o700)
+    (tmp_path / rr.run_root_rel).mkdir(parents=True, exist_ok=True)
+    (tmp_path / rr.run_root_rel / "image.id").write_text("sha256:" + "a" * 64)
     env = {"HOME": str(tmp_path), "PATH": f"{tools}:/bin:/usr/bin"}
     subprocess.run(
         ["bash", "-s"], input=launcher + "wait\n", env=env, text=True, check=True, timeout=5

@@ -1569,10 +1569,12 @@ def test_run_ephemeral_mode_generates_name_and_forces_delete(tmp_path):
     def capture_create(name, *, cfg=None, image=None, function=None):
         captured["create_name"] = name
         captured["create_cfg"] = cfg
+        return {"id": "ws-123"}
 
     captured_finish = {}
 
-    def capture_finish(*, instance, cfg):
+    def capture_finish(*, instance, cfg, expected_id):
+        assert expected_id == "ws-123"
         captured_finish["instance"] = instance
         captured_finish["on_finish"] = cfg.on_finish
 
@@ -1583,6 +1585,7 @@ def test_run_ephemeral_mode_generates_name_and_forces_delete(tmp_path):
             _skip_onboarding=mock.DEFAULT,
             _instance_exists=mock.Mock(return_value=False),
             _create_instance=capture_create,
+            _instance_snapshot=mock.Mock(return_value={"id": "ws-123"}),
             _refresh_ssh=mock.DEFAULT,
             _apply_on_finish=capture_finish,
         ),
@@ -1622,7 +1625,8 @@ def test_run_ephemeral_preserves_explicit_on_finish_leave(tmp_path):
 
     captured_finish = {}
 
-    def capture_finish(*, instance, cfg):
+    def capture_finish(*, instance, cfg, expected_id):
+        assert expected_id == "ws-123"
         captured_finish["on_finish"] = cfg.on_finish
 
     with (
@@ -1631,7 +1635,8 @@ def test_run_ephemeral_preserves_explicit_on_finish_leave(tmp_path):
             _require_brev_cli=mock.DEFAULT,
             _skip_onboarding=mock.DEFAULT,
             _instance_exists=mock.Mock(return_value=False),
-            _create_instance=mock.DEFAULT,
+            _create_instance=mock.Mock(return_value={"id": "ws-123"}),
+            _instance_snapshot=mock.Mock(return_value={"id": "ws-123"}),
             _refresh_ssh=mock.DEFAULT,
             _apply_on_finish=capture_finish,
         ),
@@ -1711,13 +1716,15 @@ def test_setup_failure_after_create_still_runs_on_finish(tmp_path):
 
     finish_calls = []
 
-    def capture_finish(*, instance, cfg):
+    def capture_finish(*, instance, cfg, expected_id):
+        assert expected_id == "ws-123"
         finish_calls.append((instance, cfg.on_finish))
 
     create_calls = []
 
     def fake_create(name, *, cfg=None, image=None, function=None):
         create_calls.append(name)
+        return {"id": "ws-123"}
 
     with (
         mock.patch.multiple(
@@ -1792,7 +1799,8 @@ def test_sigterm_during_dispatch_triggers_on_finish(tmp_path):
 
     finish_calls = []
 
-    def capture_finish(*, instance, cfg):
+    def capture_finish(*, instance, cfg, expected_id):
+        assert expected_id == "ws-123"
         finish_calls.append(instance)
 
     def fake_stream(instance, container_name, **kwargs):
@@ -1807,7 +1815,8 @@ def test_sigterm_during_dispatch_triggers_on_finish(tmp_path):
             _require_brev_cli=mock.DEFAULT,
             _skip_onboarding=mock.DEFAULT,
             _instance_exists=mock.Mock(return_value=False),
-            _create_instance=mock.DEFAULT,
+            _create_instance=mock.Mock(return_value={"id": "ws-123"}),
+            _instance_snapshot=mock.Mock(return_value={"id": "ws-123"}),
             _refresh_ssh=mock.DEFAULT,
             _apply_on_finish=capture_finish,
         ),
@@ -2027,71 +2036,34 @@ def test_create_instance_retries_http_500():
     assert len(create_calls) == 2  # retried and succeeded
 
 
-def test_create_instance_already_exists_treated_as_success():
-    """The HTTP-500-after-create scenario: Brev actually *did* create the
-    box but the response came back as 500. Our retry then gets 'already
-    exists', and we verify via `brev ls` that it's really there."""
-    attempts = []
+def test_create_retry_conflict_cannot_confirm_ownership(tmp_path, monkeypatch, capsys):
+    """A name listed after an ambiguous response can belong to another launcher."""
+    cfg = BrevConfig(auto_create_instances=True, mode="vm", instance_type="t", on_finish="delete")
+    app = _app(tmp_path, cfg=cfg)
+    fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
+    calls = []
 
-    def fake_run(cmd, *a, **kw):
-        attempts.append(list(cmd))
-        if cmd[:2] == ["brev", "create"]:
-            return mock.Mock(
-                returncode=1,
-                stdout="",
-                stderr="workspace with this name already exists",
-            )
-        if cmd[:2] == ["brev", "ls"]:
-            return mock.Mock(
-                returncode=0,
-                stdout='[{"name": "idempotent-box"}]',
-                stderr="",
-            )
-        return mock.Mock(returncode=0, stdout="", stderr="")
+    def fake_cli(cmd, **kwargs):
+        calls.append(cmd[1])
+        if cmd[1] == "ls":
+            rows = [] if calls == ["ls"] else [{"name": "box", "id": "theirs"}]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+        if cmd[1] == "create":
+            error = "HTTP 500" if calls.count("create") == 1 else "HTTP 500: already exists"
+            return subprocess.CompletedProcess(cmd, 1, "", error)
+        raise AssertionError(cmd)
 
-    cfg = BrevConfig(auto_create_instances=True, mode="vm", instance_type="t")
-    fn = types.SimpleNamespace(
-        name="t",
-        gpu=None,
-        min_cpu=None,
-        min_memory=None,
-        min_gpu_memory=None,
-        min_disk=None,
-        min_gpus=1,
-    )
-    img = Image.from_registry("ubuntu:22.04")
-    with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
-        with mock.patch("time.sleep", lambda _s: None):
-            # Must not raise — "already exists" + confirmed-by-ls == success.
-            brev._create_instance("idempotent-box", cfg=cfg, image=img, function=fn)
-
-
-def test_create_instance_already_exists_but_not_listed_raises():
-    """If `brev create` says 'already exists' but `brev ls` doesn't
-    confirm, that's a confusing state — don't silently pretend it worked."""
-
-    def fake_run(cmd, *a, **kw):
-        if cmd[:2] == ["brev", "create"]:
-            return mock.Mock(returncode=1, stdout="", stderr="already exists")
-        if cmd[:2] == ["brev", "ls"]:
-            return mock.Mock(returncode=0, stdout="[]", stderr="")
-        return mock.Mock(returncode=0, stdout="", stderr="")
-
-    cfg = BrevConfig(auto_create_instances=True, mode="vm", instance_type="t")
-    fn = types.SimpleNamespace(
-        name="t",
-        gpu=None,
-        min_cpu=None,
-        min_memory=None,
-        min_gpu_memory=None,
-        min_disk=None,
-        min_gpus=1,
-    )
-    img = Image.from_registry("ubuntu:22.04")
-    with mock.patch("runplz.backends.provisioning.subprocess.run", fake_run):
-        with mock.patch("time.sleep", lambda _s: None):
-            with pytest.raises(RuntimeError, match="brev create"):
-                brev._create_instance("ghost", cfg=cfg, image=img, function=fn)
+    monkeypatch.setattr("runplz.backends.provisioning.subprocess.run", fake_cli)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    with (
+        mock.patch.multiple(brev, _require_brev_cli=mock.DEFAULT, _skip_onboarding=mock.DEFAULT),
+        mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
+        pytest.raises(RuntimeError, match="ownership"),
+    ):
+        brev.run(app, fn, [], {}, instance="box")
+    dispatch.assert_not_called()
+    assert calls == ["ls", "create", "create"]
+    assert "Check `brev ls` and billing" in capsys.readouterr().out
 
 
 def test_brev_capture_bails_early_on_missing_cloudcredid():
@@ -2729,6 +2701,7 @@ def test_run_creates_instance_when_auto_create(tmp_path):
     def fake_create(name, *, cfg=None, image=None, function=None):
         created["name"] = name
         created["function"] = function
+        return {"id": "ws-123"}
 
     with (
         mock.patch.multiple(
@@ -2737,6 +2710,7 @@ def test_run_creates_instance_when_auto_create(tmp_path):
             _skip_onboarding=mock.DEFAULT,
             _instance_exists=mock.Mock(return_value=False),
             _create_instance=fake_create,
+            _instance_snapshot=mock.Mock(return_value={"id": "ws-123"}),
             _refresh_ssh=mock.DEFAULT,
             _apply_on_finish=mock.DEFAULT,
         ),
@@ -3258,8 +3232,109 @@ def test_brev_run_goes_through_the_shared_dispatch(tmp_path):
     assert callable(kwargs["refresh_callback"])
 
 
-def test_brev_teardown_runs_even_when_provisioning_fails(tmp_path):
-    """Issue #29: a create that dies after allocating still leaks a billed box."""
+def test_generated_brev_name_collision_never_uses_existing_instance(tmp_path):
+    app = _app(tmp_path, cfg=BrevConfig(mode="vm"))
+    fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
+    with (
+        mock.patch.multiple(
+            brev,
+            _require_brev_cli=mock.DEFAULT,
+            _skip_onboarding=mock.DEFAULT,
+            _instance_exists=mock.Mock(return_value=True),
+        ),
+        mock.patch.object(brev, "run_on_provisioned_vm") as provision,
+        pytest.raises(RuntimeError, match="Refusing to adopt"),
+    ):
+        brev.run(app, fn, [], {})
+    provision.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["missing_id", "duplicate", "replaced_at_boot", "replaced_at_exit"]
+)
+def test_brev_create_requires_one_stable_identity(tmp_path, outcome, capsys):
+    cfg = BrevConfig(mode="vm", instance_type="cpu", on_finish="delete")
+    app = _app(tmp_path, cfg=cfg)
+    fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
+    ours = {"name": "box", "id": "ws-123"}
+    other = {"name": "box", "id": "ws-456"}
+    listings = {
+        "missing_id": [[{"name": "box"}]],
+        "duplicate": [[ours, other]],
+        "replaced_at_boot": [[ours], [other], [other]],
+        "replaced_at_exit": [[ours], [ours], [other]],
+    }[outcome]
+    calls = []
+
+    def capture(cmd, **kwargs):
+        calls.append(cmd[1])
+        stdout = json.dumps(listings.pop(0)) if cmd[1] == "ls" else "box"
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    with (
+        mock.patch.multiple(
+            brev,
+            _require_brev_cli=mock.DEFAULT,
+            _skip_onboarding=mock.DEFAULT,
+            _make_ephemeral_name=mock.Mock(return_value="box"),
+            _instance_exists=mock.Mock(return_value=False),
+            _refresh_ssh=mock.DEFAULT,
+            _brev_capture=capture,
+        ),
+        mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
+        mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
+    ):
+        if outcome == "replaced_at_exit":
+            brev.run(app, fn, [], {})
+            dispatch.assert_called_once()
+        else:
+            with pytest.raises(RuntimeError, match="identity"):
+                brev.run(app, fn, [], {})
+            dispatch.assert_not_called()
+    assert not listings
+    assert calls[0] == "create" and set(calls[1:]) == {"ls"}
+    assert "billing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["stop", "delete"])
+def test_brev_cleanup_retries_use_created_id(tmp_path, monkeypatch, action):
+    cfg = BrevConfig(mode="vm", auto_create_instances=True, instance_type="cpu", on_finish=action)
+    app = _app(tmp_path, cfg=cfg)
+    fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
+    attempts = []
+
+    def fake_cli(cmd, **kwargs):
+        if cmd[1] == "create":
+            return subprocess.CompletedProcess(cmd, 0, "box\n", "")
+        if cmd[1] == "ls":
+            row = {"name": "box", "id": "ws-123", "status": "STOPPED" if attempts else "RUNNING"}
+            rows = [] if attempts and action == "delete" else [row]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+        attempts.append(cmd)
+        if len(attempts) == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("runplz.backends.provisioning.subprocess.run", fake_cli)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    with (
+        mock.patch.multiple(
+            brev,
+            _require_brev_cli=mock.DEFAULT,
+            _skip_onboarding=mock.DEFAULT,
+            _instance_exists=mock.Mock(return_value=False),
+            _refresh_ssh=mock.DEFAULT,
+        ),
+        mock.patch.object(ssh_common, "wait_until_ssh_reachable"),
+        mock.patch.object(ssh_common, "dispatch_to_target") as dispatch,
+    ):
+        brev.run(app, fn, [], {}, instance="box")
+    dispatch.assert_called_once()
+    assert attempts == [["brev", action, "ws-123"]] * 2
+
+
+def test_brev_failed_create_warns_without_cleanup_by_name(tmp_path, capsys):
+    """A failed create can leave a billed box, but does not authorize deletion."""
     cfg = BrevConfig(auto_create_instances=True, mode="vm", on_finish="delete")
     app = _app(tmp_path, cfg=cfg)
     fn = _function(app, Image.from_registry("ubuntu:22.04"), module_file=_job_inside(tmp_path))
@@ -3273,12 +3348,13 @@ def test_brev_teardown_runs_even_when_provisioning_fails(tmp_path):
         _instance_exists=mock.Mock(return_value=False),
         _refresh_ssh=mock.DEFAULT,
         _create_instance=mock.Mock(side_effect=RuntimeError("provider exploded")),
-        _apply_on_finish=lambda *, instance, cfg: finished.append(instance),
+        _apply_on_finish=lambda **kw: finished.append(kw),
     ):
         with pytest.raises(RuntimeError, match="provider exploded"):
             brev.run(app, fn, [], {}, instance="box")
 
-    assert finished == ["box"], "teardown must still fire when provisioning fails"
+    assert not finished
+    assert "Check `brev ls` and billing" in capsys.readouterr().out
 
 
 def test_stalled_ssh_probe_cannot_overrun_readiness_deadline(monkeypatch):
