@@ -18,11 +18,13 @@ reviews belong on their PRs; durable operational rules live in
 - Verify cold starts, capacity limits, output and retry isolation, warm-up,
   failure and cleanup on offline VMs. Check downstream API compatibility,
   formatting, lint, the full suite and CI before release.
-- Verified the initial base and PyPI version (5.28.2). The shared lease
-  lifecycle and three drivers passed the offline overlap, failure, cleanup
-  and GPU tests. See [the regression suite](../tests/test_worker_reuse.py).
-  Packed builds use a separate tag per submission to address [#482](https://github.com/pirl-unc/runplz/issues/482).
-  Next verify the full suite and CI.
+- Verified the initial base and PyPI version (5.28.2) and downstream 5.x
+  requirements. The initial suite passed 3,111 tests with six skips.
+  The [18 focused tests](../tests/test_worker_reuse.py) also cover
+  packed image tags ([#482](https://github.com/pirl-unc/runplz/issues/482))
+  and Brev identity checks ([#484](https://github.com/pirl-unc/runplz/issues/484)).
+  Track final suite results and release on [PR #483](https://github.com/pirl-unc/runplz/pull/483)
+  and its [CI checks](https://github.com/pirl-unc/runplz/pull/483/checks).
 
 ### 5.28.0 — pre-stage verified inputs on idle workers (#473)
 

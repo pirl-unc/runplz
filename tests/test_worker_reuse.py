@@ -869,7 +869,9 @@ def provider(vm, request, monkeypatch, tmp_path):
         vm.brev_id = "original"
 
         def create(name, **kw):
+            assert kw["require_new"]
             vm.creates.append(kw["function"])
+            return {"id": vm.brev_id}
 
         def finish(cmd, **kw):
             if cmd[1] == "delete":
@@ -1109,14 +1111,11 @@ def test_brev_pool_refuses_changed_identity(vm, tmp_path, monkeypatch):
 
     vm.app.brev_config = BrevConfig(mode="vm")
     vm.app.bind("brev", repo_root=tmp_path)
-    for name in ("_skip_onboarding", "_require_brev_cli", "_create_instance", "_refresh_ssh"):
+    for name in ("_skip_onboarding", "_require_brev_cli", "_refresh_ssh"):
         monkeypatch.setattr(brev, name, Mock())
     monkeypatch.setattr(brev, "_instance_exists", lambda _: False)
-    monkeypatch.setattr(
-        brev,
-        "_instance_snapshot",
-        Mock(side_effect=[{"id": "ours"}, {"id": "other"}, {"id": "other"}]),
-    )
+    monkeypatch.setattr(brev, "_create_instance", Mock(return_value={"id": "ours"}))
+    monkeypatch.setattr(brev, "_instance_snapshot", Mock(return_value={"id": "other"}))
     action = Mock()
     monkeypatch.setattr(brev, "_brev_capture", action)
     with vm.app.reuse_workers():
@@ -1125,3 +1124,75 @@ def test_brev_pool_refuses_changed_identity(vm, tmp_path, monkeypatch):
             vm.fn.remote()
     assert len(vm.calls) == 1
     action.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["conflict", "no_id", "verified"])
+def test_brev_pool_needs_a_confirmed_create(vm, tmp_path, monkeypatch, outcome, capsys):
+    from runplz import BrevConfig
+    from runplz.backends import brev
+
+    vm.app.brev_config = BrevConfig(mode="vm", instance_type="cpu-example")
+    vm.app.bind("brev", repo_root=tmp_path)
+    for name in ("_skip_onboarding", "_require_brev_cli", "_refresh_ssh"):
+        monkeypatch.setattr(brev, name, Mock())
+    commands = []
+
+    def capture(cmd, **kw):
+        commands.append(cmd[1])
+        if cmd[1] == "create" and outcome == "conflict":
+            return SimpleNamespace(returncode=1, stderr="already exists", stdout="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(brev, "_instance_exists", lambda _: False)
+    monkeypatch.setattr(brev, "_brev_capture", capture)
+    snapshot = {"status": "RUNNING"}
+    if outcome == "verified":
+        snapshot["id"] = "unique"
+    monkeypatch.setattr(brev, "_instance_snapshot", Mock(side_effect=[snapshot, snapshot, None]))
+    with vm.app.reuse_workers():
+        if outcome == "verified":
+            vm.fn.remote()
+        else:
+            with pytest.raises(RuntimeError, match="ownership|identity"):
+                vm.fn.remote()
+    if outcome == "verified":
+        assert len(vm.calls) == 1 and commands == ["create", "delete"]
+    else:
+        assert not vm.calls and commands == ["create"]
+        assert "Check `brev ls` and billing" in capsys.readouterr().out
+
+
+def test_packed_docker_launch_uses_its_own_build_tag(monkeypatch):
+    commands = []
+    monkeypatch.setattr(ssh, "ssh_exec", lambda _, cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(ssh, "_record_remote_event", Mock())
+    app = App("tags")
+
+    @app.function(image=Image.from_registry("python"))
+    def task():
+        pass
+
+    runs = [
+        replace(
+            ssh.make_remote_run_context(backend="aws", target="vm", function_name="task"),
+            image_id=letter * 32,
+        )
+        for letter in "ab"
+    ]
+    ssh.build_image("vm", task.image, remote_run=runs[0])
+    ssh.build_image("vm", Image.from_dockerfile("Dockerfile"), remote_run=runs[1])
+    for run in runs:
+        ssh.run_container_detached(
+            target="vm",
+            container_name="job",
+            function=task,
+            rel_script="task.py",
+            args=[],
+            kwargs={},
+            gpu_flag="",
+            remote_run=run,
+        )
+    for i, run in enumerate(runs):
+        assert f"-t {run.image_tag} " in commands[i]
+        assert f"{run.image_tag} python -m runplz._bootstrap" in commands[i + 2]
+    assert runs[0].image_tag != runs[1].image_tag

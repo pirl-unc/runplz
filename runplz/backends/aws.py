@@ -303,16 +303,13 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
 
     def release(preserve=False):
         finish = replace(cfg, on_finish="stop") if preserve else cfg
-        released = apply_on_finish(
+        return apply_on_finish(
             finish,
             state["instance_id"],
             name=name,
             machine=state["machine"],
             confirm=worker is not None,
         )
-        if worker is not None:
-            for path in worker.receipts:
-                monitor.observe(path, teardown="released" if released else "failed")
 
     def teardown():
         if worker is None or worker.connection is None:

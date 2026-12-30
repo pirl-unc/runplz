@@ -123,6 +123,8 @@ The driver retires idle workers and stops admitting calls when a VM reaches
 limit. **Launcher loss can leave these VMs billing.** Check the provider
 after an interruption. Successful retirement honors `on_finish` on GCE and
 EC2. Brev deletes pool-created VMs on success, as for other ephemeral runs.
+If Brev cannot confirm a new VM's identity, the pool refuses dispatch and
+cleanup by name. Check `brev ls` for billable resources before retrying.
 
 GCE also enforces a provider deadline starting at VM startup. A shorter
 bound set at bind time wins. The deadline can interrupt all active calls on

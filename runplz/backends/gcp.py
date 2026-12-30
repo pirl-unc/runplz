@@ -1216,9 +1216,6 @@ def _run(
                 return False
             if state == "DELETED":
                 monitor.event(teardown="released")
-                if worker is not None:
-                    for out in worker.receipts:
-                        monitor.observe(out, teardown="released")
                 return True
             if state == "UNKNOWN":
                 monitor.event(teardown="unknown")
@@ -1250,9 +1247,6 @@ def _run(
                 print(f"+ WARNING: unconfirmed GCE cleanup for {name}", file=sys.stderr)
         if released:
             monitor.event(teardown="released")
-        if worker is not None:
-            for out in worker.receipts:
-                monitor.observe(out, teardown="released" if released else "failed")
         return released and (not dead_boot or finish.on_finish == "delete")
 
     if cfg.dry_run:

@@ -322,9 +322,13 @@ class WorkerPool:
                 # evicted or idle VM can belong to a different invocation.
                 preserve = preserve and self.policy.preserve_on_error
                 if current:
-                    worker.release(preserve)
+                    released = worker.release(preserve)
                 else:
-                    contextvars.Context().run(worker.release, preserve)
+                    released = contextvars.Context().run(worker.release, preserve)
+                from runplz import monitor
+
+                for path in worker.receipts:
+                    monitor.observe(path, teardown="released" if released else "failed")
         finally:
             with self._lock:
                 self._workers.remove(worker)
