@@ -278,7 +278,7 @@ a create. Group events record `capacity_attempts`, cumulative
 `capacity_wait_seconds` and terminal `capacity_exhausted`. The job attempt
 counter stays separate.
 
-Keep any [pending quota claim](planning.md#share-claims-across-local-drivers)
+Keep any [pending quota claim](quotas.md#share-claims-across-local-drivers)
 throughout the wait. After the future finishes, call
 `ledger.release_if_unallocated(token, future)` with its own reservation.
 It releases only on confirmed exhaustion or safe cancellation before work.

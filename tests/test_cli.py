@@ -5,6 +5,10 @@ selection plumbing, and the entrypoint dispatch — without actually
 touching any real backend.
 """
 
+import json
+import os
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest import mock
@@ -740,3 +744,132 @@ def test_collection_parameter_fails_before_dispatch(annotation):
     entrypoint.__annotations__["files"] = annotation
     with pytest.raises(pytest.fail.Exception, match="--files requires a scalar"):
         cli._parse_entrypoint_args(entrypoint, ["--files", "a.csv"], pytest.fail)
+
+
+def _driver(tmp_path, definition):
+    return _write_job(
+        tmp_path,
+        """
+from runplz import App, Image
+app = App("cli-test")
+@app.function(image=Image.from_registry("python"), gpu="A100", min_gpus=2)
+def work(): pass
+@app.local_entrypoint()
+"""
+        + definition,
+    )
+
+
+@pytest.mark.parametrize("option", ["--stage", "--group"])
+@pytest.mark.parametrize("default", ["", "='default'"])
+def test_cli_separates_run_flags_from_job_arguments(tmp_path, capsys, option, default):
+    name = option[2:]
+    script = _driver(tmp_path, f"def main({name}: str{default}): print({name})")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["local", str(script), option + "=prepare"])
+    assert exc.value.code == 2
+    assert "both a run option and a job argument" in capsys.readouterr().err
+    for args in [["--no-log-file", "local", str(script)], ["local", str(script), "--no-log-file"]]:
+        cli.main([*args, option, "outer", "--", option, "prepare"])
+        assert capsys.readouterr().out.strip() == "prepare"
+
+
+def test_cli_auto_entrypoint_separator_and_help(tmp_path, capsys):
+    script = _write_job(
+        tmp_path,
+        """
+        from runplz import App, Image
+        app = App("single")
+        @app.function(image=Image.from_registry("python"))
+        def work(stage: str, num_steps: int = 2): pass
+    """,
+    )
+    with mock.patch("runplz.app.Function.remote") as send:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["gcp", str(script), "--help"])
+        assert exc.value.code == 0
+        help_text = capsys.readouterr().out
+        assert "Job arguments for work" in help_text and "--num-steps" in help_text
+        send.assert_not_called()
+        cli.main(
+            ["local", str(script), "--no-log-file", "--stage", "launch", "--", "--stage", "train"]
+        )
+        send.assert_called_once_with(stage="train", num_steps=2)
+
+
+def test_help_lists_commands(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    for name in (
+        "plan",
+        "hardware",
+        "doctor",
+        "group",
+        "status",
+        "ps",
+        "collect",
+        "kill",
+        "tail",
+        "logs",
+        "cancel",
+    ):
+        assert name in help_text
+
+
+@pytest.mark.parametrize(
+    "definition,reason",
+    [
+        ("def main(count: int, /): pass", "positional-only"),
+        ("def main(debug: bool, no_debug: str): pass", "Duplicate job option"),
+    ],
+)
+def test_cli_refuses_unsupported_signature(tmp_path, capsys, definition, reason):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["local", str(_driver(tmp_path, definition))])
+    assert exc.value.code == 2
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-log-file"]])
+@pytest.mark.parametrize("definition", ["async def main(): pass", "def main(): yield 42"])
+def test_cli_rejects_lazy_drivers(tmp_path, flags, definition):
+    script = _driver(tmp_path, definition)
+    with pytest.raises(TypeError, match="synchronous"):
+        cli.main(["local", str(script), *flags])
+
+
+def test_gpu_none_keeps_retries_valid_and_plan_json_clean(tmp_path, capsys):
+    script = _driver(tmp_path, "def main(): work.with_options(timeout=100).remote(retries=1)")
+    script.write_text(script.read_text() + '\nprint("imported")\n')
+    with mock.patch("runplz.app.App._dispatch") as dispatch:
+        cli.main(["local", str(script), "--gpu", "none", "--no-log-file"])
+        fn = dispatch.call_args.args[0]
+        assert (fn.gpu, fn.min_gpu_memory, fn.min_gpus) == (None, None, 1)
+    capsys.readouterr()
+    assert cli.main(["plan", "modal", str(script), "--gpu", "none", "--json"]) == 0
+    output = capsys.readouterr()
+    assert "imported" in output.err
+    worker = json.loads(output.out)["worker"]
+    assert worker["min_gpus"] == 1 and worker["placement"] is None
+
+
+@pytest.mark.parametrize("document,backend", [("README.md", "local"), ("docs/planning.md", "gcp")])
+def test_standalone_examples_plan_as_json(tmp_path, document, backend):
+    source = (Path(__file__).resolve().parents[1] / document).read_text()
+    script = _write_job(tmp_path, source.split("```python")[1].split("```")[0])
+    if backend == "local":
+        image = cli._load_app(script).functions["train"].image
+        assert '"runplz"' in image.render_dockerfile()
+        assert "COPY" not in image.render_dockerfile()
+    result = subprocess.run(
+        [sys.executable, "-m", "runplz._cli", "plan", backend, str(script), "--json"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    )
+    assert json.loads(result.stdout)["ok"]

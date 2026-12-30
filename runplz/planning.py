@@ -13,7 +13,7 @@ from runplz.prices import SOURCES, list_prices
 from runplz.storage.planning import plan_transfers, preflight_plan
 from runplz.storage.runtime import function_local_nvme_gb
 
-__all__ = ["plan_call", "summarize_plans", "placements_for", "hardware"]
+__all__ = ["plan_worker", "plan_call", "summarize_plans", "placements_for", "hardware"]
 
 
 def hardware(backend, machine, accelerator):
@@ -264,7 +264,7 @@ def _shard_summary(candidates, n_shards, max_concurrency, reuse=None):
     slots = 1
     if reuse:
         slots = reuse.calls_per_worker
-        max_concurrency = min(max_concurrency, reuse.max_concurrency * slots)
+        max_concurrency = min(max_concurrency, reuse.max_workers * slots)
     full, tail = divmod(n_shards, max_concurrency)
     # Assume cold workers in each wave. Compute is billed per VM, but
     # transfers are still per call, including in a partially filled wave.
@@ -337,6 +337,79 @@ def summarize_plans(waves):
     )
 
 
+def plan_worker(fn, backend=None, *, detach=None, worker_lifetime_seconds=None):
+    """Describe the effective VM, including active pool sizing and deadlines.
+
+    Invalid placements raise immediately. Use Function.plan for a report
+    that also includes blocked placements, costs and transfers.
+    """
+    selected = backend or fn.app._backend
+    if not selected:
+        raise ValueError("Specify a backend or bind the app before planning.")
+    return _placement(fn, selected, detach, worker_lifetime_seconds, None, strict=True)[1]
+
+
+def _placement(fn, backend, detach, worker_lifetime_seconds, reuse, *, strict):
+    from runplz.backends import registry
+    from runplz.backends.worker_plan import plan_worker as describe_worker
+
+    binding = fn.app._backend_kwargs if backend == fn.app._backend else {}
+    if detach is None:
+        detach = binding.get("detach")
+    bound = binding.get("worker_lifetime_seconds")
+    if worker_lifetime_seconds is None:
+        worker_lifetime_seconds = bound
+    if reuse is None and fn.app.worker_pool:
+        reuse = fn.app.worker_pool.policy
+    if reuse and backend == "gcp":
+        worker_lifetime_seconds = min(
+            v for v in (worker_lifetime_seconds, bound, reuse.lifetime_seconds) if v is not None
+        )
+    worker: dict
+    try:
+        if reuse and not registry.get(backend).supports_reuse:
+            raise ValueError(f"{backend} does not support scoped worker reuse")
+        if reuse:
+            if backend == "brev" and binding.get("instance") is not None:
+                raise ValueError("Brev worker pools create their own VMs. Omit instance=.")
+            fn = reuse.placement_function(fn)
+        worker = describe_worker(
+            fn, backend, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
+        )
+        if reuse:
+            reuse.validate(backend, fn.app.resolve_config(backend, fn), worker["detached"])
+            if backend == "brev":
+                worker["on_finish"] = "delete"  # ephemeral Brev VM
+            if backend == "gcp" and reuse.preserve_on_error:
+                worker["lifetime"].update(
+                    termination_action="STOP",
+                    storage="Preserve boot disk on deadline. Local SSD is discarded.",
+                )
+    except (ValueError, prov.CloudCliError) as exc:
+        if strict:
+            raise
+        worker = {"backend": backend, "error": str(exc)}
+    worker["reuse_supported"] = registry.get(backend).supports_reuse
+    worker["reuse"] = (
+        reuse.describe(on_finish=worker.get("on_finish"), backend=backend) if reuse else None
+    )
+    candidates = placements_for(fn, worker)
+    devices = {d["name"]: d for d in worker.get("devices", ())}
+    for candidate in candidates:
+        if candidate["gpu"] in devices:
+            candidate["device"] = devices[candidate["gpu"]]
+        elif backend == "slurm" and devices:
+            candidate["device"] = next(iter(devices.values()))
+    if reuse and "error" not in worker:
+        try:
+            reuse.validate_candidates(fn, candidates)
+        except ValueError as exc:
+            if strict:
+                raise
+            worker["error"] = str(exc)
+    return fn, worker, candidates, reuse
+
+
 def plan_call(
     fn,
     backend,
@@ -381,57 +454,10 @@ def plan_call(
         duration_seconds = list(map(_number, duration_seconds))
         if len(duration_seconds) != 2 or duration_seconds[0] > duration_seconds[1]:
             raise ValueError("Use an ordered duration range in seconds.")
-    from runplz.backends import registry
-
-    if reuse is None and fn.app.worker_pool:
-        reuse = fn.app.worker_pool.policy
-    if reuse and backend == "gcp":
-        bound = (
-            fn.app._backend_kwargs.get("worker_lifetime_seconds")
-            if backend == fn.app._backend
-            else None
-        )
-        worker_lifetime_seconds = min(
-            v for v in (worker_lifetime_seconds, bound, reuse.lifetime_seconds) if v is not None
-        )
-    worker: dict
-    try:
-        if reuse and not registry.get(backend).supports_reuse:
-            raise ValueError(f"{backend} does not support scoped worker reuse")
-        if reuse:
-            if backend == "brev" and fn.app._backend_kwargs.get("instance") is not None:
-                raise ValueError("Brev worker pools create their own VMs. Omit instance=.")
-            fn = reuse.placement_function(fn)
-        worker = fn.worker_plan(
-            backend, detach=detach, worker_lifetime_seconds=worker_lifetime_seconds
-        )
-        if reuse:
-            reuse.validate(backend, fn.app.resolve_config(backend, fn), worker["detached"])
-            if backend == "brev":
-                worker["on_finish"] = "delete"  # ephemeral Brev VM
-            if backend == "gcp" and reuse.preserve_on_error:
-                worker["lifetime"].update(
-                    termination_action="STOP",
-                    storage="Preserve boot disk on deadline. Local SSD is discarded.",
-                )
-    except (ValueError, prov.CloudCliError) as exc:
-        worker = {"backend": backend, "error": str(exc)}
-    worker["reuse_supported"] = registry.get(backend).supports_reuse
-    worker["reuse"] = (
-        reuse.describe(on_finish=worker.get("on_finish"), backend=backend) if reuse else None
+    fn, worker, candidates, reuse = _placement(
+        fn, backend, detach, worker_lifetime_seconds, reuse, strict=False
     )
-    candidates = placements_for(fn, worker)
     devices = {d["name"]: d for d in worker.get("devices", ())}
-    for candidate in candidates:
-        if candidate["gpu"] in devices:
-            candidate["device"] = devices[candidate["gpu"]]
-        elif backend == "slurm" and devices:
-            candidate["device"] = next(iter(devices.values()))
-    if reuse and "error" not in worker:
-        try:
-            reuse.validate_candidates(fn, candidates)
-        except ValueError as exc:
-            worker["error"] = str(exc)
     workload = getattr(fn, "workload", None)
     if workload is not None:
         from runplz import performance

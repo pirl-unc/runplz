@@ -1,8 +1,8 @@
-# Architecture, Public API & 5.0 Migration
+# Architecture and public API
 
 ## How backends are structured
 
-All SSH-reachable remote backends (`brev`, `ssh`, `gcp`, `aws`) share one dispatch core in `runplz.backends.ssh_common.dispatch_to_target` (staging, preconditions, NVMe scratch setup, image build, container/native launch, log streaming, failure tails, output salvage, cleanup). Provisioning clouds wrap it in `run_on_provisioned_vm` for signal-safe teardown so an interrupted orchestrator never leaks a billed VM.
+All SSH-reachable remote backends (`brev`, `ssh`, `gcp`, `aws`) share one dispatch core in `runplz.backends.ssh_common.dispatch_to_target` (staging, preconditions, NVMe scratch setup, image build, container/native launch, log streaming, failure tails, output salvage, cleanup). Provisioning backends use `run_on_provisioned_vm` to request cleanup on interruption. Launcher loss or a failed provider request can leave a VM billing. See [provider deadlines and cleanup](reuse-and-retention.md#lifetime-and-cleanup).
 
 | Shared layer | Per-backend responsibility |
 |---|---|
@@ -18,15 +18,15 @@ Everything below is importable and covered by semantic versioning. Each module d
 
 | Module | What it is |
 |---|---|
-| `runplz` | Top-level exports most scripts need: `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `CapacityExhausted`, `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `DetachedRun`, `reattach`, `Image`, `ImageOp`, `storage`, and the 8 `*Config` classes (`AwsConfig`, `BrevConfig`, `CloudflareConfig`, `ColabConfig`, `GcpConfig`, `ModalConfig`, `SlurmConfig`, `SshConfig`). |
-| `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`, `DEFAULT_MAP_MAX_CONCURRENCY`. |
+| `runplz` | Top-level exports most scripts need: `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `CapacityExhausted`, `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `DetachedRun`, `reattach`, `Image`, `ImageOp`, `storage`, `Accelerator`, `Device`, `Workload`, `FlexStart`, `WorkerBootError`, and the 8 `*Config` classes (`AwsConfig`, `BrevConfig`, `CloudflareConfig`, `ColabConfig`, `GcpConfig`, `ModalConfig`, `SlurmConfig`, `SshConfig`). |
+| `runplz.app` | `App`, `Function`, `Retries`, `ShardResult`, `MapError`, `RemoteFuture`, `GatherError`, `gather`, `invoke_sync`, `repo_root_for`, `validate_image_vs_brev_mode`, `PRECONDITION_KEYS`, `DEFAULT_MAP_MAX_CONCURRENCY`. |
 | `runplz.discovery` | `BackendAvailability`, `detect_backends` and `resolve_backend` are also available directly from `runplz`. |
 | `runplz.config` | `BrevConfig`, `SshConfig`, `ModalConfig`, `GcpConfig`, `AwsConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`, `resolve_backend_config`. |
 | `runplz.errors` | `JobFailureError`, `OutOfMemoryError`, `DiskFullError`, `JobTimeoutError`, `PreemptedError`, `classify_failure`. |
 | `runplz.workers` | Scoped worker reuse with `WorkerReuse`, `WorkerPool` and `WorkerLost`. Each idle worker has its own pre-staging queue. A lease cancels that idle period's transfers without waiting for I/O. |
 | `runplz.storage.ranges` | Worker transfer limits with `TransferBudget`, ordered range reads and download counters. |
 | `runplz.storage.retention` | Named retention classes, cleanup previews and exact version cleanup. |
-| `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_call` and `placements_for`. Combine successive and parallel calls with `summarize_plans`. |
+| `runplz.planning` | Offline placement and cost estimates via `Function.plan`, `plan_worker`, `plan_call` and `placements_for`. Combine successive and parallel calls with `summarize_plans`. |
 | `runplz.prices` | `list_prices` returns a private copy of the dated GCE and Modal rates. `AS_OF` and `SOURCES` describe the GCE snapshot. |
 | `runplz.readiness` | Execution profiles, explicit probes, preinstalled native environments and scoped readiness receipts. |
 | `runplz.telemetry` | Opt-in bounded application observations and publication counters. |
@@ -73,7 +73,7 @@ Every remote run exports its unique `RUNPLZ_RUN_ID` in the environment, inherite
 ./test.sh
 ```
 
-Over 1,950 offline tests run across Python 3.10 / 3.11 / 3.12 with a 95% coverage floor and a billed-CLI guard (`tests/conftest.py`) that blocks unmocked calls to `brev`, `gcloud`, `aws`, `ssh`, `rsync`, `modal`, `colab`, and `wrangler`. Tiers include unit tests, stub-CLI cloud lifecycle tests (`test_e2e_fake_cloud.py`), real loopback/Docker `sshd` tests (`test_e2e_localhost.py`), and botocore EC2 shape catalogue verification (`test_cloud_catalogue.py`).
+Offline tests run across Python 3.10 / 3.11 / 3.12 with a 95% coverage floor and a billed-CLI guard (`tests/conftest.py`) that blocks unmocked calls to `brev`, `gcloud`, `aws`, `ssh`, `rsync`, `modal`, `colab`, and `wrangler`. Tiers include unit tests, stub-CLI cloud lifecycle tests (`test_e2e_fake_cloud.py`), real loopback/Docker `sshd` tests (`test_e2e_localhost.py`), and botocore EC2 shape catalogue verification (`test_cloud_catalogue.py`).
 
 The SSH test harness uses the Docker CLI for its optional Linux endpoint.
 Docker setup has a 180-second deadline covering the image build, container
@@ -81,17 +81,4 @@ startup and SSH readiness. The port binds to loopback. Auto mode warns and
 tries a local sshd after Docker startup failure. Explicit
 `--e2e-remote=docker` fails the test if Docker cannot start the endpoint.
 
-## Upgrading from 4.x to 5.0
-
-`v5.0.0` trims accumulated API surface and removes overdue 3.x deprecation shims:
-
-1. **Grouped retry kwargs into `Retries(...)`:**
-   - Simple integer retries are unchanged (`retries=2`).
-   - Replace flat kwargs (`retry_delay`, `retry_backoff`, `retry_on`, `retry_memory_multiplier`, `max_memory`, `retry_timeout_multiplier`) on `@app.function`, `with_options`, `.remote()`, `.spawn()`, `.map()`, and `.starmap()` with `retries=Retries(max_retries=..., delay=..., backoff=..., on=..., memory_multiplier=..., max_memory=..., timeout_multiplier=...)`.
-2. **Removed legacy `num_gpus` alias:** use `min_gpus=` everywhere (`@app.function`, `with_options`, `Function.min_gpus`).
-3. **Removed 3.x shims scheduled for 4.0:**
-   - `App._entrypoint` → `App.entrypoint`
-   - `App._repo_root` → `App.repo_root`
-   - `runplz.backends._ssh_common` → `runplz.backends.ssh_common`
-   - `runplz.backends.brev.<moved_ssh_common_name>` → import directly from `runplz.backends.ssh_common`
-4. **Trimmed `runplz.storage.__all__` (130 → 22 symbols):** `dir(runplz.storage)` now lists only the 4 core verbs (`ref`, `volume`, `output`, `profile`), profile registry helpers, core descriptors/receipts, and typed errors. Provider/plumbing symbols remain in their submodules (`runplz.storage.object_store`, `runplz.storage.volumes`, etc.) and resolve lazily on `runplz.storage` for compatibility.
+See [Upgrading from 4.x to 5.0](migration-5.md) for historical API changes.

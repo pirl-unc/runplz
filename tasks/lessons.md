@@ -223,3 +223,27 @@ fresh worker imports the original function by name. Resolve a callable
 cannot cause a second invocation. The [bootstrap regression](../tests/test_bootstrap.py)
 loads an undecorated worker in a separate Python process for
 [#485](https://github.com/pirl-unc/runplz/issues/485).
+
+### 2026-12-30 · VM pools · failed retirement freed a slot
+
+Removing the worker record after an unsuccessful release allowed a later
+call to create another VM while the old one could still be billing. Track the
+uncertain cleanup for the whole pool, wake waiters and refuse further admissions.
+Test idle expiry, replacement and single-use calls against a failed release.
+See [#494](https://github.com/pirl-unc/runplz/issues/494).
+
+### 2026-12-30 · Bootstrap · an invocation can succeed without running the worker
+
+The wire target is a file and a short name. A nested namesake resolved to
+a different function, and deferred Python results reached the success path
+without executing their bodies. Validate the original binding before dispatch
+and check synchronous results in both the worker and CLI. Keep a same-name
+control and a wrapped coroutine in [the regression tests](../tests/test_bootstrap.py).
+
+### 2026-12-30 · CLI · a job flag can be consumed by the driver
+
+Disabling abbreviations solved prefix matches but exact option names could
+still collide. Split the argument scopes before parsing. Test both orders of
+driver options and parse the entire stdout of JSON examples so import-time
+prints cannot silently break scripts. See [#491](https://github.com/pirl-unc/runplz/issues/491)
+and [#495](https://github.com/pirl-unc/runplz/issues/495).

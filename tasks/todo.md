@@ -1502,3 +1502,26 @@ passed using the checkout. The full suite results are tracked on the PR.
 Only existing provider operation and audit records were read. The tests
 created no cloud resources. See [PR #481](https://github.com/pirl-unc/runplz/pull/481)
 for CI and release evidence.
+
+## #489–#496 · Worker execution, VM limits, planning and CLI contracts
+
+Owner is Codex. Goal is reliable admission, dispatch and preview with accurate
+examples. Depends on the 5.29.2 bootstrap protocol and 5.29 VM pools. Preserve
+existing worker environment keys, compatible scripts and pool limit spelling.
+
+- [x] Reproduce the eight findings against 5.29.2 with local scripts and the
+  offline VM fixture. Verify the existing focused tests pass.
+- [x] Stop admissions on failed retirement, share effective placement logic,
+  and accept max_workers alongside the existing pool limit.
+- [x] Validate worker and driver targets, separate CLI argument scopes, fix CPU
+  overrides and keep JSON reports parseable. Test collisions and lazy bodies.
+- [x] Verify standalone examples, reorganize the guides and check links.
+- [ ] Run format, lint, tests and downstream compatibility checks. Link the PR
+  and its verification evidence, then check CI, merge and verify the release.
+
+Verified offline eviction, idle expiry, single-use admission and queued waiters.
+Planner and worker tests passed, including a shorter binding deadline. The
+CLI and bootstrap tests covered both registration styles, parsing and JSON.
+All 47 Python snippets parsed and all 36 local document links resolved.
+Format, lint and two downstream prewarm controller tests passed. Next step is
+to verify the full suite and release checks.

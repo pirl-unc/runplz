@@ -31,22 +31,10 @@ Environment contract — backends MUST set these:
 `RUNPLZ_KWARGS`      JSON dict of keyword args (optional, default `{}`)
 ===================  =====================================================
 
-This is a **cross-version contract, not an internal call.** runplz is not
-staged to the remote — only the user's repo is (see "What runplz does NOT
-ship to the remote" in the README) — so the container's runplz comes from
-PyPI or the base image and its version is independent of the orchestrator's.
-A 3.20 orchestrator can and does talk to a 3.19 container.
-
-Two consequences:
-
-- **The invoked module path is part of the wire format.** Backends still emit
-  `python -m runplz._bootstrap`, which older containers understand. That
-  legacy path is kept working by `runplz/_bootstrap.py`, a thin entry point
-  that delegates here. Emitting `runplz.bootstrap` instead would break a new
-  orchestrator against an older container, so the switch waits until 3.20+
-  is broadly installed.
-- **The env-var names may only be added to, never renamed**, for the same
-  reason.
+The driver and worker can run different versions. The worker image or
+staged project must supply runplz. Backends keep invoking the compatible
+module path `python -m runplz._bootstrap` and existing environment variable
+names remain stable across versions.
 
 Import semantics: the script is loaded by path under the module name
 `_runplz_user_job`, so it does not need to be installed or importable as a
@@ -77,6 +65,7 @@ import threading
 import time
 from pathlib import Path
 
+from runplz.app import invoke_sync
 from runplz.hardware import cuda_model as _normalize_gpu_name
 
 try:
@@ -354,7 +343,7 @@ def main():
         if not callable(call_fn):
             raise TypeError(f"Worker {function_name!r} in {script_path} is not callable")
         call_start = time.monotonic() if perf_id else None
-        result = call_fn(*args, **kwargs)
+        result = invoke_sync(call_fn, *args, **kwargs)
         if call_start is not None:
             callable_seconds = time.monotonic() - call_start
         if result is not None:

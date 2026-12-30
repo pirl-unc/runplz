@@ -6,33 +6,46 @@ Tiny Modal-shaped job harness — one Python decoration, nine backends (`local`,
 
 ## Smallest working example
 
-A single `@app.function` is enough — no `@app.local_entrypoint` needed. `runplz` auto-runs it as the entrypoint when there is only one.
+Install runplz with `python -m pip install runplz` and start Docker. Save
+the following file as `jobs/train.py` in a new directory. A single registered
+function automatically becomes the CLI entrypoint.
 
 ```python
 # jobs/train.py
 from runplz import App, Image
 
 app = App("my-job")
+image = Image.from_registry("python:3.12-slim").pip_install("runplz")
 
-@app.function(
-    image=Image.from_registry("pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime"),
-    gpu="T4",
-)
-def train():
-    import torch
-    print("cuda available:", torch.cuda.is_available())
+@app.function(image=image)
+def train(steps: int = 100):
+    return {"steps": steps}
 ```
 
 ```bash
-runplz local jobs/train.py     # Docker on your machine
-runplz brev  jobs/train.py     # ephemeral GPU box, runs train(), deletes
-runplz modal jobs/train.py     # Modal serverless
-runplz slurm jobs/train.py     # HPC Slurm batch job
+runplz local jobs/train.py --steps 250
 ```
+
+Look for `[runplz] result: {'steps': 250}` in the output. The driver and the
+worker each need runplz. The image installs it explicitly so the example works
+outside this checkout. Add `.pip_install_local_dir(".")` only if your project
+has Python packaging metadata.
 
 ## Constraints, outputs, and return values
 
-Declare minimums (`min_cpu`, `min_memory`, `min_gpu_memory`, `min_gpus`, `min_disk`, `local_nvme_gb`). Anything written under `$RUNPLZ_OUT` is collected back to `./out/` on your machine, and JSON-serializable return values come back directly from `.remote()`, `.map()`, and `.spawn()`.
+Declare minimums with `min_cpu`, `min_memory`, `min_gpu_memory`, `min_gpus`, `min_disk` and `local_nvme_gb`.
+Attached jobs normally collect files from `$RUNPLZ_OUT` under `./out/`.
+Use [output destinations](docs/storage.md#outputs--runplz_out) for direct publication.
+
+| Attached call | How to read the result |
+| --- | --- |
+| `value = fn.remote(x)` | Returns the worker value for supported serializable results. |
+| `shards = fn.map(inputs)` | Returns ordered `ShardResult` objects. Read `shard.value` and `shard.outputs_dir`. |
+| `future = fn.spawn(x)` | Returns a `RemoteFuture`. Use `future.get()` or `runplz.gather(...)`. |
+
+Detached jobs return a submission receipt. Use `runplz.reattach("out")`
+with the actual output directory to get a `DetachedRun` handle.
+For large or nonserializable results, write files to `$RUNPLZ_OUT`.
 
 ```python
 # jobs/train.py
@@ -44,8 +57,7 @@ app = App("my-job")
 
 image = (
     Image.from_registry("pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime")
-    .pip_install("pandas>=2.0", "scikit-learn")
-    .pip_install_local_dir(".", editable=True)
+    .pip_install("runplz", "pandas>=2.0", "scikit-learn")
 )
 
 @app.function(image=image, min_gpu_memory=24, min_cpu=4, min_memory=16)
@@ -71,7 +83,7 @@ import runplz
 from runplz import App, Image, Retries
 
 app = App("pipeline")
-image = Image.from_registry("python:3.12-slim").pip_install_local_dir(".")
+image = Image.from_registry("python:3.12-slim").pip_install("runplz")
 
 @app.function(
     image=image,
@@ -96,10 +108,11 @@ def main(folds: int = 4):
     print(summarize.remote([s.value for s in shards]))
 ```
 
-Ways to invoke a decorated function:
-- `fn.remote(*args, **kwargs)` — dispatch synchronously to the bound backend and return its result.
-- `fn.spawn(*args, **kwargs)` — dispatch asynchronously and return a `RemoteFuture` (wait with `.get()` or `runplz.gather(...)`).
-- `fn.map(*iterables)` / `fn.starmap(items)` — fan out shards concurrently into isolated `<outputs_dir>/shard-NNNN/` folders.
+Use synchronous module-level workers. Wrap async work in a synchronous
+function and consume generators there. Keep the original worker name bound
+in its defining module. The CLI also requires a synchronous driver.
+
+- `fn.map(*iterables)` / `fn.starmap(items)` run calls concurrently. Use each result's `outputs_dir` for the actual path, especially on repeat runs and in VM pools.
 - `fn.local(*args, **kwargs)` — run in-process with no container or remote dispatch (great for `pytest`).
 - `fn.with_options(...)` — return a non-mutating clone with overridden resources, retries, or `backend_config`.
 
@@ -110,11 +123,20 @@ so the worker can load it by name. With runplz 5.29.2 or later **on the worker**
 `workers.py` can omit the runplz import and App setup.
 
 For attached Docker jobs on GCP, AWS or Brev VMs, use
-`with app.reuse_workers(max_concurrency=2, calls_per_worker=8):`
+`with app.reuse_workers(max_workers=2, calls_per_worker=8):`
 around a map to run up to 16 concurrent shards on two VMs.
 See [VM sizing and cleanup](docs/reuse-and-retention.md#run-multiple-shards-per-vm).
 
 ## CLI cheat sheet
+
+Use `runplz --help` for commands and `runplz local jobs/train.py --help`
+for job arguments. The latter imports the script without dispatching work.
+Keep driver logic inside an entrypoint or a main guard.
+
+If a parameter such as `stage` also names a run option, use `--` to separate
+them. For a job accepting `stage`, `runplz local job.py --stage batch -- --stage train`
+sets the monitoring label to `batch` and passes `stage="train"` to the job.
+Use `--gpu none` to clear model, memory and multi-GPU requirements.
 
 ```bash
 # Run a script on any backend (optional --gpu A100,L4,T4 overrides GPU fallback)
@@ -188,7 +210,7 @@ from runplz import App, Image, storage
 app = App("io-heavy")
 
 @app.function(
-    image=Image.from_registry("python:3.12-slim"),
+    image=Image.from_registry("python:3.12-slim").pip_install("runplz"),
     local_nvme_gb=375,  # GCP Local SSD / Slurm $SLURM_TMPDIR / AWS NVMe -> $RUNPLZ_SCRATCH
     volumes={"/data": storage.volume("r2://my-bucket/inputs", access="ro")},
     outputs=storage.output("r2://my-bucket/out"),
@@ -209,15 +231,18 @@ Backends shell out to standard vendor CLIs you already authenticate with (`docke
 ## Documentation
 
 - [**Worker reuse and intermediate cleanup**](docs/reuse-and-retention.md) covers VM pools, pre-staging verified inputs on idle GCE workers, retention classes and exact-version expiry.
-- [**Discover hardware and estimate performance**](docs/planning.md#discover-hardware-and-estimate-performance) covers `runplz hardware`, measurements from real jobs, throughput and candidate-specific cost estimates.
-- [**Request accelerators by capability**](docs/planning.md#request-accelerators-by-capability) covers device memory, runtimes, precision, CUDA compute capability and site-defined Slurm devices.
+- [**Discover hardware and estimate performance**](docs/hardware.md#discover-hardware-and-estimate-performance) covers `runplz hardware`, measurements from real jobs, throughput and candidate-specific cost estimates.
+- [**Request accelerators by capability**](docs/hardware.md#request-accelerators-by-capability) covers device memory, runtimes, precision, CUDA compute capability and site-defined Slurm devices.
 - [**Compare independent targets**](docs/planning.md#compare-independent-targets-for-one-function) shows how to schedule one function on different machines and backends with `with_options(...).for_backend(...)`.
-- [**Placement, quotas and group monitoring**](docs/planning.md) covers rate files, reservations, transfer budgets and offline timelines.
+- [**Placement**](docs/planning.md) covers candidate selection, worker lifetime and readiness.
+- [**Pricing**](docs/pricing.md) covers rate files, durations and transfer budgets.
+- [**Quotas**](docs/quotas.md) covers admission and shared reservations.
+- [**Monitoring**](docs/monitoring.md) covers group timelines and telemetry.
 
 - [**Backends & Config Reference**](docs/backends.md) — all 9 backends, `*Config` fields (`BrevConfig`, `SshConfig`, `GcpConfig`, `AwsConfig`, `ModalConfig`, `ColabConfig`, `CloudflareConfig`, `SlurmConfig`), per-function `backend_config`, `local_nvme_gb`, and detached runs.
 - [**Storage, Volumes & Secrets**](docs/storage.md) — `runplz.storage` (`ref`, `volume`, `output`, `profile`), R2 / custom S3 `endpoint_url`, credential forwarding & Google ADC, transfer exclusions, and import rules.
 - [**DAG Waves, Retries & Telemetry**](docs/dags-and-retries.md) — `.map()`, `.starmap()`, `.spawn()`, `gather()`, `Retries(...)` with OOM/timeout escalation, typed errors, receipt metrics, and preconditions.
-- [**Architecture, Public API & 5.0 Migration**](docs/architecture.md) — public module surface, shared backend contracts, `runplz._bootstrap` wire format, process-tree `kill`, test tiers, and upgrading from 4.x to 5.0.
+- [**Architecture and public API**](docs/architecture.md) — public module surface, shared backend contracts, `runplz._bootstrap` wire format, process-tree `kill`, test tiers and [upgrading from 4.x to 5.0](docs/migration-5.md).
 
 ## License
 
