@@ -1516,8 +1516,8 @@ existing worker environment keys, compatible scripts and pool limit spelling.
 - [x] Validate worker and driver targets, separate CLI argument scopes, fix CPU
   overrides and keep JSON reports parseable. Test collisions and lazy bodies.
 - [x] Verify standalone examples, reorganize the guides and check links.
-- [ ] Run format, lint, tests and downstream compatibility checks. Link the PR
-  and its verification evidence, then check CI, merge and verify the release.
+- [x] Run format, lint, tests and downstream compatibility checks. Track the
+  full loopback run and release evidence on [PR #497](https://github.com/pirl-unc/runplz/pull/497).
 
 Verified offline eviction, idle expiry, single-use admission and queued waiters.
 Planner and worker tests passed, including a shorter binding deadline. The
@@ -1530,5 +1530,8 @@ isolated import and pool limit check.
 
 The sandbox run passed 3,139 tests with 22 skips and 95.66% coverage. Five
 prestage fixtures could not bind localhost. They passed in the earlier 255-test
-worker and planning run with loopback enabled. Next step is to rerun the full
-suite with loopback access and confirm the remote base, PR and release.
+worker and planning run with loopback enabled. GitHub main and PyPI both
+reported 5.29.2 when the branch was pushed. The [PR checks](https://github.com/pirl-unc/runplz/pull/497/checks)
+cover Python 3.10 through 3.12, two Modal SDK ranges and Docker SSH.
+Require a green full run and CI before merge, then verify the
+[5.30.0 release](https://pypi.org/project/runplz/5.30.0/) against its built files.
