@@ -291,7 +291,7 @@ def test_build_failure_closes_the_started_phase():
 def test_docker_run_failure_records_container_launch_failed():
     remote_run = _remote_run()
     failure = subprocess.CalledProcessError(125, "ssh")
-    function = SimpleNamespace(name="train", env={})
+    function = SimpleNamespace(name="train", env={}, image=Image.from_registry("python:3.12"))
     with (
         mock.patch.object(sc, "ssh_exec", side_effect=failure),
         mock.patch.object(sc, "_record_remote_event") as record,

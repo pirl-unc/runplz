@@ -1582,6 +1582,7 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
     proc_timeout = max(timeout_s, wait_s + cushion_s)
     print(f"+ waiting for docker daemon on {target} (up to {wait_s}s)", flush=True)
     wait_script = docker_wait_script(wait_s)
+    started = time.monotonic()
     r = subprocess.run(
         [
             "ssh",
@@ -1599,8 +1600,9 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
         # fallback, it is a second problem — surface the blip instead.
         raise subprocess.CalledProcessError(r.returncode, "ssh")
     if r.returncode != 0:
+        elapsed_s = time.monotonic() - started
         print(
-            f"+ docker daemon not reachable on {target} after {wait_s}s; "
+            f"+ docker daemon not reachable on {target} after {elapsed_s:.0f}s; "
             f"falling back to get-docker.sh",
             flush=True,
         )
@@ -2145,6 +2147,22 @@ def build_image(
     _record_remote_event(target, remote_run, "build_image_done", ssh_opts=ssh_opts)
 
 
+def _workspace_flags(image, remote_run, bind_mounts) -> str:
+    """Expose the staged repo unless the image or a mount provides the workspace."""
+    if image.dockerfile is not None:
+        return ""  # A custom Dockerfile controls its own WORKDIR and files.
+    workdir = "-w /workspace "
+    if any(op.kind == "pip_install_local_dir" for op in image.ops):
+        return workdir  # A bind would hide the installed tree and its build products.
+    for spec in bind_mounts:
+        # Docker accepts host:destination with an optional :mode suffix.
+        parts = spec.split(":", 2)
+        if len(parts) > 1 and parts[1].rstrip("/") == "/workspace":
+            return workdir
+    # Expand $HOME on the worker, keeping the entire bind spec one argument.
+    return f'{workdir}-v "{_remote_repo_shell(remote_run)}:/workspace" '
+
+
 def run_container_detached(
     *,
     target,
@@ -2181,6 +2199,8 @@ def run_container_detached(
     if remote_run and remote_run.detached:
         runtime_env["RUNPLZ_DETACHED"] = "1"
     env_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in runtime_env.items())
+    bind_mounts = tuple(bind_mounts)
+    workspace_flags = _workspace_flags(function.image, remote_run, bind_mounts)
     bind_flags = " ".join(f"-v {shlex.quote(spec)}" for spec in bind_mounts)
     label_flags = docker.label_flags(app_name, function.name)
     out_dir = _remote_out_shell(remote_run)
@@ -2236,6 +2256,7 @@ def run_container_detached(
         f"sudo docker run -d --name {container_name} {label_flags} "
         f"--network=host {gpu_flag} "
         f'-v "{out_dir}:/out" '
+        f"{workspace_flags}"
         f"{bind_flags + ' ' if bind_flags else ''}"
         f"{env_file_flag}"
         f"{env_flags} "

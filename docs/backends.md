@@ -194,6 +194,14 @@ build images on the same host. If you call the SSH driver directly, pass
 the entire result of `prepare_fanout()` to `run()` as keyword arguments.
 Setting `skip_image_build=True` alone cannot identify the prepared image.
 
+On SSH and cloud VMs running Docker, `Image.from_registry(...)` jobs start in
+`/workspace`. Runplz mounts the repository uploaded for that run there, so
+the worker script and relative paths are available even when you install all
+dependencies from a package index. With `pip_install_local_dir()`, the worker
+uses the copy built into the image. With `Image.from_dockerfile(...)`, your
+Dockerfile sets the working directory and must place the worker script under
+`/workspace` at its repository-relative path.
+
 ## `GcpConfig`
 
 Use `no_address=True` for an internal-only VM. By default SSH and rsync use an IAP tunnel.
