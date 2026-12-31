@@ -463,7 +463,10 @@ def render_sbatch_script(
         if runtime == "host" and "RUNPLZ_SCRATCH" not in run_env:
             lines.append('export RUNPLZ_SCRATCH="$_RUNPLZ_SCRATCH_HOST"')
     lines.append("")
-    lines.append(f"mkdir -p {shlex.quote(out_dir)}")
+    # Create the metadata directory as the batch user before a root Docker
+    # process can create it with a restrictive umask.
+    prepare = f"{out_dir}/.runplz" if runtime == "docker" else out_dir
+    lines.append(f"mkdir -p {shlex.quote(prepare)}")
 
     bootstrap_cmd = "python3 -m runplz._bootstrap"
     if runtime in ("apptainer", "singularity"):

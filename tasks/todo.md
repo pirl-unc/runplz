@@ -1591,3 +1591,11 @@ undersized shared-memory check before importing an absent script, then
 passed smaller memory and disk checks and generated four collectable files.
 Follow the full suite and release evidence in
 [PR #514](https://github.com/pirl-unc/runplz/pull/514).
+
+### #515 · A private worker directory blocks local and Slurm collection
+
+Codex reproduced rsync exit 23 with a fresh Docker mount, a UID 0 worker
+and umask 077. Prepare the metadata directory in the launcher, including
+private local publication attempts and Slurm batch scripts. The generated
+Slurm setup let UID 1001 retrieve all four files without changing directory
+mode 0700. Verify the combined changes in [PR #514](https://github.com/pirl-unc/runplz/pull/514).
