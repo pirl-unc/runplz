@@ -10,7 +10,23 @@ import pytest
 from runplz.backends import ssh_common as ssh
 
 
-def install(tmp_path, *, gpu=True, toolkit=False, failure="", mirror="", rsync=False):
+def login_shell(home, script, **env):
+    # Like Ubuntu's non-TTY clear_console, the final logout command fails.
+    # Skip the machine's profiles while exercising Bash's actual logout hook.
+    (home / ".bash_logout").write_text("true && false\n")
+    return subprocess.run(
+        ["/bin/bash", "--noprofile", "-lc", script],
+        cwd=home,
+        env={"HOME": str(home), "SHLVL": "0", "PATH": "/usr/bin:/bin", **env},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def install(
+    tmp_path, *, gpu=True, toolkit=False, failure="", mirror="", rsync=False, installed=False
+):
     with (
         patch.object(ssh.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)),
         patch.object(ssh, "run_local") as remote,
@@ -28,6 +44,8 @@ def install(tmp_path, *, gpu=True, toolkit=False, failure="", mirror="", rsync=F
     tools.mkdir()
     for exe in ("seq", "grep", "sed", "cat", "true"):
         (tools / exe).symlink_to(shutil.which(exe))
+    if installed:
+        (tools / "rsync").symlink_to(tools / "true")
     for exe in ["apt-get", *(["nvidia-ctk", "nvidia-container-runtime"] if toolkit else [])]:
         (tools / exe).symlink_to(tools / "true")
     if mirror:
@@ -71,16 +89,32 @@ sudo() {
 }
 """
     # Only the shell builtins, the stubs and the utilities above are available.
-    installer = tmp_path / "install.sh"
-    installer.write_text(stubs + script)
-    return subprocess.run(
-        ["/bin/bash", str(installer)],
-        cwd=tmp_path,
-        env={"PATH": str(tools), "failure": failure, "mirror": mirror},
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
+    (tmp_path / "install.sh").write_text(stubs + script)
+    return login_shell(tmp_path, ". ./install.sh", PATH=str(tools), failure=failure, mirror=mirror)
+
+
+def test_preinstalled_rsync_skips_setup_even_with_failing_logout(tmp_path):
+    result = install(tmp_path, gpu=False, rsync=True, installed=True)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_detached_confirmation_preserves_status_in_login_shell(tmp_path, confirmed):
+    run = ssh.make_remote_run_context(backend="gcp", target="host", function_name="job")
+    command = f'echo remote_command_start >> "{run.events_shell}"' if confirmed else "true"
+    with (
+        patch.object(ssh, "run_local") as remote,
+        patch.object(ssh, "DETACHED_START_TIMEOUT_S", 5 if confirmed else 0),
+    ):
+        ssh.launch_detached_and_wait(
+            target="host", remote_run=run, wrapped_command=command, detach=True
+        )
+    shell, flags, script = shlex.split(remote.call_args.args[0][-1])
+    assert (shell, flags) == ("bash", "-lc")
+    result = login_shell(tmp_path, script)
+    assert result.returncode == (0 if confirmed else 75), result.stderr
+    assert ("Detached startup unconfirmed" in result.stderr) == (not confirmed)
 
 
 @pytest.mark.parametrize("toolkit", [True, False])

@@ -817,7 +817,6 @@ def test_colab_worker_enforces_timeout_while_streaming_output(tmp_path: Path):
     """Issue #188: worker _stream must enforce timeout while child holds stdout open."""
     import os
     import sys
-    import time
 
     repo_root = Path(__file__).resolve().parents[1]
     job_src = (
@@ -829,7 +828,8 @@ def test_colab_worker_enforces_timeout_while_streaming_output(tmp_path: Path):
         "def slow():\n"
         "    Path(os.environ['RUNPLZ_OUT'], 'partial.txt').write_text('started\\n')\n"
         "    print('tick', flush=True)\n"
-        "    time.sleep(5.0)\n"
+        "    Path(os.environ['RUNPLZ_OUT'], 'ready').touch()\n"
+        "    time.sleep(30)\n"
         "    print('finished', flush=True)\n"
     )
     repo_tar = tmp_path / "repo.tar.gz"
@@ -860,26 +860,43 @@ def test_colab_worker_enforces_timeout_while_streaming_output(tmp_path: Path):
         timeout=1,
     )
     worker_py = tmp_path / "worker.py"
-    worker_py.write_text(worker_src)
+    # Start the one-second streaming deadline only after the child has flushed
+    # its first line (#500). The outer timeout still bounds the entire worker,
+    # including startup, and is shorter than the job's natural runtime.
+    wait_for_output = """
+import subprocess
+import time
+from pathlib import Path
+
+class ReadyChild(subprocess.Popen):
+    def __init__(self, cmd, **kwargs):
+        super().__init__(cmd, **kwargs)
+        if cmd[1:] == ["-m", "runplz._bootstrap"]:
+            ready = Path(kwargs["env"]["RUNPLZ_OUT"], "ready")
+            deadline = time.monotonic() + 10
+            while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+subprocess.Popen = ReadyChild
+"""
+    worker_py.write_text(wait_for_output + worker_src)
 
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
 
-    t0 = time.monotonic()
     proc = subprocess.run(
         [sys.executable, "-u", str(worker_py)],
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=20,
     )
-    elapsed = time.monotonic() - t0
 
-    assert proc.returncode == 0
-    assert elapsed < 4.0
+    assert proc.returncode == 0, proc.stderr
     assert "tick" in proc.stdout
     assert "finished" not in proc.stdout
+    assert (out_dir / "ready").exists()
     assert done_flag.is_file()
     receipt = json.loads(result_json.read_text())
     assert receipt["exit_code"] == 124

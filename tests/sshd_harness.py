@@ -229,9 +229,18 @@ def docker_command(*args, timeout):
         # The helper may keep the pipes open after the CLI exits.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate(timeout=5)
+        except (ProcessLookupError, PermissionError):
+            # On macOS killpg can report EPERM for an exited group leader.
+            # Popen.kill checks for an already terminated child first.
+            proc.kill()
+        # A writer outside the group can keep the pipes open indefinitely.
+        # The timed-out output is discarded. Reap only the child we own.
+        proc.stdout.close()
+        proc.stderr.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{step} timed out after {timeout:.1f}s (cleanup pending)") from exc
         raise RuntimeError(f"{step} timed out after {timeout:.1f}s") from exc
     if proc.returncode:
         raise RuntimeError(f"{step} failed ({proc.returncode}): {err.strip()[-1000:]}")
