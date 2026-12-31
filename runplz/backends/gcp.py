@@ -280,7 +280,7 @@ def _boot_disk(machine, requested):
 
 
 DEFAULT_CPU_IMAGE = ("ubuntu-os-cloud", "ubuntu-2404-lts-amd64")
-DEFAULT_GPU_IMAGE_580 = ("deeplearning-platform-release", "common-cu129-ubuntu-2204-nvidia-580")
+DEFAULT_GPU_IMAGE_580 = ("deeplearning-platform-release", "common-cu129-ubuntu-2404-nvidia-580")
 DEFAULT_GPU_IMAGE_595 = (
     "ubuntu-os-accelerator-images",
     "ubuntu-accelerator-2404-amd64-with-nvidia-595",
@@ -764,23 +764,46 @@ def _flex_result(operation, meta, launch_id, start, warm_cancel=None):
     return None
 
 
+def _missing_zonal_hardware(reason, machine, accelerator, zone):
+    """Recognize only a definitive GCE rejection of this exact placement."""
+    if len(reason) >= 2000:  # run_cli may have truncated another diagnostic
+        return False
+    match = re.fullmatch(
+        r"(?:error: \(gcloud\.compute\.instances\.create\) could not fetch resource:\s*-\s*)?"
+        r"(?:invalid value for field 'resource\.(?:machinetype|guestaccelerators[^']*)': "
+        r"'[^'\n]*'\.\s*)?"
+        r"(machine|accelerator) type (?:with name )?'?([\w-]+)'? does not exist in zone "
+        r"'?([\w-]+)'?\.?",
+        reason.strip(),
+    )
+    if not match or match[3] != zone:
+        return False
+    if match[1] == "machine":
+        return match[2] == machine
+    return bool(accelerator and accelerator.startswith(f"type={match[2]},"))
+
+
 class _CapacityWait:
     def __init__(self, budget):
         self.deadline = monotonic() + budget
         self.backoff = min(4.0, budget / 2)
         self.count = 0
         self.waited = 0.0
+        self.unsupported: set[tuple] = set()
 
     def placements(self, candidates):
         """Resume this iterator only after an explicit stockout."""
-        while True:
+        first_round = True
+        while candidates:
             for placement in candidates:
-                if self.count >= len(candidates) and monotonic() >= self.deadline:
+                if not first_round and monotonic() >= self.deadline:
                     return
                 self.count += 1
                 yield placement
+            first_round = False
+            candidates = [p for p in candidates if p not in self.unsupported]
             remaining = self.deadline - monotonic()
-            if remaining <= 0:
+            if not candidates or remaining <= 0:
                 return
             delay = min(remaining, random.uniform(self.backoff / 2, self.backoff))
             print(
@@ -945,6 +968,8 @@ def _run(
                         flush=True,
                     )
                 for cand_machine, cand_accel, zone in phase_iter:
+                    if (cand_machine, cand_accel, zone) in wait.unsupported:
+                        continue
                     if warm_cancel is not None and warm_cancel.is_set():
                         raise CancelledError()
                     cfg = replace(phase_cfg, zone=zone, fallback_zones=())
@@ -1041,6 +1066,18 @@ def _run(
                         if "returned output that is not json" in reason:
                             # A malformed response may describe an accepted request.
                             monitor.event(allocation="uncertain", reason="transport")
+                        elif _missing_zonal_hardware(reason, cand_machine, cand_accel, zone):
+                            creation = "none"
+                            monitor.event(
+                                allocation="rejected", reason="validation", no_worker_created=1
+                            )
+                            wait.unsupported.add((cand_machine, cand_accel, zone))
+                            if len(wait.unsupported) == len(attempts):
+                                raise
+                            print(
+                                f"+ gcp: skipping unsupported {cand_machine} in {zone}", flush=True
+                            )
+                            continue
                         elif exc.kind in ("quota", "validation"):
                             failure = exc
                         elif (
@@ -1221,6 +1258,10 @@ def _run(
                 monitor.event(teardown="unknown")
                 print(f"+ WARNING: cannot verify {name}. Check GCE billing.", file=sys.stderr)
                 return False
+        # Host preparation can fail before a new Docker worker has any
+        # output. Keep the flag for the VM's entire lifetime, across slots.
+        if worker is not None and cfg.use_docker and cfg.on_finish == "delete":
+            preserve = preserve and worker.launch_attempted
         finish = replace(cfg, on_finish="stop", native_environment=None) if preserve else cfg
         if cfg.flex_start and state == "PENDING":
             finish = replace(cfg, on_finish="delete")

@@ -48,6 +48,13 @@ Runplz. Republishing a directory skips both and writes a new manifest last.
 Nested files with the same name are ordinary artifacts. Filenames containing
 `#`, `?` or literal percent escapes survive a receipt round trip.
 
+When the worker and the owner of the output directory have different
+user IDs, runplz writes the worker's metrics, publication, result and
+cache JSON files under `.runplz/` with mode `0644`. This lets the host
+collect them from a root Docker container. Keep the output directory
+private if the return value is sensitive. The worker leaves permissions
+on user artifacts and launcher records alone.
+
 Each selected file and manifest needs its own path. Runplz checks the
 entire layout before the first write, including destinations omitted from
 a retry. Local, worker and shared filesystem paths are compared on the

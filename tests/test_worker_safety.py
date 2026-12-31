@@ -157,6 +157,8 @@ def test_ambiguous_or_foreign_create_never_advances(tmp_path, error):
         "permission denied",
         "billing",
         "invalid argument",
+        "Invalid value for field 'resource.machineType': 'wrong'. "
+        "Machine type with name 'wrong' does not exist in zone 'us-east1-b'.",
         "  command: create --project=stockout\n  stderr: unknown failure",
     ],
 )
@@ -174,7 +176,8 @@ def test_non_capacity_fail_closed(tmp_path, error):
         assert verbs == ["create"]
 
 
-def test_zone_order_and_ownership(tmp_path, capsys):
+@pytest.mark.parametrize("missing_types", [False, True])
+def test_zone_order_and_ownership(tmp_path, capsys, missing_types):
     app, fn = job(tmp_path, fallback_zones=["us-east1-c"], no_address=True, subnet="private")
     fn = fn.with_options(gpu=["L4", "T4"], min_cpu=4, min_memory=15)
     app.bind("gcp", worker_lifetime_seconds=1800)
@@ -190,6 +193,17 @@ def test_zone_order_and_ownership(tmp_path, capsys):
     def run_cli(cmd, **kw):
         if "create" in cmd:
             created.append(cmd)
+            if missing_types and len(created) == 2:
+                raise provisioning.CloudCliError(
+                    "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n"
+                    " - Invalid value for field 'resource.machineType': "
+                    "'zones/us-east1-c/machineTypes/g2-standard-4'. "
+                    "Machine type with name 'g2-standard-4' does not exist in zone 'us-east1-c'."
+                )
+            if missing_types and len(created) == 3:
+                raise provisioning.CloudCliError(
+                    "Accelerator type 'nvidia-tesla-t4' does not exist in zone 'us-east1-b'."
+                )
             if len(created) < 4:
                 raise provisioning.CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED")
         if "describe" in cmd:

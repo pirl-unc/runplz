@@ -1529,14 +1529,92 @@ def apt_lock_wait_shell(iterations: int = 60, sleep_s: int = 5) -> str:
     )
 
 
+# get.docker.com runs apt-get update internally. Check GCE's Ubuntu mirrors
+# before invoking it, and also cover minimal images that need rsync first.
+_APT_UPDATE = r"""
+if ! report=$(sudo apt-get update -qq -o APT::Update::Error-Mode=any 2>&1); then
+    printf '%s\n' "$report" >&2
+    mirror='https?://([a-z0-9-]+)\.gce\.archive\.ubuntu\.com/ubuntu/[^[:space:]]*'
+    if [[ ! "$report" =~ $mirror[[:blank:]]+5[0-9][0-9][[:space:]] ]]; then
+        exit 100
+    fi
+    region=${BASH_REMATCH[1]}
+    echo "GCE Ubuntu mirror unavailable in $region, using archive.ubuntu.com" >&2
+    host="$region\.gce\.archive\.ubuntu\.com"
+    for file in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+        if [ -f "$file" ] && grep -Fq "://$region.gce.archive.ubuntu.com/ubuntu" "$file"; then
+            sudo sed -i "s|://$host/ubuntu|://archive.ubuntu.com/ubuntu|g" "$file"
+        fi
+    done
+    sudo apt-get update -qq
+fi
+"""
+
+# Only run on the fallback path. Restarting a working daemon on a shared
+# SSH host can interrupt other jobs. A retry can find Docker already installed.
+_INSTALL_DOCKER = (
+    "set -eo pipefail; "
+    + apt_lock_wait_shell(iterations=60, sleep_s=5)
+    + r"""
+if grep -Fq '.gce.archive.ubuntu.com/ubuntu' /etc/apt/sources.list \
+        /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null; then
+"""
+    + _APT_UPDATE
+    + r"""
+fi
+if ! sudo docker info >/dev/null 2>&1; then
+    curl -fsSL https://get.docker.com | sudo sh
+    sudo systemctl enable --now docker >/dev/null 2>&1 || true
+fi
+if [ -d /proc/driver/nvidia ]; then
+    if ! command -v nvidia-ctk >/dev/null || ! command -v nvidia-container-runtime >/dev/null; then
+        repo=https://nvidia.github.io/libnvidia-container
+        if command -v apt-get >/dev/null; then
+            if ! apt-cache show nvidia-container-toolkit >/dev/null 2>&1; then
+                sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+                key=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+                curl -fsSL "$repo/gpgkey" | sudo gpg --batch --yes --dearmor -o "$key"
+                curl -fsSL "$repo/stable/deb/nvidia-container-toolkit.list" |
+                    sed "s#^deb https://#deb [signed-by=$key] https://#" |
+                    sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
+                sudo apt-get update -qq
+            fi
+            sudo apt-get install -y nvidia-container-toolkit
+        elif command -v dnf >/dev/null; then
+            curl -fsSL "$repo/stable/rpm/nvidia-container-toolkit.repo" |
+                sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo >/dev/null
+            sudo dnf install -y nvidia-container-toolkit
+        else
+            echo 'Install nvidia-container-toolkit and configure Docker for NVIDIA GPUs.' >&2
+            exit 1
+        fi
+    fi
+    sudo nvidia-ctk runtime configure --runtime=docker
+    # Current toolkits maintain /var/run/cdi/nvidia.yaml. Avoid a duplicate
+    # static spec, but support older packages without the refresh service.
+    if ! sudo systemctl restart nvidia-cdi-refresh.service; then
+        sudo mkdir -p /etc/cdi
+        sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+    fi
+    sudo systemctl restart docker
+    sudo nvidia-ctk cdi list | grep -F 'nvidia.com/gpu=' >/dev/null || {
+        echo 'NVIDIA Container Toolkit could not discover GPU devices. Check nvidia-smi.' >&2
+        exit 1
+    }
+fi
+sudo docker info >/dev/null
+"""
+)
+
+
 def ensure_remote_rsync(target: str, *, ssh_opts: Optional[SshOptions] = None):
     """Install rsync on the remote if missing (slim container images
     often don't ship with rsync)."""
     cmd = (
-        "command -v rsync >/dev/null 2>&1 && exit 0; "
+        "set -e; command -v rsync >/dev/null 2>&1 && exit 0; "
         + apt_lock_wait_shell(iterations=30, sleep_s=2)
-        + "sudo apt-get update -qq && "
-        "sudo apt-get install -y -qq --no-install-recommends rsync"
+        + _APT_UPDATE
+        + "sudo apt-get install -y -qq --no-install-recommends rsync"
     )
     retry_on_transport_failure(
         lambda: ssh_exec(target, cmd, ssh_opts=ssh_opts),
@@ -1575,7 +1653,7 @@ def docker_wait_script(wait_s: int, *, poll_s: int = 5, missing_checks: int = 3)
 
 def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOptions] = None):
     """Wait for docker daemon to be reachable on the remote, installing
-    docker via get.docker.com as a fallback if the daemon never appears."""
+    Docker and any required NVIDIA runtime if the daemon never appears."""
     timeout_s = max(1, int(timeout_s))
     cushion_s = 15
     wait_s = max(1, timeout_s - cushion_s) if timeout_s > cushion_s else timeout_s
@@ -1606,22 +1684,8 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
             f"falling back to get-docker.sh",
             flush=True,
         )
-        install_cmd = (
-            "set -e; "
-            + apt_lock_wait_shell(iterations=60, sleep_s=5)
-            + "curl -fsSL https://get.docker.com | sudo sh; "
-            "sudo systemctl enable --now docker >/dev/null 2>&1 || true; "
-            "sudo docker info >/dev/null"
-        )
         retry_on_transport_failure(
-            lambda: run_local(
-                [
-                    "ssh",
-                    *ssh_cmd_opts(ssh_opts),
-                    target,
-                    install_cmd,
-                ]
-            ),
+            lambda: ssh_exec(target, _INSTALL_DOCKER, ssh_opts=ssh_opts),
             label=f"install docker on {target}",
         )
 
@@ -2002,8 +2066,8 @@ def run_native(
         setup = (
             "set -euo pipefail; "
             + apt_lock_wait_shell(iterations=120, sleep_s=10)
-            + "sudo apt-get update -qq; "
-            "sudo apt-get install -y -qq --no-install-recommends "
+            + _APT_UPDATE
+            + "sudo apt-get install -y -qq --no-install-recommends "
             "  python3 python3-venv python3-pip bzip2 wget rsync build-essential; "
             f"python3 -m venv {_NATIVE_VENV}; "
             f"source {_NATIVE_VENV}/bin/activate; "
@@ -4300,6 +4364,9 @@ def dispatch_to_target(
             container_name = make_container_name(function.name)
             if not packed and not skip_image_build:
                 build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+            if worker is not None:
+                # A lost launch reply can still mean recoverable output.
+                worker.launch_attempted = True
             run_container_detached(
                 target=target,
                 container_name=container_name,

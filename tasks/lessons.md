@@ -256,3 +256,22 @@ still collide. Split the argument scopes before parsing. Test both orders of
 driver options and parse the entire stdout of JSON examples so import-time
 prints cannot silently break scripts. See [#491](https://github.com/pirl-unc/runplz/issues/491)
 and [#495](https://github.com/pirl-unc/runplz/issues/495).
+
+### 2026-12-31 · Docker · host cannot read worker JSON after replacement
+
+An atomic rename retains the temporary file's mode. Metrics, publication
+and RPC results each used a different writer with mode `0600`. Check
+permissions before the rename and collect as a different user. Preserve
+private receipts and user files. The [bootstrap tests](../tests/test_bootstrap.py)
+cover [#504](https://github.com/pirl-unc/runplz/issues/504) and
+[#505](https://github.com/pirl-unc/runplz/issues/505).
+
+### 2026-12-31 · GCE · installing Docker leaves GPUs undiscoverable
+
+A loaded NVIDIA driver and a running Docker daemon do not establish
+container access to the GPU. When installing Docker, configure the runtime
+and check device discovery before launch. Exercise both generations of
+CDI setup in [the installer tests](../tests/test_docker_setup.py).
+For [#501](https://github.com/pirl-unc/runplz/issues/501), track the first
+launch attempt across the VM's lifetime. A receipt exists before host
+setup and cannot tell us whether a failed worker might have outputs.

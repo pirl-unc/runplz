@@ -129,7 +129,8 @@ carry across purchasing models.
 runplz submits one asynchronous insert, follows its operation and checks
 ownership and RUNNING state before dispatch. A lost response triggers
 reconciliation in the same zone. An inconclusive result stops placement.
-Only confirmed stockouts advance through approved choices. Budget for
+The driver advances on confirmed stockouts and skips a machine or
+accelerator type that GCE explicitly reports missing in that zone. Budget for
 each queue separately when enabling fallback zones or capacity retries.
 Allow up to five additional minutes for status collection plus in-flight
 control-plane reads. A queued future accepts `cancel()` during polling.
@@ -159,17 +160,22 @@ the effective `image_project`, `image_family` and `minimum_driver_major`.
 CPU placements keep their image. For a CPU builder targeting that GPU
 environment, specify the image project and family explicitly.
 
-Automatic selection supports floors up to 580 on the R580 family and up
-to 595 on the R595 family. Higher requirements need a compatible custom or
-native image. G4 retains its 580 minimum. Explicit pins are preserved and
+The default GPU family is `common-cu129-ubuntu-2404-nvidia-580` from
+`deeplearning-platform-release`. Automatic selection supports floors up to
+580 on this family and up to 595 on the R595 family. When runplz installs
+Docker on an NVIDIA host, it configures the NVIDIA Container Toolkit,
+refreshes the Container Device Interface (CDI) device list and restarts
+Docker before launch. An existing, reachable daemon keeps its configuration.
+
+Higher requirements need a compatible custom or native image. G4 retains
+its 580 minimum. Explicit pins are preserved and
 known incompatible driver branches on provider images fail during planning.
 When a minimum is set, runplz checks every driver version reported by
 `nvidia-smi` after SSH connects, before warming or staging work. Missing
-or unreadable versions stop the launch. Without the option, existing
-defaults and launch probes are unchanged.
+or unreadable versions stop the launch.
 
-Choose the minimum for the application and verify the image includes the
-runtime it uses, including NVIDIA Container Toolkit for Docker GPU jobs.
+Choose the minimum for the application. For images that already have
+Docker, verify that the NVIDIA runtime is ready for GPU jobs.
 The driver branch alone cannot guarantee CUDA feature compatibility.
 Consult [NVIDIA's CUDA 13.3.1 release notes](https://docs.nvidia.com/cuda/archive/13.3.1/cuda-toolkit-release-notes/)
 and [minor version compatibility guidance](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).

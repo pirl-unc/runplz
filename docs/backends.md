@@ -254,6 +254,11 @@ scale up to `c2d-standard-112`, `n2-standard-128`, `n2d-standard-128`, and
 local CLI tools and detect private root (`.`) Cloud DNS peering/forwarding zones
 missing a `googleapis.com.` override before launching cross-region workers.
 
+On Ubuntu workers, a regional GCE archive returning HTTP 5xx during
+package setup can prevent Docker or rsync installation. Runplz switches
+that mirror to `archive.ubuntu.com` in the worker's Ubuntu sources and
+retries the index update. Package signature checks stay enabled.
+
 ### Waiting for GCE capacity
 
 Set `GcpConfig(..., capacity_wait_seconds=120)` for a two-minute window.
@@ -263,8 +268,10 @@ finish later. The default of zero tries each allowed placement once.
 The worker lifetime still starts at VM startup.
 
 After a full round of confirmed stockouts the driver waits with jittered
-exponential backoff capped at 30 seconds, then repeats the same ordered
-placements. A timeout, uncertain response, quota or permission error never
+exponential backoff capped at 30 seconds, then retries in order. If GCE
+explicitly reports that a machine or accelerator type does not exist in
+the requested zone, the driver skips that placement for the remaining
+rounds. A timeout, uncertain response, quota or permission error never
 advances to another create. An uncertain launch can proceed only after
 ownership verification. Job retries cannot extend the placement budget.
 Once a worker starts, the ordinary job retry policy applies.
@@ -279,8 +286,10 @@ except CapacityExhausted as error:
     print(error.attempts, error.waited_seconds, error.worker_created)
 ```
 
-This exception means every create failed for lack of capacity and no worker
-started. A failure after an earlier job attempt cannot make that guarantee.
+This exception means the supported placements ran out of capacity and
+no worker started. If every placement is unsupported, setup fails without
+waiting. A failure after an earlier job attempt cannot guarantee that no
+worker started.
 `future.cancel()` can interrupt a capacity wait. It returns false during
 a create. Group events record `capacity_attempts`, cumulative
 `capacity_wait_seconds` and terminal `capacity_exhausted`. The job attempt

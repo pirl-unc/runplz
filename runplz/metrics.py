@@ -20,6 +20,7 @@ __all__ = [
     "probe_gpu_peak_vram_mb",
     "normalize_metrics",
     "merge_metrics",
+    "write_metadata",
     "atomic_write_json",
     "write_run_metrics",
     "read_run_metrics",
@@ -251,29 +252,50 @@ def merge_metrics(*layers: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     return normalize_metrics(merged)
 
 
-def atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically replace one local JSON receipt via a private sibling file."""
+# The launcher owns .runplz on the Docker host. Its SSH user must be able
+# to read these files even if the container replaces them as root.
+_WORKER_FILES = {"metrics.json", "publication.json", "result.json", "cache.json"}
+
+
+def write_metadata(dest: Path, text: str, *, sync: bool = False) -> Path:
+    """Atomically publish metadata, keeping launcher records private.
+
+    Parameters
+    ----------
+    dest : Path
+        Output file. Only worker files in a different user's output
+        directory need read access across the Docker user boundary.
+    text : str
+        Serialized contents to write as UTF-8.
+    sync : bool
+        Flush the completed file to disk before replacing the old version.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=dest.parent, prefix=f".{dest.name}.", delete=False, encoding="utf-8"
+    )
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=str(dest.parent),
-            prefix=f".{dest.name}.",
-            delete=False,
-            encoding="utf-8",
-        ) as tf:
-            tmp_path = tf.name
-            tf.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        os.replace(tmp_path, dest)
-        tmp_path = None
+        with tmp:
+            tmp.write(text)
+            tmp.flush()
+            if (
+                dest.parent.name == ".runplz"
+                and dest.name in _WORKER_FILES
+                and hasattr(os, "fchmod")
+                and dest.parent.parent.stat().st_uid != os.geteuid()
+            ):
+                os.fchmod(tmp.fileno(), 0o644)
+            if sync:
+                os.fsync(tmp.fileno())
+        os.replace(tmp.name, dest)
     finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        Path(tmp.name).unlink(missing_ok=True)
     return dest
+
+
+def atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically replace a JSON receipt. Launcher records remain private."""
+    return write_metadata(dest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def write_run_metrics(out_dir: Union[str, Path], metrics: Mapping[str, Any]) -> Path:

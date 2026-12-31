@@ -39,7 +39,7 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.quota` | Explicit quota reads with `snapshot`, offline `assess` and process-local `Reservations`. |
 | `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |
 | `runplz.dashboard` | Read-only HTML timeline via `render`. |
-| `runplz.metrics` | Worker and scheduler resource telemetry helpers (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`). |
+| `runplz.metrics` | Worker and scheduler telemetry (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`) and atomic receipt writers (`write_metadata`, `atomic_write_json`). |
 | `runplz.image` | `Image` and `ImageOp`. |
 | `runplz.cli` | The `runplz` console script (`main`). |
 | `runplz.runs` | Run inspection and control verbs (`tail`, `status`, `kill`, `collect`), programmatic `DetachedRun` / `reattach`, and `run.json` receipt readers. |

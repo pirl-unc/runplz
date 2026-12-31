@@ -66,7 +66,7 @@ def test_a3_and_g4(count):
         fn.app.gcp_config, fn, name="test", machine_type=g4["machine"], accelerator=None
     )
     assert "--boot-disk-type=hyperdisk-balanced" in argv
-    assert "--image-family=common-cu129-ubuntu-2204-nvidia-580" in argv
+    assert "--image-family=common-cu129-ubuntu-2404-nvidia-580" in argv
     assert not any("--accelerator=" in arg for arg in argv)
     assert gcp.placement_policy(cfg, g4["machine"], None, 10)["local_ssd_gb"] == 1500 * count
 

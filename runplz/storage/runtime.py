@@ -51,13 +51,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 import threading
 import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from runplz.metrics import write_metadata
 from runplz.storage.collection import validate_local_files
 from runplz.storage.errors import StorageConfigError, StorageConflictError, StorageNotFoundError
 from runplz.storage.publication import OutputDestination, PublicationReceipt
@@ -136,8 +136,6 @@ def write_rpc_result(out_dir: Union[str, Path], value: Any) -> Path:
     with ``serializable=False`` so existing jobs returning arbitrary Python
     objects never fail.
     """
-    dest = Path(out_dir) / RPC_RESULT_RELPATH
-    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         encoded = encode_rpc_value(value)
         payload = json.dumps({"version": 1, "serializable": True, "value": encoded})
@@ -152,26 +150,7 @@ def write_rpc_result(out_dir: Union[str, Path], value: Any) -> Path:
                 "repr": repr(value)[:512],
             }
         )
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=str(dest.parent),
-            prefix=".runplz-result-",
-            delete=False,
-            encoding="utf-8",
-        ) as tf:
-            tmp_path = tf.name
-            tf.write(payload + "\n")
-        os.replace(tmp_path, dest)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    return dest
+    return write_metadata(Path(out_dir) / RPC_RESULT_RELPATH, payload + "\n")
 
 
 def read_rpc_result(outputs_dir: Union[str, Path]) -> tuple[bool, Any]:

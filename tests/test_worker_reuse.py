@@ -1100,9 +1100,27 @@ def test_packed_host_setup_failure_never_hands_out_a_half_ready_vm(vm, monkeypat
     with vm.app.reuse_workers(calls_per_worker=2):
         results = vm.fn.map([0, 1], return_exceptions=True)
         assert sorted(r.ok for r in results) == [False, True]
-        assert len(vm.creates) == 2 and len(vm.calls) == len(vm.stops) == 1
+        assert len(vm.creates) == 2 and len(vm.calls) == len(vm.deletes) == 1
+        assert not vm.stops and vm.deletes[0][4] == vm.creates[0][4]
         assert vm.creates[1][4] in vm.calls[0]["target"]
-    assert len(vm.deletes) == 1
+    assert len(vm.deletes) == 2
+
+
+@pytest.mark.parametrize("step", ["wait_until_ssh_reachable", "rsync_up", "ensure_docker"])
+@pytest.mark.parametrize("scenario", ["new", "reused", "explicit_stop"])
+def test_docker_setup_failure_retains_only_requested_or_used_disks(vm, step, scenario):
+    if scenario == "explicit_stop":
+        vm.app.gcp_config = replace(vm.app.gcp_config, on_finish="stop")
+    with vm.app.reuse_workers(**LIMITS):
+        if scenario == "reused":
+            vm.fn.remote()
+        getattr(ssh, step).side_effect = RuntimeError("host setup")
+        with pytest.raises(RuntimeError, match="host setup"):
+            vm.fn.remote()
+    assert len(vm.creates) == 1
+    assert len(vm.calls) == int(scenario == "reused")
+    assert len(vm.deletes) == int(scenario == "new")
+    assert len(vm.stops) == int(scenario != "new")
 
 
 def test_brev_pool_refuses_changed_identity(vm, tmp_path, monkeypatch):

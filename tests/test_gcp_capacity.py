@@ -101,6 +101,30 @@ def test_future_exhaustion_and_deadline(job, tmp_path, clock, budget, expected, 
     assert row["capacity_wait_seconds"] == budget and "allocated_at" not in row
 
 
+@pytest.mark.parametrize("all_unsupported", [True, False])
+def test_unsupported_zones_are_never_retried(job, clock, all_unsupported):
+    zones = []
+
+    def create(cmd, **kw):
+        assert cmd[3] == "create"
+        zone = next(arg.split("=")[1] for arg in cmd if arg.startswith("--zone="))
+        zones.append(zone)
+        if all_unsupported or zone.endswith("-b"):
+            raise CloudCliError(
+                f"Machine type with name 'n1-standard-4' does not exist in zone '{zone}'."
+            )
+        raise CloudCliError("ZONE_RESOURCE_POOL_EXHAUSTED")
+
+    with mock.patch.object(gcp, "run_cli", side_effect=create):
+        error = job.spawn(retries=2).exception(timeout=5)
+    assert zones[:2] == ["us-east1-b", "us-east1-c"]
+    if all_unsupported:
+        assert type(error) is ProvisioningError and len(zones) == 2 and not clock
+    else:
+        assert isinstance(error, CapacityExhausted) and error.attempts == 3
+        assert zones[2:] == ["us-east1-c"] and clock == [4, 4]
+
+
 def test_cancellation_during_wait_holds_reservation(job, tmp_path, monkeypatch):
     ledger, token, choice, data = reserve(job, tmp_path)
     peer = quota.Reservations(tmp_path / "ledger")

@@ -41,7 +41,6 @@ import concurrent.futures
 import contextvars
 import json
 import os
-import tempfile
 import unicodedata
 import uuid
 from dataclasses import dataclass, replace
@@ -50,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, Union
 
 from runplz import telemetry
+from runplz.metrics import write_metadata
 from runplz.storage.collection import (
     CollectionEntry,
     CollectionFilter,
@@ -1174,21 +1174,7 @@ def collect_from_receipt(
 
 def write_publication_receipt(path: Union[str, Path], receipt: PublicationReceipt) -> Path:
     """Atomically write a redacted :class:`PublicationReceipt` to ``path``."""
-    dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", dir=str(dest.parent), prefix=".runplz-receipt-", delete=False, encoding="utf-8"
-    )
-    tmp_path = Path(tmp.name)
-    try:
-        with tmp as fh:
-            fh.write(receipt.to_json())
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, dest)
-        return dest
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    return write_metadata(Path(path), receipt.to_json(), sync=True)
 
 
 def read_publication_receipt(path: Union[str, Path]) -> PublicationReceipt:
