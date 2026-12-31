@@ -11,6 +11,13 @@ All SSH-reachable remote backends (`brev`, `ssh`, `gcp`, `aws`) share one dispat
 | `runplz.backends.provisioning` — instance naming, GPU shape tables, teardown contract | Tear it down |
 | `runplz.backends.registry` — backend capabilities and `list_jobs` scope validation | Provider-specific shapes |
 | `runplz.storage.runtime` — bootstrap env, profile serialization, safe credential forwarding | — |
+| `runplz.preconditions` — shared warning and failure thresholds | Probe the host or assigned worker |
+
+Every driver accepts `run(app, function, args, kwargs, *, outputs_dir=...)`.
+The registry declares additional options. The [backend comparison](backends.md#dispatch-options)
+summarizes those differences. Both planning and dispatch call provider selectors
+before launch. Keep new constraints in those selectors so the CLI and Python
+APIs agree.
 
 ## Public API
 
@@ -40,6 +47,7 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |
 | `runplz.dashboard` | Read-only HTML timeline via `render`. |
 | `runplz.metrics` | Worker and scheduler telemetry (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`) and atomic receipt writers (`write_metadata`, `atomic_write_json`). |
+| `runplz.preconditions` | Resource checks shared by SSH hosts and bootstrap workers (`PRECONDITION_KEYS`, `evaluate_preconditions`, `PreconditionFailed`). |
 | `runplz.image` | `Image` and `ImageOp`. |
 | `runplz.cli` | The `runplz` console script (`main`). |
 | `runplz.runs` | Run inspection and control verbs (`tail`, `status`, `kill`, `collect`), programmatic `DetachedRun` / `reattach`, and `run.json` receipt readers. |

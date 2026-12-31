@@ -29,6 +29,7 @@ Environment contract — backends MUST set these:
                      ``Retries(checkpoint_uri=...)`` across retries (#274)
 `RUNPLZ_ARGS`        JSON list of positional args (optional, default `[]`)
 `RUNPLZ_KWARGS`      JSON dict of keyword args (optional, default `{}`)
+`RUNPLZ_PRECONDITIONS` optional JSON resource checks before job import
 ===================  =====================================================
 
 The driver and worker can run different versions. The worker image or
@@ -57,6 +58,7 @@ __all__ = ["main"]
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -67,6 +69,7 @@ from pathlib import Path
 
 from runplz.app import invoke_sync
 from runplz.hardware import cuda_model as _normalize_gpu_name
+from runplz.preconditions import evaluate_preconditions
 
 try:
     import resource as _resource
@@ -146,17 +149,43 @@ def _populate_gpu_env(report=None) -> None:
         break
 
 
-def _verify_gpu_memory(minimum_gb: float, count: int) -> None:
+def _gpu_sizes_mib() -> list[int]:
+    result = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return [int(n) for n in result.stdout.splitlines() if n.strip()]
+
+
+def _check_preconditions(preconditions: dict, sizes: list[int] | None = None) -> None:
+    observed: dict[str, float | None] = {}
+    for key, path in (("shm_gb", "/dev/shm"), ("disk_free_gb", "~")):
+        if key in preconditions:
+            try:
+                observed[key] = shutil.disk_usage(Path(path).expanduser()).free / 2**30
+            except (OSError, RuntimeError):
+                observed[key] = None
+    if "gpu_count" in preconditions or "gpu_memory_gb" in preconditions:
+        if sizes is None:
+            try:
+                sizes = _gpu_sizes_mib()
+            except FileNotFoundError:
+                sizes = []
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass  # Unknown readings warn below.
+        if sizes is not None:
+            observed["gpu_count"] = len(sizes)
+            observed["gpu_memory_gb"] = min(sizes, default=0) / 1024
+    evaluate_preconditions("worker", preconditions, observed)
+
+
+def _verify_gpu_memory(minimum_gb: float, count: int) -> list[int]:
     """Validate each assigned device before importing the job. GB are decimal."""
     try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        sizes = [int(n) for n in result.stdout.splitlines() if n.strip()]
+        sizes = _gpu_sizes_mib()
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise RuntimeError("Cannot verify min_gpu_memory on this worker") from exc
     if len(sizes) < count or any(mib * 2**20 < minimum_gb * 10**9 for mib in sizes):
@@ -164,14 +193,18 @@ def _verify_gpu_memory(minimum_gb: float, count: int) -> None:
             f"Expected at least {count} GPU(s) with min_gpu_memory={minimum_gb} GB "
             f"per GPU. Observed MiB per visible device: {sizes}"
         )
+    return sizes
 
 
 def main():
+    sizes = None
     if os.environ.get("RUNPLZ_MIN_GPU_MEMORY_GB"):
-        _verify_gpu_memory(
+        sizes = _verify_gpu_memory(
             float(os.environ["RUNPLZ_MIN_GPU_MEMORY_GB"]),
             int(os.environ.get("RUNPLZ_MIN_GPUS", "1")),
         )
+    if raw_conditions := os.environ.get("RUNPLZ_PRECONDITIONS"):
+        _check_preconditions(json.loads(raw_conditions), sizes)
     raw_profiles = os.environ.get("RUNPLZ_STORAGE_PROFILES")
     if raw_profiles:
         from runplz.storage.runtime import rehydrate_runtime_profiles

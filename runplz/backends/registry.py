@@ -36,6 +36,7 @@ __all__ = [
     "BACKENDS",
     "names",
     "get",
+    "resolve_detach",
     "load",
     "ps_names",
     "listable_names",
@@ -252,6 +253,21 @@ def get(name: str) -> BackendSpec:
         return BACKENDS[name]
     except KeyError:
         raise ValueError(f"backend must be one of {names()}; got {name!r}") from None
+
+
+def resolve_detach(backend: str, override: Optional[bool], default: bool = False) -> bool:
+    """Apply an explicit dispatch override or the backend configuration default."""
+    spec = get(backend)
+    detached = default if override is None else override
+    if not isinstance(detached, bool):
+        raise ValueError("detach must be a bool or None.")
+    if not spec.accepts_detach and (override is not None or detached):
+        supported = ", ".join(n for n, s in BACKENDS.items() if s.accepts_detach)
+        raise ValueError(
+            f"--detach / --no-detach only applies to backends that support detached "
+            f"runs ({supported}); got backend={backend!r}."
+        )
+    return detached
 
 
 def ps_names() -> tuple:

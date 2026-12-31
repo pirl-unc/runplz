@@ -420,9 +420,9 @@ def resolve_instance_types(cfg, function) -> list[str]:
 def resolve_instance_type(cfg, function) -> str:
     """Pick an EC2 instance type for the function's resource request."""
     if cfg.instance_type:
-        from runplz.backends.provisioning import check_pinned_memory
+        from runplz.backends.provisioning import validate_pinned_machine
 
-        check_pinned_memory(cfg.instance_type, function, AWS_GPUS)
+        validate_pinned_machine("aws", cfg.instance_type, function)
         return cfg.instance_type
 
     label = resolve_gpu_label(function, AWS_GPUS)
@@ -494,10 +494,10 @@ def root_volume_gb(cfg, function):
     if cfg.volume_gb:
         volume_gb = cfg.volume_gb
     elif min_disk and nvme_gb:
-        volume_gb = math.ceil(float(min_disk) + float(nvme_gb))
+        volume_gb = min_disk + nvme_gb
     else:
         volume_gb = min_disk or nvme_gb
-    return int(volume_gb) if volume_gb else None
+    return math.ceil(volume_gb) if volume_gb else None
 
 
 def build_run_instances_command(

@@ -125,6 +125,7 @@ def run(
         args=args,
         kwargs=kwargs,
         out_path="/out",
+        preconditions=getattr(function, "preconditions", None),
         user_env=function.env,
         run_id=run_id,
         outputs=outputs,

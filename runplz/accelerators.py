@@ -167,7 +167,7 @@ def _cloud_model(fn, backend, cfg, label):
         return
     if backend == "gcp":
         entry = provisioning.GCP_GPUS[label]
-        if cfg.accelerator and (not entry.attached or cfg.accelerator != entry.accelerator):
+        if cfg.accelerator and cfg.accelerator != entry.accelerator:
             raise ValueError("incompatible accelerator pin")
         machine, accelerator = gcp.resolve_shape(cfg, fn)
         if entry.attached and count not in provisioning.n1_attachment_counts(machine, label):

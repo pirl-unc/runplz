@@ -86,12 +86,13 @@ def _lifetime(backend, cfg, function, detached, requested):
 
 def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
     """Describe one function without contacting a provider, SSH or a scheduler."""
-    spec = registry.get(backend)
-    if detach and not spec.accepts_detach:
-        raise ValueError(f"{backend} does not support detached submission")
     function, evidence = accelerators.resolve(function, backend)
     cfg = function.app.resolve_config(backend, function)
-    detached = getattr(cfg, "detach", False) if detach is None else detach
+    detached = registry.resolve_detach(backend, detach, getattr(cfg, "detach", False))
+    if detached and backend in ("modal", "cloudflare"):
+        from runplz.storage.volumes import resolve_volumes
+
+        resolve_volumes(backend, function.volumes, fn_name=function.name, detached=True)
     plan = {
         **evidence,
         "backend": backend,
@@ -174,21 +175,21 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
             "explicit override" if cfg.gres else "first eligible preference"
         )
     elif backend == "modal":
-        from runplz.backends.modal import gpu_for
+        from runplz.backends.modal import gpu_for, validate_disk
 
+        validate_disk(function)
         plan["placement"] = gpu_for(function)
     elif backend == "colab":
-        from runplz.backends.colab import gpu_flags_for, gpu_memory_gb
+        from runplz.backends.colab import gpu_memory_gb, resolve_resources
 
-        plan["placement"] = gpu_flags_for(
-            function.gpu, function.min_gpu_memory, function.min_gpus or 1
-        )
+        plan["placement"], plan["tpu"], plan["high_mem"] = resolve_resources(function, cfg)
         for n in eligible:
             if function.min_gpu_memory and gpu_memory_gb(n) < function.min_gpu_memory:
                 excluded[n] = "below per-device memory minimum on Colab"
-    elif backend == "cloudflare" and (function.min_gpu_memory or function.gpu):
-        plan["placement"] = "unsupported"
-        plan["error"] = "Cloudflare does not support GPU requests"
+    elif backend == "cloudflare":
+        from runplz.backends.cloudflare import select_instance_type
+
+        plan["placement"] = select_instance_type(function, cfg)
     else:
         plan["placement"] = (
             getattr(cfg, "instance_type", None) or "existing host or provider allocation"

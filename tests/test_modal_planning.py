@@ -68,7 +68,7 @@ def test_modal_defaults_and_worker_resolution(job):
     assert plan["summary"]["total_usd"] == pytest.approx([2 * 0.125 * (0.0000131 + 0.00000222)] * 2)
     sized = job.with_options(min_gpu_memory=60, min_gpus=2, min_memory=1.0009).plan("modal")
     (item,) = sized["candidates"]
-    assert (item["gpu"], item["gpu_count"], item["memory_gb"]) == ("A100-80GB", 2, 1)
+    assert (item["gpu"], item["gpu_count"], item["memory_gb"]) == ("A100-80GB", 2, 1025 / 1024)
     assert item["estimate"]["rate_available"] and sized["summary"]["wall_seconds"] is None
     assert sized["summary"]["total_usd"] is None
     typed = job.with_options(accelerator=Accelerator(count=2)).plan("modal", duration_seconds=1)
@@ -79,7 +79,8 @@ def test_modal_defaults_and_worker_resolution(job):
     invalid = job.with_options(gpu="L4", min_gpu_memory=80).plan("modal", duration_seconds=1)
     assert not invalid["ok"] and invalid["summary"]["allocation_usd"] is None
     with pytest.raises(ValueError, match="GPU count"):
-        job.with_options(gpu="H100:0").plan("modal")
+        job.with_options(gpu="H100:0").worker_plan("modal")
+    assert not job.with_options(gpu="H100:0").plan("modal")["ok"]
 
 
 def test_custom_modal_rates_and_fallback_bounds(job):

@@ -72,16 +72,51 @@ timeout per locally available candidate. The resolver stops at the first
 success. These commands may refresh provider caches. No job is launched.
 Neither check guarantees job permissions, capacity or successful execution.
 
+## Dispatch options
+
+All nine backends support `outputs_dir`, `fn.plan()`, `fn.worker_plan()`
+and [preconditions](dags-and-retries.md#remote-preconditions). Use
+`fn.plan("modal", detach=True)` for an offline report. A blocked request
+returns `ok=False` with the placement error in `worker.error`.
+`fn.worker_plan()` raises on invalid placement. A valid plan cannot guarantee
+capacity, credentials or a working runtime.
+
+| Backend | Target or build option | Detached submission | Scoped worker reuse |
+|---|---|---|---|
+| Local | `build=False` reuses a tagged image | No | No |
+| SSH | `host` required | No | No |
+| Brev | Optional existing `instance` | No | New VMs |
+| GCP | Project and zone | Yes, automatic deletion requires retained remote outputs or explicit discard | Yes |
+| AWS | Region and key name | No | Yes |
+| Modal | Managed container | Writable Modal Volume at `/out` | No |
+| Cloudflare | Managed CPU container | Writable R2 bucket at `/out` | No |
+| Colab | Managed runtime | Yes | No |
+| Slurm | Optional login `host` | Yes | No |
+
+Pass a boolean `detach` override only on supported backends. Omit it to
+use the backend configuration. Detached Modal and Cloudflare runs require
+one output mount without nested mounts under `/out`.
+
 ## Resource constraints across backends
 
-All memory/disk fields are in **GB**; GPU counts are positive integers.
+Memory and disk requests must be finite and positive. GPU counts are
+positive integers. Minimum requests round up when the provider requires
+whole units, including Modal MiB, Brev vCPUs and VM boot disk GB.
+Cloudflare checks pinned instance types against the requested resources.
+An explicit Modal GPU count must meet `min_gpus`.
+GCP and AWS check CPU, memory and GPU minima on machines in the catalog.
+Custom machine types can require provider validation. A standalone
+`GcpConfig(accelerator="nvidia-tesla-t4")` selects a compatible host and
+attaches the GPU. For a bundled accelerator such as `nvidia-l4`, runplz
+selects the corresponding machine family. An explicit machine with
+built-in GPUs takes precedence over `accelerator`.
 
 | Kwarg | `local` | `brev` | `gcp` / `aws` | `modal` | `slurm` | `ssh` | `colab` | `cloudflare` |
 |---|---|---|---|---|---|---|---|---|
 | `gpu` | — | `--gpu-name` (ordered fallback) | machine / accelerator (ordered fallback) | `gpu=` (native list fallback) | `--gres=gpu:...` + `gpu_partition` | spec warn | `--gpu` (fast 503 failover) | raises (CPU-only) |
 | `min_gpus` | — | `--min-gpus` | multi-GPU shape | `:N` suffix | `--gres=gpu:...:N` | spec warn | raises if >1 | raises |
 | `min_cpu` | — | `--min-vcpu` | shape filter | `cpu=` | `--cpus-per-task` | spec warn | — | shape (<=4 vCPU) |
-| `min_memory` | — | `--min-ram` | shape filter | `memory=` (MB) | `--mem=...M` | spec warn | `--high-mem` (>12 GB) | shape (<=12 GiB) |
+| `min_memory` | — | `--min-ram` | shape filter | `memory=` (MiB) | `--mem=...M` | spec warn | `--high-mem` (>12 GB) | shape (<=12 GiB) |
 | `min_gpu_memory` | — | `--min-vram` | VRAM shape filter | VRAM suffix / ladder | — | spec warn | VRAM ladder | raises |
 | `min_disk` | — | `--min-disk` | boot / EBS GB | raises (use Volume) | — | — | raises | shape (<=20 GB) |
 | `local_nvme_gb` | temp `/scratch` | NVMe / `/tmp` -> `/scratch` | GCP Local SSD / AWS NVMe -> `/scratch` | `/tmp/runplz-scratch` | `--tmp` or `--gres=tmp:` + `$SLURM_TMPDIR` -> `/scratch` | NVMe / `/tmp` -> `/scratch` | `/tmp/runplz-scratch` | disk check (<=20 GB) + `/tmp/runplz-scratch` |

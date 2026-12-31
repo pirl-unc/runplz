@@ -275,3 +275,12 @@ CDI setup in [the installer tests](../tests/test_docker_setup.py).
 For [#501](https://github.com/pirl-unc/runplz/issues/501), track the first
 launch attempt across the VM's lifetime. A receipt exists before host
 setup and cannot tell us whether a failed worker might have outputs.
+
+### 2026-12-31 · backends · plans and launches disagree
+
+Separate checks in the launcher allowed invalid plans and undersized
+machine pins. Imported workers also missed per-call resource checks.
+Call the same selectors from both paths, compare rounded requests with
+provider arguments, and verify the effective options at the worker boundary.
+The [driver tests](../tests/test_backend_parity.py) cover all nine backends
+and the [VM pin regression](https://github.com/pirl-unc/runplz/issues/512).

@@ -158,7 +158,8 @@ Every completed or failed run records resource metrics in `<outputs_dir>/.runplz
 
 ## Remote preconditions
 
-Fail fast before bootstrap on misprovisioned SSH/Brev/GCP/AWS/Colab boxes:
+Check the available resources before loading the job. Memory and disk
+preconditions use GiB, and GPU memory is measured per device.
 
 ```python
 @app.function(
@@ -170,4 +171,14 @@ Fail fast before bootstrap on misprovisioned SSH/Brev/GCP/AWS/Colab boxes:
 def train(): ...
 ```
 
-Below the declared minimum prints a warning; below 50% raises `PreconditionFailed` before launching the container.
+SSH, Brev, GCP and AWS probe the remote host before launch. Local Docker,
+Modal, Cloudflare and Slurm check the assigned worker before importing
+the job. They measure free space in the home filesystem and `/dev/shm`,
+GPU count and the smallest GPU memory. A missing reading or a value below
+the requested minimum produces a warning. A reading below half the minimum
+raises `PreconditionFailed`. These worker checks require runplz 5.31.0 or
+later in the launcher and the worker image.
+
+Colab checks its runtime before bootstrap and fails on any measured
+shortfall. Its disk check uses `/content` and its shared memory check
+uses the size of `/dev/shm` when available.

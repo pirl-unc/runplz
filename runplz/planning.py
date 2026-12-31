@@ -20,39 +20,24 @@ def hardware(backend, machine, accelerator):
     from runplz.backends import gcp
 
     table = prov.GCP_GPUS if backend == "gcp" else prov.AWS_GPUS
-    cpu = prov.GCP_CPU_SHAPES if backend == "gcp" else prov.AWS_CPU_SHAPES
-    gpu = gcp.placement_gpu(machine, accelerator) if backend == "gcp" else None
+    shape, bundled_gpu = prov.machine_offering(backend, machine)
+    gpu = gcp.placement_gpu(machine, accelerator) if accelerator else bundled_gpu
     count = int(accelerator.rsplit("=", 1)[1]) if accelerator else None
-    shape = next((item for item in cpu if item.name == machine), None)
-    pinned = (prov.GCP_PINNED_CPU if backend == "gcp" else prov.AWS_PINNED_CPU).get(machine)
-    shape = pinned or shape
-    for label, entry in table.items():
-        if entry.attached and label != gpu:
-            continue
-        match = next((s for s in entry.offerings if s.name == machine), None)
-        if match:
-            shape = match
-            if not entry.attached:
-                gpu, count = label, shape.gpus
-            break
     cores = shape.vcpus if shape else None
     memory = shape.memory_gb if shape else None
-    if backend == "gcp" and re.fullmatch("n1-highmem-(2|4|8|16|32|64|96)", machine):
-        cores = int(machine.rsplit("-", 1)[1])
-        memory = 6.5 * cores
     result = dict(
         vcpus=cores,
         memory_gb=memory,
         gpu=gpu,
-        gpu_count=count if count is not None else (0 if shape else None),
+        gpu_count=count if count is not None else (shape.gpus if shape else None),
         gpu_bundled=bool(gpu and not accelerator),
         gpu_memory_gb=table[gpu].vram_gb if gpu in table else None,
     )
     if shape and not gpu and not count:
         # The current CPU catalogs contain only x86_64 VM shapes.
         result["architecture"] = "x86_64"
-    if pinned and backend == "gcp":
-        result["bundled_nvme_gb"] = pinned.bundled_nvme_gb
+    if backend == "gcp" and machine in prov.GCP_PINNED_CPU:
+        result["bundled_nvme_gb"] = prov.GCP_PINNED_CPU[machine].bundled_nvme_gb
     return result
 
 
@@ -81,7 +66,7 @@ def _modal_placements(fn, placement, base):
 
 def placements_for(fn, worker):
     """Expand the backend's actual ordered selection, including disk rounding."""
-    from runplz.backends import aws
+    from runplz.backends import aws, gcp
 
     backend = worker["backend"]
     cfg = fn.app.resolve_config(backend, fn)
@@ -106,6 +91,23 @@ def placements_for(fn, worker):
     )
     if backend == "modal" and "error" not in worker:
         return _modal_placements(fn, worker["placement"], base)
+    if backend == "cloudflare" and "error" not in worker:
+        from runplz.backends.cloudflare import INSTANCE_TYPES
+
+        machine, cpu, memory, disk = next(
+            row for row in INSTANCE_TYPES if row[0] == worker["placement"]
+        )
+        return [
+            dict(
+                base,
+                machine=machine,
+                vcpus=cpu,
+                memory_gb=memory,
+                disk_gb=disk,
+                gpu_count=0,
+                selection="provisional",
+            )
+        ]
     if cfg is None or backend not in ("aws", "gcp") or "error" in worker:
         return [base]
     base.update(provisioning="spot" if cfg.spot else "on_demand", selection="provisional")
@@ -122,11 +124,10 @@ def placements_for(fn, worker):
             local_ssd_gb=0,
         )
         return [{**base, "machine": m, **hardware(backend, m, None)} for m in worker["placement"]]
-    boot = cfg.boot_disk_gb or fn.min_disk
     base.update(
         project=cfg.project,
         boot_type=cfg.boot_disk_type or "default",
-        boot_gb=int(boot) if boot else None,
+        boot_gb=gcp.boot_disk_gb(cfg, fn),
         worker_lifetime_seconds=worker["lifetime"]["worker_lifetime_seconds"],
         termination_action=worker["lifetime"]["termination_action"],
     )

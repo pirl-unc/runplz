@@ -318,6 +318,7 @@ _DISPATCH_FIELDS = frozenset(
         "RUNPLZ_FUNCTION",
         "RUNPLZ_ARGS",
         "RUNPLZ_KWARGS",
+        "RUNPLZ_PRECONDITIONS",
         "RUNPLZ_OUT",
         "RUNPLZ_SCRATCH",
         ENV_RUN_ID,
@@ -722,6 +723,7 @@ def build_bootstrap_env(
     kwargs: dict[str, Any],
     out_path: str,
     user_env: Optional[dict[str, Any]] = None,
+    preconditions: Optional[dict[str, float]] = None,
     run_id: Optional[str] = None,
     staged_volumes: Sequence[ResolvedVolume] = (),
     outputs: Sequence[OutputDestination] = (),
@@ -737,6 +739,8 @@ def build_bootstrap_env(
         "RUNPLZ_ARGS": json.dumps(encode_rpc_value(list(args))),
         "RUNPLZ_KWARGS": json.dumps(encode_rpc_value(dict(kwargs))),
     }
+    if preconditions:
+        env["RUNPLZ_PRECONDITIONS"] = json.dumps(preconditions, allow_nan=False)
     if scratch_path:
         env["RUNPLZ_SCRATCH"] = scratch_path
 

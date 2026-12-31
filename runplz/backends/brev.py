@@ -12,6 +12,7 @@ managed SSH config (`brev refresh` populates ~/.brev/ssh_config, which
 
 import dataclasses
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -1059,7 +1060,7 @@ def _pick_instance_types(function, *, n: int = 1, exclude_providers: tuple = ())
     if function.min_gpu_memory is not None:
         cmd += ["--min-vram", str(function.min_gpu_memory)]
     if function.min_cpu is not None:
-        cmd += ["--min-vcpu", str(int(function.min_cpu))]
+        cmd += ["--min-vcpu", str(math.ceil(function.min_cpu))]
     if function.min_memory is not None:
         cmd += ["--min-ram", str(function.min_memory)]
     if function.min_disk is not None:

@@ -105,7 +105,9 @@ def test_modal_gpu_string_appends_count_when_num_gpus_gt_1():
 
 def test_modal_gpu_string_respects_existing_count_suffix():
     # User pinned "A100:2" already — don't double-suffix.
-    assert modal_backend._modal_gpu_string("A100-80GB:2", 80, 4) == "A100-80GB:2"
+    assert modal_backend._modal_gpu_string("A100-80GB:2", 80, 2) == "A100-80GB:2"
+    with pytest.raises(ValueError, match="min_gpus=4"):
+        modal_backend._modal_gpu_string("A100-80GB:2", 80, 4)
 
 
 def test_modal_gpu_string_num_gpus_one_omits_count():

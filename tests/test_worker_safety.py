@@ -383,7 +383,9 @@ def test_per_device_preference_filters(tmp_path, prefs):
     assert colab.gpu_flags_for(prefs, 24) == ["L4"]
     assert modal.gpu_for(fn) == ["L4"]
     assert slurm.resolve_gres(fn, SlurmConfig()) == "gpu:l4:1"
-    for backend in ("modal", "colab", "slurm", "brev", "ssh", "local", "aws", "gcp", "cloudflare"):
+    with pytest.raises(ValueError, match="CPU-only"):
+        fn.worker_plan("cloudflare")
+    for backend in ("modal", "colab", "slurm", "brev", "ssh", "local", "aws", "gcp"):
         plan = fn.worker_plan(backend)
         assert "T4" in plan["excluded_gpus"]
         assert plan["lifetime"]["worker_lifetime_seconds"] is None

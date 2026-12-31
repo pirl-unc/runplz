@@ -72,6 +72,7 @@ from runplz.errors import (
     on_completion,
 )
 from runplz.image import Image
+from runplz.preconditions import PRECONDITION_KEYS
 
 DEFAULT_MAP_MAX_CONCURRENCY = 32
 _DEFAULT_SPAWN_MAX_CONCURRENCY = 64
@@ -1532,7 +1533,7 @@ class App:
           backend: one of `runplz.backends.registry.names()` — local, brev,
             modal, ssh, gcp, aws, colab, cloudflare, slurm.
           instance: optional for `backend="brev"` (omit for ephemeral); rejected for others.
-          host: required for `backend="ssh"`; rejected for others. The
+          host: required for SSH, optional for Slurm. The
             ssh endpoint (hostname, user@host, or an ssh config alias).
           outputs_dir: host dir to collect `/out` (or `.runplz/publication.json`
             when `outputs=` is declared) into. Applies to all backends.
@@ -1562,15 +1563,7 @@ class App:
         if self.worker_pool:
             raise ValueError("Cannot rebind an App in a worker scope")
         spec = registry.get(backend)
-        if detach is not None:
-            if not isinstance(detach, bool):
-                raise ValueError("detach must be a bool or None.")
-            if not spec.accepts_detach:
-                supported = ", ".join(n for n, s in registry.BACKENDS.items() if s.accepts_detach)
-                raise ValueError(
-                    f"--detach / --no-detach only applies to backends that support detached "
-                    f"runs ({supported}); got backend={backend!r}."
-                )
+        registry.resolve_detach(backend, detach)
         if spec.required_config_attr and getattr(self, spec.required_config_attr) is None:
             raise ValueError(
                 f"backend={backend!r} needs App(..., {spec.required_config_attr}=...). "
@@ -1780,13 +1773,13 @@ class App:
     def _is_detached_dispatch(
         self, call_kwargs: Mapping[str, Any], function: Optional[Function] = None
     ) -> bool:
-        detach = call_kwargs.get("detach")
-        if detach is not None:
-            return bool(detach)
-        if self._backend and registry.get(self._backend).accepts_detach:
+        if not self._backend:
+            return False
+        default = False
+        if registry.get(self._backend).accepts_detach:
             cfg = resolve_backend_config(self, self._backend, function)
-            return bool(getattr(cfg, "detach", False))
-        return False
+            default = getattr(cfg, "detach", False)
+        return registry.resolve_detach(self._backend, call_kwargs.get("detach"), default)
 
     def _dispatch(
         self,
@@ -2044,6 +2037,15 @@ def _normalize_gpu_spec(
     )
 
 
+def _positive_resource(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
+        and math.isfinite(value)
+    )
+
+
 def _validate_resources(
     *,
     fn_name: str,
@@ -2065,9 +2067,7 @@ def _validate_resources(
         "local_nvme_gb": local_nvme_gb,
     }
     for label, value in positive.items():
-        if value is not None and (
-            isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
-        ):
+        if value is not None and not _positive_resource(value):
             raise ValueError(
                 f"@app.function({fn_name}): {label} must be > 0 when set; got {value!r}."
             )
@@ -2087,12 +2087,6 @@ def _validate_resources(
         raise ValueError(
             f"@app.function({fn_name}): timeout must be a positive int (seconds); got {timeout!r}."
         )
-
-
-# Precondition keys we know how to probe. Adding a new key is a two-place
-# change: list it here so user-supplied values are validated, then teach
-# `check_preconditions` how to probe and compare it.
-PRECONDITION_KEYS = ("shm_gb", "disk_free_gb", "gpu_count", "gpu_memory_gb")
 
 
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -2150,7 +2144,7 @@ def _normalize_preconditions(fn_name: str, raw: Optional[dict]) -> dict:
                 f"@app.function({fn_name}): unknown precondition key {key!r}. "
                 f"Supported: {', '.join(PRECONDITION_KEYS)}."
             )
-        if not isinstance(value, (int, float)) or value <= 0:
+        if not _positive_resource(value):
             raise ValueError(
                 f"@app.function({fn_name}): precondition {key}={value!r} must be a positive number."
             )

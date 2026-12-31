@@ -51,6 +51,7 @@ from typing import Any, Optional, Sequence
 from runplz import monitor, receipts
 from runplz.accelerators import Accelerator, slurm_device
 from runplz.backends.listing import JobRecord
+from runplz.backends.registry import resolve_detach
 from runplz.backends.ssh_common import (
     REMOTE_META_DIRNAME,
     SshOptions,
@@ -891,7 +892,7 @@ def run(
     config: SlurmConfig = resolve_backend_config(app, "slurm", function)
     partition, qos = resolve_partition_and_qos(function, config)
     effective_host = host if host is not None else config.host
-    effective_detach = config.detach if detach is None else bool(detach)
+    effective_detach = resolve_detach("slurm", detach, config.detach)
     ssh_opts = _ssh_options(config)
 
     repo_root = app.require_repo_root(context=f"{function.name}.remote(...)")
@@ -942,6 +943,7 @@ def run(
         args=args,
         kwargs=kwargs,
         out_path=container_out,
+        preconditions=getattr(function, "preconditions", None),
         user_env=getattr(function, "env", None) or {},
         run_id=run_id,
         staged_volumes=staged_or_published,
