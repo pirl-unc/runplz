@@ -40,7 +40,7 @@ import warnings
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 
-from runplz.app import invoke_sync, repo_root_for
+from runplz.app import repo_root_for
 from runplz.backends import listing, registry
 from runplz.backends.listing import JobRecord
 
@@ -57,6 +57,8 @@ def main(argv=None):
         pass
 
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "experiments":
+        return _experiments_main(argv_list[1:])
     if argv_list and argv_list[0] == "hardware":
         from runplz.hardware import discover
 
@@ -102,6 +104,7 @@ def main(argv=None):
   tail (logs)         Stream logs
   kill (cancel)       Stop a run
   collect             Fetch detached outputs
+  experiments         Publish or reindex a GCS experiment archive
 
 Use runplz COMMAND --help for command options.
 Use runplz BACKEND SCRIPT --help for job arguments.
@@ -247,12 +250,35 @@ Example: runplz local job.py --stage train -- --stage preprocess""",
         outputs_dir=outputs_dir_abs,
         app_name=app.name,
     )
-    if log_path is None:
-        invoke_sync(app.entrypoint, **entrypoint_kwargs)
-        return
-    print(f"+ logging driver output to {log_path}", flush=True)
-    with tee_stdio_to(log_path):
-        invoke_sync(app.entrypoint, **entrypoint_kwargs)
+    if log_path is not None:
+        print(f"+ logging driver output to {log_path}", flush=True)
+    with tee_stdio_to(log_path) if log_path is not None else nullcontext():
+        app.run_entrypoint(**entrypoint_kwargs)
+
+
+def _experiments_main(argv):
+    from runplz.experiments import publish_experiment, reindex_experiments_bucket
+
+    parser = argparse.ArgumentParser(prog="runplz experiments")
+    commands = parser.add_subparsers(dest="action", required=True)
+    publish = commands.add_parser("publish", help="Archive one local artifact directory")
+    publish.add_argument("local_dir", type=Path)
+    publish.add_argument("--name")
+    publish.add_argument("--metadata", type=json.loads, help="Provenance fields as a JSON object")
+    publish.add_argument("--allow-overwrite", action="store_true")
+    publish.add_argument("--no-update-index", dest="update_index", action="store_false")
+    reindex = commands.add_parser("reindex", help="Rebuild INDEX.yaml, MANIFEST.tsv and README.md")
+    for command in (publish, reindex):
+        command.add_argument("--bucket", required=True, help="Existing gs:// bucket")
+        command.add_argument("--region", help="Region label for the index")
+    args = vars(parser.parse_args(argv))
+    if args.pop("action") == "publish":
+        if args["metadata"] is not None and not isinstance(args["metadata"], dict):
+            parser.error("--metadata must be a JSON object")
+        print(publish_experiment(**args)["uri"])
+    else:
+        print(reindex_experiments_bucket(**args)["bucket"] + "/INDEX.yaml")
+    return 0
 
 
 _TRUTHY = {"true", "yes", "1", "on"}

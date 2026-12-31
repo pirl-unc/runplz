@@ -46,6 +46,7 @@ Everything below is importable and covered by semantic versioning. Each module d
 | `runplz.quota` | Explicit quota reads with `snapshot`, offline `assess` and process-local `Reservations`. |
 | `runplz.monitor` | Group journals, `groups`, `group_status` and `replay`. |
 | `runplz.dashboard` | Read-only HTML timeline via `render`. |
+| `runplz.experiments` | GCS archives (`ExperimentArchive`, `format_experiment_folder`, `parse_experiment_folder`, `publish_experiment`, `reindex_experiments_bucket`). |
 | `runplz.metrics` | Worker and scheduler telemetry (`merge_metrics`, `format_metrics_summary`, `read_receipt_metrics`, `update_receipt_metrics`) and atomic receipt writers (`write_metadata`, `atomic_write_json`). |
 | `runplz.preconditions` | Resource checks shared by SSH hosts and bootstrap workers (`PRECONDITION_KEYS`, `evaluate_preconditions`, `PreconditionFailed`). |
 | `runplz.image` | `Image` and `ImageOp`. |

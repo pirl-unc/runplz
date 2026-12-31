@@ -6,6 +6,20 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### #476 — Shared Google Cloud Storage experiment archives
+
+- Codex owns the archive API and opt-in App hook. Keep naming, publication,
+  verification and indexing independent of the backend and the calling tool.
+- Use the existing gcloud CLI and an optional YAML dependency. Read prior
+  metadata, protect existing objects and regenerate the three root documents.
+- Check UTC names, exclusions, failed transfers, object and byte mismatches,
+  curated entries and shared assets offline. Verify successful attached runs
+  publish exactly once and failed or detached runs never upload.
+- Verified 314 archive, CLI and public API cases, a local gcloud rsync
+  dry run, two-way compatibility with the v0.7.8 catalog reader and three
+  downstream scheduling cases. Next, verify the full suite and release
+  through the PR for [#476](https://github.com/pirl-unc/runplz/issues/476).
+
 ### #485 — Invoke plain callables registered dynamically with App.function
 
 - Codex owns the bootstrap fix. Allow a driver to register a module-level

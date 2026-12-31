@@ -219,6 +219,49 @@ def run_job():
     ...
 ```
 
+## Experiment archives on Google Cloud Storage
+
+Install `runplz[experiments]` on the driver and authenticate `gcloud`. Use an
+existing, dedicated bucket. Publishing writes `EXPERIMENT.yaml` alongside the
+artifacts in a UTC folder such as `2026-01-01-03h04m05s-baseline/`. You can
+publish outputs from any backend.
+
+```bash
+runplz experiments publish out/artifacts --bucket gs://my-archive --name baseline
+runplz experiments reindex --bucket gs://my-archive --region US-EAST1
+```
+
+The equivalent Python calls are `publish_experiment("out/artifacts",
+bucket="gs://my-archive", name="baseline")` and
+`reindex_experiments_bucket("gs://my-archive", region="US-EAST1")` from
+`runplz.experiments`. Publication verifies object names and byte counts, then
+rebuilds `INDEX.yaml`, `MANIFEST.tsv` and `README.md`. Reindex separately after
+editing catalog notes or adding reusable data under `shared/<asset>/` with
+an optional `ASSET.yaml`. The region labels the index and defaults to the
+previous value or `US-EAST1`.
+
+To publish automatically, give your App a dedicated artifact directory
+relative to the repository root. The CLI and `app.run_entrypoint()` wait for
+spawned tasks and publish once after a successful attached driver run.
+Direct calls to individual workers do not trigger the hook. For detached
+runs, publish explicitly after collecting outputs.
+
+```python
+from runplz import App
+from runplz.experiments import ExperimentArchive
+
+app = App("baseline", experiment_archive=ExperimentArchive(
+    bucket="gs://my-archive", directory="out/artifacts", metadata={"note": "First run"}
+))
+```
+
+Use a fresh artifact directory containing only files you intend to share.
+The upload skips symlinks, `.git`, `.runplz`, Python caches and `.DS_Store`.
+An existing timestamped name is preserved. Publication refuses occupied
+folders by default. To retry a partial upload, pass the full folder as
+`--name` and use `--allow-overwrite` after checking the destination. Extra
+remote files block the retry and are never deleted.
+
 ## Install
 
 ```bash

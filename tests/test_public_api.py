@@ -30,6 +30,7 @@ PUBLIC_MODULES = (
         "runplz.config",
         "runplz.discovery",
         "runplz.errors",
+        "runplz.experiments",
         "runplz.metrics",
         "runplz.planning",
         "runplz.preconditions",

@@ -71,6 +71,7 @@ from runplz.errors import (
     PreemptedError,
     on_completion,
 )
+from runplz.experiments import ExperimentArchive
 from runplz.image import Image
 from runplz.preconditions import PRECONDITION_KEYS
 
@@ -1091,6 +1092,8 @@ class Function:
 
         pool = self.app._get_spawn_executor()
         fut = pool.submit(_run_spawn)
+        if app._archive_spawns is not None:
+            app._archive_spawns.append(fut)
         fut.add_done_callback(
             lambda done: invocation.emit("cancelled") if done.cancelled() else None
         )
@@ -1368,8 +1371,11 @@ class App:
         colab_config: Optional[ColabConfig] = None,
         cloudflare_config: Optional[CloudflareConfig] = None,
         slurm_config: Optional[SlurmConfig] = None,
+        experiment_archive: Optional[ExperimentArchive] = None,
     ):
         self.name = name
+        self.experiment_archive = experiment_archive
+        self._archive_spawns: Optional[list[concurrent.futures.Future]] = None
         self.brev_config = brev_config or BrevConfig()
         self.modal_config = modal_config or ModalConfig()
         self.ssh_config = ssh_config or SshConfig()
@@ -1496,6 +1502,53 @@ class App:
             return fn
 
         return decorator
+
+    def run_entrypoint(self, /, *args, **kwargs):
+        """Run the driver and optionally archive its artifacts once on success.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Arguments for the local entrypoint. Bind a backend before running
+            a driver that dispatches workers or publishes an archive.
+
+        Returns
+        -------
+        object
+            The driver's synchronous return value.
+        """
+        if self.entrypoint is None:
+            raise RuntimeError("Define an @app.local_entrypoint before calling run_entrypoint")
+        archive = self.experiment_archive
+        if archive is None:
+            return invoke_sync(self.entrypoint, *args, **kwargs)
+
+        from runplz.experiments import publish_experiment
+
+        root = self.require_repo_root(context="Experiment archive")
+        if self._backend_kwargs.get("detach"):
+            raise ValueError("Experiment archives require attached runs")
+        if self._archive_spawns is not None:
+            raise RuntimeError("An archive entrypoint is already running on this App")
+        spawns: list[concurrent.futures.Future] = []
+        self._archive_spawns = spawns
+        try:
+            result = invoke_sync(self.entrypoint, *args, **kwargs)
+            for future in spawns:
+                future.result()
+            source = (root / archive.directory).resolve()
+            if source == root or not source.is_relative_to(root):
+                raise ValueError("Archive directory must stay inside the repository")
+            publish_experiment(
+                source,
+                bucket=archive.bucket,
+                name=archive.name or self.name,
+                metadata=archive.metadata,
+                region=archive.region,
+            )
+            return result
+        finally:
+            self._archive_spawns = None
 
     def reuse_workers(self, **limits):
         """Scope attached calls using the limits in :class:`runplz.workers.WorkerReuse`.
@@ -1820,6 +1873,8 @@ class App:
             else None
         )
         dry_run = bool(getattr(active_cfg, "dry_run", False))
+        if self._archive_spawns is not None and (dry_run or detached):
+            raise ValueError("Experiment archives require attached runs without dry_run")
         if function.min_gpu_memory is not None:
             from runplz.backends.provisioning import eligible_gpus
 

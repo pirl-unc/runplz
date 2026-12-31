@@ -33,11 +33,13 @@ requires-python = ">=3.10"
 dependencies = ["modal>=1.1,<2", "tomli>=2; python_version < '3.11'"]
 
 [project.optional-dependencies]
+experiments = ["PyYAML>=6,<7"]
 obstore = [
     # Optional Rust object_store accelerator (zero transitive Python deps, Python 3.11+).
     "obstore>=0.7,<1",
 ]
 dev = [
+    "PyYAML>=6,<7",
     # ty checks the Python 3.10 tomllib fallback even on newer interpreters.
     "tomli>=2",
     "pytest",
