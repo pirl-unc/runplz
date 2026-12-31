@@ -19,8 +19,13 @@ reviews belong on their PRs; durable operational rules live in
   configuration. Test a stalled resolver, a healthy host, an unreachable
   fallback, the Python-free path and a failed replacement without touching
   the system resolver. All 48 GCP placement and archive tests passed,
-  including the stalled lookup and a read-only destination. Next, verify
-  the full suite and the revised release artifacts.
+  including the stalled lookup and a read-only destination.
+- The SSH handoff integration test also attempted to install fallback
+  nameservers when public DNS failed. The missing sudo error was previously
+  hidden. Verify the requested host and exercise the SSH probe on localhost
+  with no fallback addresses. The test must never change host DNS.
+- The handoff test passed separately and in the full suite. All 3,273
+  offline tests passed, six live smoke tests skipped, 95.92% coverage.
 
 ### #476 — Shared Google Cloud Storage experiment archives
 
@@ -34,7 +39,9 @@ reviews belong on their PRs; durable operational rules live in
 - Verified 314 archive, CLI and public API cases, an end-to-end upload
   and repeat reindex with gcloud and a loopback bucket, two-way compatibility
   with the v0.7.8 catalog reader and three downstream scheduling cases.
-  Next, verify the full suite and release through the PR for [#476](https://github.com/pirl-unc/runplz/issues/476).
+  Format, lint, the full suite and local package checks passed.
+  Push the branch and link CI and release evidence to
+  [#476](https://github.com/pirl-unc/runplz/issues/476) when DNS recovers.
 
 ### #485 — Invoke plain callables registered dynamically with App.function
 
