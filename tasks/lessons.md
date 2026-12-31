@@ -200,6 +200,15 @@ The [interleaved command regression](../tests/test_worker_reuse.py) covers
 the packed path. [#482](https://github.com/pirl-unc/runplz/issues/482) tracks
 the separate SSH case.
 
+### 2026-12-30 · SSH · registry containers cannot find the worker script
+
+Uploading the repository to a VM only puts the files on the host. For a
+registry image, mount the run's staged repository at the bootstrap path when
+neither the image nor a bind already supplies it. Check the Docker arguments
+after remote shell expansion, including a home directory with spaces.
+The [SSH tests](../tests/test_ssh_backend.py) cover
+[#498](https://github.com/pirl-unc/runplz/issues/498).
+
 ### 2026-12-30 · SSH · overlapping Docker builds change the shared tag
 
 On persistent hosts, save Docker's immutable image ID in the build's run

@@ -4,8 +4,10 @@ the spec-mismatch probe.
 Subprocess/ssh/rsync are mocked; we never touch a real remote.
 """
 
+import shlex
 import subprocess
 import types
+from dataclasses import replace
 from unittest import mock
 
 import pytest
@@ -456,6 +458,90 @@ def test_spec_probe_never_raises_on_ssh_failure(capsys):
 
 
 # --- ssh.run dispatch end-to-end -----------------------------------------
+
+
+def test_detached_registry_job_can_find_its_staged_script(tmp_path):
+    """Use the actual remote shell to expand $HOME and split Docker's arguments."""
+    image = Image.from_registry("python:3.12-slim").pip_install("runplz")
+    fn = _function(_app(tmp_path), image, module_file=_job_inside(tmp_path))
+    run = replace(
+        ssh_common.make_remote_run_context(backend="gcp", target="vm", function_name=fn.name),
+        detached=True,
+    )
+    home = tmp_path / "remote home"
+    repo = home / run.repo_rel
+    job = _job_inside(repo)
+    (home / run.run_root_rel / "image.id").write_text("sha256:" + "a" * 64)
+    with mock.patch.object(ssh_common, "launch_detached_and_wait") as launch:
+        ssh_common.run_container_detached(
+            target="vm",
+            container_name="runplz-test",
+            function=fn,
+            rel_script="jobs/job.py",
+            args=[],
+            kwargs={},
+            gpu_flag="",
+            remote_run=run,
+            bind_mounts=("/mnt/cache:/workspace/cache:ro",),
+        )
+    # Stop at docker run, before the detached monitor starts.
+    shell = r"""
+sudo() {
+    if [[ $1 == cat ]]; then cat "$2"; return; fi
+    printf '%s\0' "$@" > "$HOME/args"
+    exit 0
+}
+"""
+    subprocess.run(
+        ["bash", "-s"],
+        input=shell + launch.call_args.kwargs["wrapped_command"],
+        text=True,
+        env={"HOME": str(home), "PATH": "/bin:/usr/bin"},
+        check=True,
+        timeout=5,
+    )
+    argv = (home / "args").read_text().split("\0")
+    assert argv[:2] == ["docker", "run"]
+    assert argv[argv.index("-w") + 1] == "/workspace"
+    mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-v"]
+    assert mounts == [
+        f"{home / run.out_rel}:/out",
+        f"{repo}:/workspace",
+        "/mnt/cache:/workspace/cache:ro",
+    ]
+    assert f"RUNPLZ_SCRIPT=/workspace/{job.relative_to(repo)}" in argv
+
+
+@pytest.mark.parametrize(
+    ("image", "binds"),
+    [
+        (Image.from_registry("python:3.12").pip_install_local_dir(), ()),
+        (Image.from_registry("python:3.12").pip_install_local_dir(editable=False), ()),
+        (Image.from_registry("python:3.12"), ("/my repo:/workspace:ro",)),
+        (Image.from_registry("python:3.12"), ("/other:/workspace",)),
+        (Image.from_dockerfile("Dockerfile"), ()),
+    ],
+)
+def test_ssh_docker_preserves_existing_workspace(tmp_path, image, binds):
+    fn = _function(_app(tmp_path), image, module_file=_job_inside(tmp_path))
+    with mock.patch.object(ssh_common, "ssh_exec") as execute:
+        ssh_common.run_container_detached(
+            target="vm",
+            container_name="runplz-test",
+            function=fn,
+            rel_script="jobs/job.py",
+            args=[],
+            kwargs={},
+            gpu_flag="",
+            bind_mounts=binds,
+        )
+    argv = shlex.split(execute.call_args.args[1])
+    mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-v"]
+    assert mounts == [f"$HOME/{ssh_common.REMOTE_OUT_DIR}:/out", *binds]
+    if image.dockerfile is None:
+        assert argv[argv.index("-w") + 1] == "/workspace"
+    else:
+        assert "-w" not in argv
 
 
 def test_interleaved_ssh_builds_and_fanout_launch_their_own_image(tmp_path, monkeypatch):

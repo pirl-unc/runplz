@@ -628,12 +628,16 @@ def test_ensure_docker_happy_path():
         ssh_common.ensure_docker("some-box")  # no raise
 
 
-def test_ensure_docker_falls_back_to_get_docker_sh(capsys):
+def test_ensure_docker_falls_back_to_get_docker_sh(capsys, monkeypatch):
     # First call (wait script) fails → fallback calls run_local with curl | sh.
     fallback_called = {}
     recorded_call = {}
+    clock = mock.Mock()
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(ssh_common, "time", clock)
 
     def fake_run(cmd, **kw):
+        clock.monotonic.return_value = 110
         recorded_call["cmd"] = cmd
         recorded_call["timeout"] = kw.get("timeout")
         return mock.Mock(returncode=1)
@@ -649,7 +653,7 @@ def test_ensure_docker_falls_back_to_get_docker_sh(capsys):
     assert "+ 405" in recorded_call["cmd"][-1]
     assert recorded_call["timeout"] == 420
     assert "get.docker.com" in fallback_called["cmd"][-1]
-    assert "falling back" in capsys.readouterr().out
+    assert "after 10s; falling back" in capsys.readouterr().out
 
 
 def test_ensure_docker_small_timeout_keeps_subprocess_cushion():
@@ -1125,6 +1129,8 @@ def test_run_container_detached_builds_full_docker_run(tmp_path):
     assert "--network=host" in c
     assert "--gpus all" in c
     assert "RUNPLZ_RUNNER_SCRIPT" not in c  # old env name — must be RUNPLZ_SCRIPT
+    assert f'-v "$HOME/{ssh_common.REMOTE_REPO_DIR}:/workspace"' in c
+    assert "-w /workspace" in c
     assert "RUNPLZ_SCRIPT" in c
     assert "USER_VAR=1" in c
 
