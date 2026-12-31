@@ -293,3 +293,14 @@ On a fresh mount a worker using umask 077 created it as root with mode
 0700. Prepare it on the host and check ownership before launch. See
 [#515](https://github.com/pirl-unc/runplz/issues/515) and the
 [local tests](../tests/test_local_backend.py).
+
+### 2026-12-31 · SSH · successful setup returns status 1
+
+With errexit in a Bash login shell, explicit exit can run a failing
+logout hook and change the status. The original installer tests used
+non-login shells and missed the installed-rsync branch. Fall through on
+success or return from a function. Exercise both outcomes in a login
+shell with a failing logout hook, including the detached startup check.
+See the [Bash regressions](../tests/test_docker_setup.py) for
+[#516](https://github.com/pirl-unc/runplz/issues/516) and
+[#517](https://github.com/pirl-unc/runplz/issues/517).

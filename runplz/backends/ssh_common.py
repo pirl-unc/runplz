@@ -1484,12 +1484,18 @@ def apt_lock_wait_shell(iterations: int = 60, sleep_s: int = 5) -> str:
 
 # get.docker.com runs apt-get update internally. Check GCE's Ubuntu mirrors
 # before invoking it, and also cover minimal images that need rsync first.
+# Under bash -lc with errexit, an explicit exit invokes .bash_logout and
+# a failed clear_console can overwrite the command status (#516, #517).
 _APT_UPDATE = r"""
-if ! report=$(sudo apt-get update -qq -o APT::Update::Error-Mode=any 2>&1); then
+runplz_apt_update() {
+    local report mirror_re region host file
+    if report=$(sudo apt-get update -qq -o APT::Update::Error-Mode=any 2>&1); then
+        return 0
+    fi
     printf '%s\n' "$report" >&2
-    mirror='https?://([a-z0-9-]+)\.gce\.archive\.ubuntu\.com/ubuntu/[^[:space:]]*'
-    if [[ ! "$report" =~ $mirror[[:blank:]]+5[0-9][0-9][[:space:]] ]]; then
-        exit 100
+    mirror_re='https?://([a-z0-9-]+)\.gce\.archive\.ubuntu\.com/ubuntu/[^[:space:]]*'
+    if [[ ! "$report" =~ $mirror_re[[:blank:]]+5[0-9][0-9][[:space:]] ]]; then
+        return 100
     fi
     region=${BASH_REMATCH[1]}
     echo "GCE Ubuntu mirror unavailable in $region, using archive.ubuntu.com" >&2
@@ -1500,7 +1506,8 @@ if ! report=$(sudo apt-get update -qq -o APT::Update::Error-Mode=any 2>&1); then
         fi
     done
     sudo apt-get update -qq
-fi
+}
+runplz_apt_update
 """
 
 # Only run on the fallback path. Restarting a working daemon on a shared
@@ -1564,10 +1571,11 @@ def ensure_remote_rsync(target: str, *, ssh_opts: Optional[SshOptions] = None):
     """Install rsync on the remote if missing (slim container images
     often don't ship with rsync)."""
     cmd = (
-        "set -e; command -v rsync >/dev/null 2>&1 && exit 0; "
+        "if ! command -v rsync >/dev/null 2>&1; then\n"
+        "set -e\n"
         + apt_lock_wait_shell(iterations=30, sleep_s=2)
         + _APT_UPDATE
-        + "sudo apt-get install -y -qq --no-install-recommends rsync"
+        + "sudo apt-get install -y -qq --no-install-recommends rsync\nfi"
     )
     retry_on_transport_failure(
         lambda: ssh_exec(target, cmd, ssh_opts=ssh_opts),
@@ -3177,11 +3185,17 @@ def launch_detached_and_wait(
         launcher += (
             # A PID probe can fail while the child is starting (#300). Wait
             # for the run-specific event, then reconcile via a new connection.
-            f"for ((i=0; i<{DETACHED_START_TIMEOUT_S * 5}; i++)); do\n"
-            f'  if grep -Fq remote_command_start "{events_file}"; then exit 0; fi\n'
-            "  sleep 0.2\n"
-            "done\n"
-            'echo "Detached startup unconfirmed" >&2; exit 75\n'
+            # Return from a function to keep login-shell logout hooks from
+            # changing either status (#517).
+            "runplz_confirm_start() {\n"
+            f"  for ((i=0; i<{DETACHED_START_TIMEOUT_S * 5}; i++)); do\n"
+            f'    if grep -Fq remote_command_start "{events_file}"; then return 0; fi\n'
+            "    sleep 0.2\n"
+            "  done\n"
+            '  echo "Detached startup unconfirmed" >&2\n'
+            "  return 75\n"
+            "}\n"
+            "runplz_confirm_start\n"
         )
     try:
         retry_on_transport_failure(

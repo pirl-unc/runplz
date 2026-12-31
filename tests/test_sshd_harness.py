@@ -20,6 +20,29 @@ def test_docker_build_deadline_stops_blocking_helper(tmp_path, monkeypatch):
     assert time.monotonic() - start < 5
 
 
+@pytest.mark.parametrize("command", [["/bin/sleep", "15"], ["/bin/sh", "-c", "exit 0"]])
+def test_docker_timeout_with_a_writer_outside_the_process_group(command):
+    # Hold a copy of the write end like a helper that started a new session.
+    # Killing the CLI's process group cannot deliver EOF on this pipe.
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as reader, os.fdopen(write_fd, "w") as writer:
+        proc = subprocess.Popen(
+            command,
+            start_new_session=True,
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc.stdout = reader
+        start = time.monotonic()
+        with mock.patch.object(subprocess, "Popen", return_value=proc):
+            with pytest.raises(RuntimeError, match="docker info timed out") as error:
+                sshd.docker_command("info", timeout=0.2)
+        assert isinstance(error.value.__cause__, subprocess.TimeoutExpired)
+        assert proc.returncode is not None and reader.closed and proc.stderr.closed
+        assert time.monotonic() - start < 5
+
+
 @pytest.mark.parametrize("mode", ["auto", "docker"])
 def test_stalled_docker_falls_back_only_in_auto(tmp_path, mode, monkeypatch):
     server = sshd.DockerSshd(tmp_path)
