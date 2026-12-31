@@ -259,10 +259,9 @@ def resolve_volumes(
     volumes: dict[str, Union[str, VolumeSpec]],
     *,
     fn_name: str = "function",
+    detached: bool = False,
 ) -> list[ResolvedVolume]:
     """Resolve ``volumes`` against backend and provider capabilities at bind time."""
-    if not volumes:
-        return []
     caps = BACKEND_VOLUME_CAPABILITIES.get(backend)
     if caps is None:
         raise ValueError(f"Unknown backend {backend!r} for volume resolution.")
@@ -400,6 +399,22 @@ def resolve_volumes(
                 is_legacy_shorthand=False,
             )
         )
+    if detached and backend in ("modal", "cloudflare"):
+        scheme = "modal" if backend == "modal" else "r2"
+        writable = any(
+            rv.target == "/out"
+            and rv.delivery == "mount"
+            and rv.source.scheme == scheme
+            and rv.access == "rw"
+            for rv in resolved
+        )
+        if not writable or any(rv.target.startswith("/out/") for rv in resolved):
+            requirement = (
+                "Detached Modal runs require volumes={'/out': 'volume-name'}"
+                if backend == "modal"
+                else "Detached Cloudflare runs require an R2 bucket mounted at '/out'"
+            )
+            raise ValueError(f"{requirement} with write access and no nested /out mounts.")
     return resolved
 
 

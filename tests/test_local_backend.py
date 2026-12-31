@@ -7,7 +7,7 @@ from unittest import mock
 
 import pytest
 
-from runplz import App, Image
+from runplz import App, Image, storage
 from runplz.backends import local
 
 IMAGE_ID = "sha256:" + "a" * 64
@@ -228,7 +228,32 @@ def test_host_out_is_created(tmp_path):
     with mock.patch("runplz.backends.local.subprocess.run", fake_run):
         with mock.patch("runplz.backends.local._nvidia_available", return_value=False):
             local.run(app, fn, [], {}, outputs_dir="artifacts")
-    assert (tmp_path / "artifacts").is_dir()
+    assert (tmp_path / "artifacts" / ".runplz").is_dir()
+
+
+def test_private_publication_mount_has_host_metadata_before_docker(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    fn = _function(
+        app,
+        Image.from_registry("python"),
+        module_file=_job_inside_repo(tmp_path),
+        outputs=[storage.output(str(tmp_path / "published"))],
+    )
+    fake_run, _ = _run_calls_capture()
+    mounts = []
+
+    def launch(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            mount = next(Path(arg.removesuffix(":/out")) for arg in cmd if arg.endswith(":/out"))
+            assert (mount / ".runplz").is_dir()
+            mounts.append(mount)
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(local, "_nvidia_available", lambda: False)
+    monkeypatch.setattr(local.subprocess, "run", launch)
+    local.run(app, fn, [], {})
+    (mount,) = mounts
+    assert mount.parent == tmp_path / "out" and not mount.exists()
 
 
 def test_print_cmd_is_flushed(capsys):

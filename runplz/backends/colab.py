@@ -26,6 +26,7 @@ __all__ = [
     "build_colab_mount_specs",
     "gpu_flag_for",
     "gpu_flags_for",
+    "resolve_resources",
     "gpu_memory_gb",
     "SESSION_PREFIX",
     "REMOTE_WORKSPACE",
@@ -50,6 +51,7 @@ from typing import Any, Optional, Sequence
 
 from runplz import monitor, receipts
 from runplz.backends.listing import JobRecord
+from runplz.backends.registry import resolve_detach
 from runplz.backends.status import BackendStatus
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
@@ -1328,7 +1330,8 @@ def _run_colab(
     return last_result
 
 
-def _validate_function(function, cfg) -> tuple[list[str], Optional[str], bool]:
+def resolve_resources(function, cfg) -> tuple[list[str], Optional[str], bool]:
+    """Validate the image and return GPU choices, TPU type and high-memory mode."""
     if function.image.dockerfile is not None:
         raise ValueError(
             f"@app.function({function.name}): the Google Colab backend runs on Google-managed "
@@ -1440,8 +1443,8 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach: Option
     from runplz.config import resolve_backend_config
 
     cfg = resolve_backend_config(app, "colab", function)
-    effective_detach = cfg.detach if detach is None else bool(detach)
-    gpu_choices, tpu_flag, want_high_mem = _validate_function(function, cfg)
+    effective_detach = resolve_detach("colab", detach, cfg.detach)
+    gpu_choices, tpu_flag, want_high_mem = resolve_resources(function, cfg)
     if not cfg.dry_run:
         _ensure_colab_cli()
 

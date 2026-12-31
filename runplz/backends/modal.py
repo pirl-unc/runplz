@@ -36,12 +36,14 @@ __all__ = [
     "APP_PREFIX",
     "CONTAINER_OUT",
     "gpu_for",
+    "validate_disk",
     "memory_mib_for",
 ]
 
 
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -54,6 +56,7 @@ from pathlib import Path
 
 from runplz import monitor
 from runplz.backends.listing import JobRecord
+from runplz.backends.registry import resolve_detach
 from runplz.config import resolve_backend_config
 from runplz.errors import FinalizationError, classify_failure
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
@@ -362,28 +365,9 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     )
     image_src += "\nimage = image.env(_CONTAINER_ENV)"
 
-    # Modal expresses GPU memory by baking a suffix into the gpu string
-    # (e.g. "A100-80GB"). Translate our min_gpu_memory constraint onto the
-    # gpu string when set; leave the gpu string alone if it already carries
-    # a size suffix.
-    modal_gpu = _modal_gpu_string(
-        function.gpu, function.min_gpu_memory, getattr(function, "min_gpus", 1) or 1
-    )
-
-    if function.min_disk is not None:
-        # Issue #20: the previous `print()` let users believe their disk
-        # request was honored. Modal has no per-function disk knob — if
-        # you need durable or large storage, use a Modal Volume mount
-        # from inside your function. Fail loud rather than silently drop.
-        raise ValueError(
-            f"min_disk={function.min_disk!r} is not supported on the Modal backend. "
-            f"Modal manages container storage; there is no per-function disk-size kwarg. "
-            f"Options: (a) remove min_disk for this function on Modal, "
-            f"(b) mount a Modal Volume inside the function for large/durable storage "
-            f"(see the README's 'Large / persistent outputs on Modal' section for a "
-            f"worked example), or (c) run this function on brev/local where min_disk "
-            f"maps to real capacity."
-        )
+    validate_disk(function)
+    modal_gpu = gpu_for(function)
+    detached = resolve_detach("modal", detach, modal_cfg.detach)
 
     from runplz.storage.runtime import (
         build_bootstrap_env,
@@ -396,7 +380,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     secret_names, secret_env = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
     volumes = function_volumes(function)
     modal_volumes_arg, staged_volumes, modal_out_volume_name, out_on_volume = (
-        _prepare_modal_volumes(volumes, fn_name=function.name)
+        _prepare_modal_volumes(volumes, fn_name=function.name, detached=detached)
     )
     outputs = function_outputs(function)
 
@@ -406,6 +390,7 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         args=args,
         kwargs=kwargs,
         out_path="/out",
+        preconditions=getattr(function, "preconditions", None),
         user_env=function.env,
         staged_volumes=staged_volumes,
         outputs=outputs,
@@ -414,22 +399,9 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
         else None,
         storage_schemes=[rv.source.scheme for rv in staged_volumes],
     )
-    detached = modal_cfg.detach if detach is None else detach
-    if not isinstance(detached, bool):
-        raise ValueError("detach must be a bool or None.")
     receipt_path = None
     run_id = None
     if detached:
-        if (
-            not out_on_volume
-            or modal_out_volume_name is None
-            or any(path.startswith("/out/") for path in volumes)
-        ):
-            raise ValueError(
-                "Detached Modal runs require volumes={'/out': 'volume-name'} "
-                "with no nested /out mounts; outputs must persist for later collection."
-            )
-
         from runplz.backends.modal_runs import prepare_run
 
         receipt_path, receipt = prepare_run(
@@ -562,15 +534,12 @@ def _outputs_are_volume_backed(volumes: dict) -> bool:
     return CONTAINER_OUT in volumes
 
 
-def _prepare_modal_volumes(volumes: dict, *, fn_name: str):
-    """Translate legacy bare strings and typed ``VolumeSpec``s for Modal."""
-    if not volumes:
-        return {}, [], None, False
-
+def _prepare_modal_volumes(volumes: dict, *, fn_name: str, detached: bool = False):
+    """Translate legacy bare strings and typed VolumeSpecs for Modal."""
     from runplz.storage.registry import get_profile
     from runplz.storage.volumes import resolve_volumes
 
-    resolved = resolve_volumes("modal", volumes, fn_name=fn_name)
+    resolved = resolve_volumes("modal", volumes, fn_name=fn_name, detached=detached)
     modal_mounts: dict = {}
     staged_or_published = []
     modal_out_volume_name = None
@@ -722,7 +691,16 @@ _MODAL_VRAM_LADDER = (
 def _modal_single_gpu_string(gpu: str, min_gpu_memory, min_gpus: int = 1) -> str:
     """Translate a single Modal GPU spec, applying VRAM suffixes only where Modal supports them."""
     count_match = _MODAL_GPU_COUNT_RE.search(gpu)
-    if count_match:
+    if ":" in gpu:
+        if (
+            not count_match
+            or gpu.count(":") != 1
+            or not count_match.start()
+            or int(count_match[1]) < 1
+        ):
+            raise ValueError(f"Invalid Modal GPU count in {gpu!r}")
+        if int(count_match[1]) < min_gpus:
+            raise ValueError(f"Modal GPU count in {gpu!r} is below min_gpus={min_gpus}")
         base = gpu[: count_match.start()]
         count_suffix = count_match.group(0)
     else:
@@ -790,14 +768,25 @@ def _modal_gpu_string(gpu, min_gpu_memory, min_gpus: int = 1):
     return _modal_single_gpu_string(gpu, min_gpu_memory, min_gpus)
 
 
+def validate_disk(function):
+    """Reject a disk request that Modal cannot apply to a function."""
+    if function.min_disk is not None:
+        raise ValueError(
+            f"min_disk={function.min_disk!r} is not supported on the Modal backend. "
+            "Remove min_disk or mount a Modal Volume for durable storage."
+        )
+
+
 def gpu_for(function):
     """Return the exact GPU spec Modal will receive."""
-    return _modal_gpu_string(function.gpu, function.min_gpu_memory, function.min_gpus or 1)
+    return _modal_gpu_string(
+        function.gpu, function.min_gpu_memory, getattr(function, "min_gpus", 1) or 1
+    )
 
 
 def memory_mib_for(function):
     """Return the integer MiB request sent to Modal, or None for its default."""
-    return int(function.min_memory * 1024) if function.min_memory is not None else None
+    return math.ceil(function.min_memory * 1024) if function.min_memory is not None else None
 
 
 def _modal_default_gpu_for_vram(min_gpu_memory) -> str:

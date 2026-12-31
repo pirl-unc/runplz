@@ -1551,6 +1551,8 @@ staging layout, GCE placement and pool ownership checks in 5.30.1.
 - [x] Run format, lint, focused tests and downstream checks.
 - [ ] Verify the full suite and CI, then merge and verify the release.
   Track results in [PR #506](https://github.com/pirl-unc/runplz/pull/506).
+- [x] Verified the [CI run](https://github.com/pirl-unc/runplz/actions/runs/52987700914),
+  release tag and both [5.30.2 distributions](https://pypi.org/project/runplz/5.30.2/).
 
 A root worker wrote the four JSON files on a Docker volume under umask
 `077`. UID 1001 collected byte-identical copies with both full and
@@ -1563,3 +1565,37 @@ writer now lives with the public receipt helpers in `runplz.metrics`.
 All 278 focused tests and three downstream worker reuse tests passed.
 The patch meets the declared downstream 5.x constraints. An older
 downstream environment still pins the 4.x line.
+
+## #507 · Offline plans approve requests their launchers reject
+
+Owner: Codex. Align backend validation, selection and worker checks across
+the nine drivers. Depend on the registry and existing provider selectors.
+Preserve provider constraints and keep planning offline.
+
+- [x] Reproduce the discrepancies on 5.30.2 and file #507–#511.
+- [x] Extend the resource checks to VM pins. Reproduced undersized
+  fixed instances (#512) and a dropped standalone GCE accelerator (#513).
+- [x] Share catalog facts with estimates, retain custom machine support,
+  and verify both attached and bundled GCE accelerators in the create command.
+- [x] Share resource selection and detach validation (#507, #508).
+  Compare plan errors to direct calls and check mounted output requirements.
+- [x] Round up fractional requests and check explicit pins (#509, #510).
+  Compare the selected shapes and actual arguments at provider boundaries.
+- [x] Carry effective preconditions to the four missing workers (#511).
+  Exercise warnings and failures before import and preserve host checks.
+- [x] Check all driver signatures and document supported features.
+- [ ] Verify local, downstream and CI checks, then the release.
+
+All 745 focused cases passed. On a Docker volume the worker failed an
+undersized shared-memory check before importing an absent script, then
+passed smaller memory and disk checks and generated four collectable files.
+Follow the full suite and release evidence in
+[PR #514](https://github.com/pirl-unc/runplz/pull/514).
+
+### #515 · A private worker directory blocks local and Slurm collection
+
+Codex reproduced rsync exit 23 with a fresh Docker mount, a UID 0 worker
+and umask 077. Prepare the metadata directory in the launcher, including
+private local publication attempts and Slurm batch scripts. The generated
+Slurm setup let UID 1001 retrieve all four files without changing directory
+mode 0700. Verify the combined changes in [PR #514](https://github.com/pirl-unc/runplz/pull/514).

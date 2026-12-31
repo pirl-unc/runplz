@@ -125,6 +125,7 @@ def run(
         args=args,
         kwargs=kwargs,
         out_path="/out",
+        preconditions=getattr(function, "preconditions", None),
         user_env=function.env,
         run_id=run_id,
         outputs=outputs,
@@ -147,6 +148,9 @@ def run(
     # contain previous runs, other jobs and their receipts.
     mount = Path(tempfile.mkdtemp(dir=host_out, prefix=".attempt-")) if outputs else host_out
     if not out_mounted_explicitly:
+        # The launcher must be able to traverse and move worker metadata even
+        # when a root container uses umask 077.
+        (mount / ".runplz").mkdir(exist_ok=True)
         cmd += ["-v", f"{mount}:/out"]
     if scratch_host is not None:
         cmd += ["-v", f"{scratch_host}:/scratch:rw"]

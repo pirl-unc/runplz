@@ -37,6 +37,7 @@ from runplz import monitor
 from runplz.backends import docker
 from runplz.backends.provisioning import RetryPolicy, retry_budget_spent
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
+from runplz.preconditions import PreconditionFailed, evaluate_preconditions
 
 _T = TypeVar("_T")
 
@@ -1041,16 +1042,6 @@ def ssh_capture(target: str, remote_cmd: str, *, ssh_opts: Optional[SshOptions] 
     return r.stdout
 
 
-class PreconditionFailed(RuntimeError):
-    """Remote state failed a declared precondition. Raised before bootstrap
-    so we don't waste paid GPU minutes on a doomed run (issue #56)."""
-
-
-# Below the declared minimum → warn. Below this fraction of the minimum →
-# hard-fail. Matches the rule the issue proposes.
-_PRECONDITION_FAIL_FRACTION = 0.5
-
-
 def check_preconditions(
     target: str, preconditions: dict, *, ssh_opts: Optional[SshOptions] = None
 ) -> None:
@@ -1078,55 +1069,17 @@ def check_preconditions(
     out = ssh_capture(target, probe, ssh_opts=ssh_opts)
     sections = parse_probe_sections(out)
 
-    failures: list[str] = []
-    warnings: list[str] = []
-
-    def _check(key, observed_label, observed_value, threshold):
-        """Compare ``observed_value`` to ``threshold`` and route the result.
-
-        ``observed_value`` and ``threshold`` are both in the user-facing unit
-        the precondition key declares (GB for shm_gb / disk_free_gb /
-        gpu_memory_gb, count for gpu_count). One callsite per key keeps the
-        warn/fail logic uniform and the messages legible.
-        """
-        if observed_value is None:
-            warnings.append(
-                f"could not probe {key} on {target} (no value reported); "
-                f"declared minimum {threshold} not enforced."
-            )
-            return
-        if observed_value < threshold * _PRECONDITION_FAIL_FRACTION:
-            failures.append(
-                f"{key}: {observed_label}={observed_value:g} is below "
-                f"{int(_PRECONDITION_FAIL_FRACTION * 100)}% of the declared "
-                f"minimum ({threshold}). Refusing to bootstrap a doomed run."
-            )
-        elif observed_value < threshold:
-            warnings.append(
-                f"{key}: {observed_label}={observed_value:g} is below the "
-                f"declared minimum ({threshold}). Job will continue but may fail."
-            )
-
-    if "shm_gb" in preconditions:
-        observed = _bytes_to_gb(_first_int(sections.get("SHM_BYTES")))
-        _check("shm_gb", "free_shm_gb", observed, preconditions["shm_gb"])
-    if "disk_free_gb" in preconditions:
-        observed = _bytes_to_gb(_first_int(sections.get("HOME_FREE_BYTES")))
-        _check("disk_free_gb", "free_home_gb", observed, preconditions["disk_free_gb"])
-    if "gpu_count" in preconditions:
-        count = _first_int(sections.get("GPU_COUNT"))
-        observed = float(count) if count is not None else None
-        _check("gpu_count", "gpu_count", observed, preconditions["gpu_count"])
-    if "gpu_memory_gb" in preconditions:
-        mib = _first_int(sections.get("GPU_MIN_VRAM_MIB"))
-        observed = (mib / 1024.0) if mib is not None and mib > 0 else None
-        _check("gpu_memory_gb", "min_gpu_memory_gb", observed, preconditions["gpu_memory_gb"])
-
-    for w in warnings:
-        print(f"+ precondition warning: {w}", flush=True)
-    if failures:
-        joined = "\n  - ".join(failures)
-        raise PreconditionFailed(f"remote preconditions failed on {target}:\n  - {joined}")
+    mib = _first_int(sections.get("GPU_MIN_VRAM_MIB"))
+    evaluate_preconditions(
+        target,
+        preconditions,
+        {
+            "shm_gb": _bytes_to_gb(_first_int(sections.get("SHM_BYTES"))),
+            "disk_free_gb": _bytes_to_gb(_first_int(sections.get("HOME_FREE_BYTES"))),
+            "gpu_count": _first_int(sections.get("GPU_COUNT")),
+            "gpu_memory_gb": mib / 1024.0 if mib is not None and mib > 0 else None,
+        },
+    )
 
 
 def parse_probe_sections(stdout: str) -> dict[str, str]:

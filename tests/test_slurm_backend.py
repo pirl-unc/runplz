@@ -162,6 +162,7 @@ def test_render_sbatch_script_all_runtimes_and_secret_redaction():
         **common,
     )
     assert "docker run --rm --gpus all" in s_doc
+    assert s_doc.index("mkdir -p /work/run-1/out/.runplz") < s_doc.index("docker run")
     assert "-e R2_SECRET_ACCESS_KEY" in s_doc
     assert "-v /proj/ref:/data/ref:ro" in s_doc
 

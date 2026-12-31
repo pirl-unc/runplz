@@ -51,6 +51,7 @@ from typing import Any, Optional, Sequence
 from runplz import monitor, receipts
 from runplz.accelerators import Accelerator, slurm_device
 from runplz.backends.listing import JobRecord
+from runplz.backends.registry import resolve_detach
 from runplz.backends.ssh_common import (
     REMOTE_META_DIRNAME,
     SshOptions,
@@ -462,7 +463,10 @@ def render_sbatch_script(
         if runtime == "host" and "RUNPLZ_SCRATCH" not in run_env:
             lines.append('export RUNPLZ_SCRATCH="$_RUNPLZ_SCRATCH_HOST"')
     lines.append("")
-    lines.append(f"mkdir -p {shlex.quote(out_dir)}")
+    # Create the metadata directory as the batch user before a root Docker
+    # process can create it with a restrictive umask.
+    prepare = f"{out_dir}/.runplz" if runtime == "docker" else out_dir
+    lines.append(f"mkdir -p {shlex.quote(prepare)}")
 
     bootstrap_cmd = "python3 -m runplz._bootstrap"
     if runtime in ("apptainer", "singularity"):
@@ -891,7 +895,7 @@ def run(
     config: SlurmConfig = resolve_backend_config(app, "slurm", function)
     partition, qos = resolve_partition_and_qos(function, config)
     effective_host = host if host is not None else config.host
-    effective_detach = config.detach if detach is None else bool(detach)
+    effective_detach = resolve_detach("slurm", detach, config.detach)
     ssh_opts = _ssh_options(config)
 
     repo_root = app.require_repo_root(context=f"{function.name}.remote(...)")
@@ -942,6 +946,7 @@ def run(
         args=args,
         kwargs=kwargs,
         out_path=container_out,
+        preconditions=getattr(function, "preconditions", None),
         user_env=getattr(function, "env", None) or {},
         run_id=run_id,
         staged_volumes=staged_or_published,

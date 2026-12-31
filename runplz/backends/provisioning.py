@@ -56,6 +56,8 @@ __all__ = [
     "eligible_gpus",
     "gpu_vram_gb",
     "check_pinned_memory",
+    "machine_offering",
+    "validate_pinned_machine",
     "resolve_gpu_in_table",
     "select_machine",
     # Giving the machine back.
@@ -934,6 +936,53 @@ def gpu_candidates(gpu) -> list[str]:
         return out
     cleaned = str(gpu).strip()
     return [cleaned] if cleaned else []
+
+
+def machine_offering(backend: str, machine: str) -> tuple[MachineOffering | None, str | None]:
+    """Look up a VM and its bundled GPU label for selection and estimation."""
+    if backend == "gcp":
+        cpu, pinned, gpu = GCP_CPU_SHAPES, GCP_PINNED_CPU, GCP_GPUS
+        if re.fullmatch("n1-highmem-(2|4|8|16|32|64|96)", machine):
+            cores = int(machine.rsplit("-", 1)[1])
+            return _offering(machine, cores, 6.5 * cores), None
+    elif backend == "aws":
+        cpu, pinned, gpu = AWS_CPU_SHAPES, AWS_PINNED_CPU, AWS_GPUS
+    else:
+        raise ValueError(f"No VM catalog for {backend!r}")
+    for label, entry in gpu.items():
+        for shape in entry.offerings:
+            if shape.name == machine:
+                if entry.attached:
+                    # Device count on these machines comes from the separate request.
+                    return _offering(machine, shape.vcpus, shape.memory_gb), None
+                return shape, label
+    return pinned.get(machine) or next((s for s in cpu if s.name == machine), None), None
+
+
+def validate_pinned_machine(backend, machine, function, accelerator=None):
+    """Check declared minima on known pins, leaving custom shapes to the provider."""
+    table = GCP_GPUS if backend == "gcp" else AWS_GPUS
+    check_pinned_memory(machine, function, table, accelerator)
+    shape, _ = machine_offering(backend, machine)
+    if shape is None:
+        return
+    for key, capacity in (("min_cpu", shape.vcpus), ("min_memory", shape.memory_gb)):
+        minimum = getattr(function, key, None)
+        if minimum and capacity < minimum:
+            raise CloudCliError(f"Pinned {machine} cannot meet {key}={minimum} (has {capacity})")
+    count = gpu_count(function)
+    if accelerator and machine.startswith("n1-"):
+        for label, entry in table.items():
+            if entry.accelerator == accelerator and (
+                not entry.attached or count not in n1_attachment_counts(machine, label)
+            ):
+                raise CloudCliError(f"Pinned {machine} cannot attach {count} {label} GPU(s)")
+        return
+    requested = (
+        accelerator or getattr(function, "gpu", None) or getattr(function, "min_gpu_memory", None)
+    )
+    if (requested or count > 1) and shape.gpus < count:
+        raise CloudCliError(f"Pinned {machine} cannot meet min_gpus={count} (has {shape.gpus})")
 
 
 def check_pinned_memory(machine, function, table, accelerator=None):

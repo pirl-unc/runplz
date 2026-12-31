@@ -61,6 +61,7 @@ from runplz.backends.provisioning import (
     select_machine,
     split_instance_name,
 )
+from runplz.backends.registry import resolve_detach
 from runplz.backends.ssh_common import (
     REMOTE_META_DIRNAME,
     SshOptions,
@@ -95,6 +96,7 @@ __all__ = [
     "uses_iap",
     "placements",
     "placement_policy",
+    "boot_disk_gb",
     "gpu_excluded",
     "placement_gpu",
     "worker_deadline",
@@ -836,7 +838,7 @@ def _run(
 ):
     placement = placement or function
     cfg = resolve_backend_config(app, "gcp", function)
-    detached = cfg.detach if detach is None else bool(detach)
+    detached = resolve_detach("gcp", detach, cfg.detach)
     if detached and cfg.native_environment:
         raise ProvisioningError("Offline native workers require attached execution")
     limit, action = worker_deadline(cfg, detached, worker_lifetime_seconds)
@@ -1674,18 +1676,38 @@ def resolve_shapes(cfg, function) -> list[tuple]:
     return shapes
 
 
+def _pinned_gpu_label(accelerator, function):
+    """Select the host family from a standalone provider accelerator pin."""
+    for label, entry in GCP_GPUS.items():
+        if entry.accelerator != accelerator:
+            continue
+        minimum = getattr(function, "min_gpu_memory", None)
+        if minimum and entry.vram_gb < minimum:
+            raise CloudCliError(f"Pinned {label} cannot meet min_gpu_memory={minimum}")
+        if getattr(function, "gpu", None) and label not in resolve_gpu_labels(function, GCP_GPUS):
+            raise CloudCliError(
+                f"Pinned accelerator {accelerator!r} conflicts with gpu={function.gpu!r}"
+            )
+        return label
+    raise CloudCliError(
+        f"Unknown GCE accelerator {accelerator!r}. Supply machine_type for a custom placement."
+    )
+
+
 def resolve_shape(cfg, function) -> tuple:
     """Return (machine_type, accelerator_flag_value or None).
 
     An explicit `machine_type` wins outright — that's the escape hatch for
     shapes runplz has no table entry for.
     """
-    from runplz.backends.provisioning import check_pinned_memory
+    from runplz.backends.provisioning import validate_pinned_machine
 
-    label = resolve_gpu_label(function, GCP_GPUS)
-    if cfg.machine_type or cfg.accelerator:
-        check_pinned_memory(cfg.machine_type, function, GCP_GPUS, cfg.accelerator)
     count = gpu_count(function)
+    label = (
+        _pinned_gpu_label(cfg.accelerator, function)
+        if cfg.accelerator and not cfg.machine_type
+        else resolve_gpu_label(function, GCP_GPUS)
+    )
 
     if cfg.machine_type:
         accelerator = cfg.accelerator
@@ -1700,9 +1722,11 @@ def resolve_shape(cfg, function) -> tuple:
                     f"{cfg.machine_type} already includes its GPUs",
                     flush=True,
                 )
+            validate_pinned_machine("gcp", cfg.machine_type, function)
             return (cfg.machine_type, None)
         if accelerator is None and label:
             accelerator = GCP_GPUS[label].accelerator
+        validate_pinned_machine("gcp", cfg.machine_type, function, accelerator)
         return (cfg.machine_type, accelerator_value(accelerator, count))
 
     if label is None:
@@ -1750,6 +1774,12 @@ def local_ssd_count_for(local_nvme_gb: float) -> int:
     )
 
 
+def boot_disk_gb(cfg, function):
+    """Return the whole GB requested for the GCE boot disk, or the image default."""
+    size = cfg.boot_disk_gb or getattr(function, "min_disk", None)
+    return math.ceil(size) if size else None
+
+
 def build_create_command(
     cfg,
     function,
@@ -1791,9 +1821,9 @@ def build_create_command(
         # GPU instances cannot live-migrate; without this GCP rejects the
         # create outright.
         cmd.append("--maintenance-policy=TERMINATE")
-    disk_gb = cfg.boot_disk_gb or getattr(function, "min_disk", None)
+    disk_gb = boot_disk_gb(cfg, function)
     if disk_gb:
-        cmd.append(f"--boot-disk-size={int(disk_gb)}GB")
+        cmd.append(f"--boot-disk-size={disk_gb}GB")
     if policy["boot_type"] != "default":
         cmd.append("--boot-disk-type=" + policy["boot_type"])
     nvme_gb = policy["local_ssd_gb"]

@@ -57,6 +57,7 @@ from typing import Any, Optional
 
 from runplz import monitor
 from runplz.backends.listing import JobRecord
+from runplz.backends.registry import resolve_detach
 from runplz.excludes import DEFAULT_TRANSFER_EXCLUDES
 
 WORKER_PREFIX = "runplz-"
@@ -396,17 +397,16 @@ def select_instance_type(function: Any, config: Any) -> str:
             f"Cloudflare Containers' per-instance maximum of {_MAX_DISK_GB:g} GB disk."
         )
 
-    if config.instance_type is not None:
-        return config.instance_type
-
     req_cpu = function.min_cpu
     req_mem = function.min_memory
     disk_candidates = [d for d in (function.min_disk, nvme_gb) if d is not None]
     req_disk = max(disk_candidates) if disk_candidates else None
-    if req_cpu is None and req_mem is None and req_disk is None:
+    if config.instance_type is None and req_cpu is None and req_mem is None and req_disk is None:
         return _DEFAULT_INSTANCE_TYPE
 
     for name, vcpu, mem_gib, disk_gb in INSTANCE_TYPES:
+        if config.instance_type is not None and config.instance_type != name:
+            continue
         if req_cpu is not None and vcpu < req_cpu:
             continue
         if req_mem is not None and mem_gib < req_mem:
@@ -415,6 +415,11 @@ def select_instance_type(function: Any, config: Any) -> str:
             continue
         return name
 
+    if config.instance_type is not None:
+        raise ValueError(
+            f"Cloudflare instance_type={config.instance_type!r} cannot satisfy "
+            f"min_cpu={req_cpu}, min_memory={req_mem}, disk={req_disk} GB."
+        )
     raise ValueError(
         f"@app.function({function.name}): no Cloudflare Container instance satisfies "
         f"min_cpu={req_cpu}, min_memory={req_mem}, min_disk={req_disk}."
@@ -1045,16 +1050,13 @@ def _best_effort_post(worker: _DeployedWorker, path: str) -> None:
 
 
 def _prepare_cloudflare_volumes(
-    volumes: dict, *, fn_name: str, config: Any, account_id: Optional[str]
+    volumes: dict, *, fn_name: str, config: Any, account_id: Optional[str], detached: bool = False
 ):
     """Resolve ``function.volumes`` into R2 bindings, FUSE mounts, and staged volumes."""
-    if not volumes:
-        return (), [], [], None, None
-
     from runplz.storage.registry import get_profile
     from runplz.storage.volumes import resolve_volumes
 
-    resolved = resolve_volumes("cloudflare", volumes, fn_name=fn_name)
+    resolved = resolve_volumes("cloudflare", volumes, fn_name=fn_name, detached=detached)
     r2_out_bucket: Optional[str] = None
     r2_out_profile: Optional[str] = None
     r2_buckets: list[str] = []
@@ -1114,9 +1116,7 @@ def run(
     config = resolve_backend_config(app, "cloudflare", function)
     instance_type = select_instance_type(function, config)
 
-    detached = config.detach if detach is None else detach
-    if not isinstance(detached, bool):
-        raise ValueError("detach must be a bool or None.")
+    detached = resolve_detach("cloudflare", detach, config.detach)
 
     script_rel = Path(function.module_file).resolve().relative_to(repo)
     script_in_container = str(Path("/workspace") / script_rel)
@@ -1128,16 +1128,13 @@ def run(
     raw_volumes = dict(getattr(function, "volumes", {}) or {})
     r2_buckets, fuse_mounts, staged_volumes, r2_out_bucket, r2_out_profile = (
         _prepare_cloudflare_volumes(
-            raw_volumes, fn_name=function.name, config=config, account_id=account_id
+            raw_volumes,
+            fn_name=function.name,
+            config=config,
+            account_id=account_id,
+            detached=detached,
         )
     )
-    if detached:
-        if r2_out_bucket is None or any(path.startswith("/out/") for path in raw_volumes):
-            raise ValueError(
-                "Detached Cloudflare runs require an R2 bucket mounted at '/out' "
-                "(e.g. volumes={'/out': 'my-r2-bucket'} or storage.volume('r2://my-r2-bucket', "
-                "access='rw')) with no nested /out mounts."
-            )
 
     from runplz.storage.runtime import (
         build_bootstrap_env,
@@ -1157,6 +1154,7 @@ def run(
         args=args,
         kwargs=kwargs,
         out_path=CONTAINER_OUT,
+        preconditions=getattr(function, "preconditions", None),
         user_env=function.env,
         staged_volumes=staged_volumes,
         outputs=outputs,
