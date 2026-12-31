@@ -6,10 +6,10 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
-### GCP worker DNS fallback can stall or report a failed installation as successful
+### #519 — GCP worker DNS fallback can stall or report a failed installation as successful
 
-- Codex owns this follow-up. GitHub issue creation failed during a DNS
-  outage. File this report and link it from the PR when GitHub is reachable.
+- Codex owns this follow-up (filed as
+  [#519](https://github.com/pirl-unc/runplz/issues/519)).
 - Reproduced with the existing shell and UDP test. Looking up
   unreachable.invalid exceeded the ten-second test timeout before the
   fallback could respond. The getent and getaddrinfo checks lack deadlines.

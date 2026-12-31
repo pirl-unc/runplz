@@ -319,4 +319,5 @@ A UDP probe timeout does not bound getaddrinfo. During a DNS outage the
 default lookup outlasted the fallback test's entire deadline. Bound the
 default lookup before trying alternate resolvers, and report installation
 only after the replacement succeeds. Exercise both the [real shell and
-a stalled resolver](../tests/test_gcp_placement.py) with temporary files.
+a stalled resolver](../tests/test_gcp_placement.py) with temporary files
+([#519](https://github.com/pirl-unc/runplz/issues/519)).
