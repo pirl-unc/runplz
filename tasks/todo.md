@@ -1535,3 +1535,24 @@ reported 5.29.2 when the branch was pushed. The [PR checks](https://github.com/p
 cover Python 3.10 through 3.12, two Modal SDK ranges and Docker SSH.
 Require a green full run and CI before merge, then verify the
 [5.30.0 release](https://pypi.org/project/runplz/5.30.0/) against its built files.
+
+## #503 and #504 · GPU Docker setup and host collection
+
+Codex owns the 5.30.2 patch. The goal is to run GPU shards and collect
+their results across the Docker user boundary. This depends on the SSH
+staging layout, GCE placement and pool ownership checks in 5.30.1.
+
+- [x] Reproduce private metrics, publication and RPC result files (#505).
+- [x] Test atomic host-readable worker output and private launcher records.
+- [x] Exercise installation with CPU, bare NVIDIA and ready Docker hosts.
+  Cover regional Ubuntu mirror failures and empty GCE pool disks (#501).
+- [x] Verify fallback for unsupported zonal hardware (#502), with no
+  replay for uncertain creates. Check automatic and pinned GPU images.
+- [ ] Run format, lint, offline tests and downstream checks. Link the
+  PR, wait for CI and verify the release.
+
+A root worker wrote the four JSON files on a Docker volume under umask
+`077`. UID 1001 collected byte-identical copies with both full and
+metadata-only rsync. Bash tests use stub tools for host setup. The
+read-only GCE image catalog reported both selected image families ready.
+No paid worker was launched.

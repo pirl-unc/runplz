@@ -3125,7 +3125,7 @@ def test_run_native_install_snippet_handles_standalone_and_package_repos(
                 has_nvidia=False,
             )
 
-    snippet_start = recorded["setup"].index('if [ -f "')
+    snippet_start = recorded["setup"].index('if [ -f "$HOME/runplz-repo/pyproject.toml"')
     snippet = "set -euo pipefail; " + recorded["setup"][snippet_start:]
 
     fake_home = tmp_path / "home"

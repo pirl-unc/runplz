@@ -136,8 +136,11 @@ cleanup by name. Check `brev ls` for billable resources before retrying.
 GCE also enforces a provider deadline starting at VM startup. A shorter
 bound set at bind time wins. The deadline can interrupt all active calls on
 that VM, even if the launcher is gone. By default, failure or cancellation
-requests a stop to keep the boot disk recoverable. The default GCE deadline
-action is also STOP. Stopped VMs can incur disk charges and lose local SSD
+requests a stop to keep the boot disk recoverable. With `on_finish="delete"`,
+a GCE Docker worker that fails setup before its first launch attempt is
+deleted. After any slot attempts a launch, the pool preserves the disk on
+failure, even if the launch reply was lost. The default GCE deadline action
+is still STOP. Stopped VMs can incur disk charges and lose local SSD
 contents. Recover required files before deleting the stopped instance.
 
 ### Retire a prewarmed worker after one call

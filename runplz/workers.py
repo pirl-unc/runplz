@@ -189,6 +189,7 @@ class _Worker:
         self.build_lock = threading.Lock()
         self.built_images: set[str] = set()
         self.initialized = False
+        self.launch_attempted = False
         self.scratch = None
         self.receipts = []
         self.cache_dir = None

@@ -58,6 +58,52 @@ def test_bootstrap_loads_and_runs_user_function(tmp_path, capsys):
     assert "[runplz] result: 42" in capsys.readouterr().out
 
 
+def test_host_can_collect_worker_files_before_and_after_replacement(tmp_path, monkeypatch):
+    from runplz import metrics, storage
+
+    out = tmp_path / "out"
+    meta = out / ".runplz"
+    meta.mkdir(parents=True)
+    metrics.atomic_write_json(meta / "run.json", {"run_id": "private"})
+    metrics.atomic_write_json(tmp_path / "result.json", {})
+    user_file = out / "private"
+    user_file.touch(mode=0o600)
+    dest = storage.output(str(tmp_path / "published"))
+    env = dict(
+        _env_for(_user_job(tmp_path), "echo", args=[42]),
+        RUNPLZ_OUT=str(out),
+        RUNPLZ_VOLUMES="[]",
+        RUNPLZ_INPUT_CACHE=str(tmp_path / "cache"),
+        RUNPLZ_OUTPUTS=json.dumps([dest.to_dict()]),
+    )
+    expected = {"metrics.json", "publication.json", "result.json", "cache.json"}
+    for name in expected:
+        # A same-user run should not share the user's return value.
+        assert metrics.atomic_write_json(meta / name, {}).stat().st_mode & 0o777 == 0o600
+    replaced = set()
+    replace = os.replace
+
+    def observe(src, target):
+        if Path(target).parent == meta:
+            assert Path(src).stat().st_mode & 0o777 == 0o644
+            replaced.add(Path(target).name)
+        return replace(src, target)
+
+    monkeypatch.setattr(os, "replace", observe)
+    # Simulate a bind mount owned by a different UID from the worker.
+    monkeypatch.setattr(os, "geteuid", lambda: out.stat().st_uid + 1)
+    with mock.patch.dict(os.environ, env):
+        _bootstrap.main()
+    assert replaced == expected
+    for name in expected:
+        assert (meta / name).stat().st_mode & 0o777 == 0o644
+    for path in (meta / "run.json", tmp_path / "result.json", user_file):
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert read_rpc_result(out) == (True, 42)
+    assert storage.read_publication_receipt(meta / "publication.json").delivery_ok
+    assert metrics.read_run_metrics(out)["exit_code"] == 0
+
+
 def test_bootstrap_runs_function_registered_only_in_driver(tmp_path):
     """The worker imports a plain module without the driver's App (#485)."""
     script = tmp_path / "workers.py"

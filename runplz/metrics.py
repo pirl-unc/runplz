@@ -31,15 +31,15 @@ __all__ = [
 ]
 
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
+
+from runplz._metadata import write_metadata
 
 METRICS_RELPATH = ".runplz/metrics.json"
 RECEIPT_RELPATH = ".runplz/run.json"
@@ -252,28 +252,8 @@ def merge_metrics(*layers: Optional[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically replace one local JSON receipt via a private sibling file."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=str(dest.parent),
-            prefix=f".{dest.name}.",
-            delete=False,
-            encoding="utf-8",
-        ) as tf:
-            tmp_path = tf.name
-            tf.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        os.replace(tmp_path, dest)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    return dest
+    """Atomically replace a JSON receipt. Launcher records remain private."""
+    return write_metadata(dest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def write_run_metrics(out_dir: Union[str, Path], metrics: Mapping[str, Any]) -> Path:

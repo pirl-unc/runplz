@@ -502,7 +502,7 @@ def test_metrics_and_sacct_defensive_edge_cases(tmp_path):
 
     # Atomic write error cleans up temp file
     with (
-        mock.patch("runplz.metrics.os.replace", side_effect=OSError("disk full")),
+        mock.patch("runplz._metadata.os.replace", side_effect=OSError("disk full")),
         pytest.raises(OSError, match="disk full"),
     ):
         write_run_metrics(partial_dir, {"elapsed_seconds": 1.0})
