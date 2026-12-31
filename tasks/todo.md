@@ -6,6 +6,22 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### GCP worker DNS fallback can stall or report a failed installation as successful
+
+- Codex owns this follow-up. GitHub issue creation failed during a DNS
+  outage. File this report and link it from the PR when GitHub is reachable.
+- Reproduced with the existing shell and UDP test. Looking up
+  unreachable.invalid exceeded the ten-second test timeout before the
+  fallback could respond. The getent and getaddrinfo checks lack deadlines.
+  The final shell command also reported success unconditionally after
+  removing the old resolver file and attempting to write a replacement.
+- Bound default resolution and atomically replace a temporary resolver
+  configuration. Test a stalled resolver, a healthy host, an unreachable
+  fallback, the Python-free path and a failed replacement without touching
+  the system resolver. All 48 GCP placement and archive tests passed,
+  including the stalled lookup and a read-only destination. Next, verify
+  the full suite and the revised release artifacts.
+
 ### #476 — Shared Google Cloud Storage experiment archives
 
 - Codex owns the archive API and opt-in App hook. Keep naming, publication,
@@ -15,10 +31,10 @@ reviews belong on their PRs; durable operational rules live in
 - Check UTC names, exclusions, failed transfers, object and byte mismatches,
   curated entries and shared assets offline. Verify successful attached runs
   publish exactly once and failed or detached runs never upload.
-- Verified 314 archive, CLI and public API cases, a local gcloud rsync
-  dry run, two-way compatibility with the v0.7.8 catalog reader and three
-  downstream scheduling cases. Next, verify the full suite and release
-  through the PR for [#476](https://github.com/pirl-unc/runplz/issues/476).
+- Verified 314 archive, CLI and public API cases, an end-to-end upload
+  and repeat reindex with gcloud and a loopback bucket, two-way compatibility
+  with the v0.7.8 catalog reader and three downstream scheduling cases.
+  Next, verify the full suite and release through the PR for [#476](https://github.com/pirl-unc/runplz/issues/476).
 
 ### #485 — Invoke plain callables registered dynamically with App.function
 

@@ -312,3 +312,11 @@ Python regex test passed while a local gcloud storage rsync dry run still
 included .git, .runplz and cache files. Use relative path matching without
 a leading caret, guard the command argument in the [archive tests](../tests/test_experiments.py)
 and dry-run exclusion changes between two temporary local directories.
+
+### 2026-12-31 · GCP · stalled resolver prevents DNS fallback
+
+A UDP probe timeout does not bound getaddrinfo. During a DNS outage the
+default lookup outlasted the fallback test's entire deadline. Bound the
+default lookup before trying alternate resolvers, and report installation
+only after the replacement succeeds. Exercise both the [real shell and
+a stalled resolver](../tests/test_gcp_placement.py) with temporary files.
