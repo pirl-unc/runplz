@@ -6,6 +6,43 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
+### #519 — GCP worker DNS fallback can stall or report a failed installation as successful
+
+- Codex owns this follow-up (filed as
+  [#519](https://github.com/pirl-unc/runplz/issues/519)).
+- Reproduced with the existing shell and UDP test. Looking up
+  unreachable.invalid exceeded the ten-second test timeout before the
+  fallback could respond. The getent and getaddrinfo checks lack deadlines.
+  The final shell command also reported success unconditionally after
+  removing the old resolver file and attempting to write a replacement.
+- Bound default resolution and atomically replace a temporary resolver
+  configuration. Test a stalled resolver, a healthy host, an unreachable
+  fallback, the Python-free path and a failed replacement without touching
+  the system resolver. All 48 GCP placement and archive tests passed,
+  including the stalled lookup and a read-only destination.
+- The SSH handoff integration test also attempted to install fallback
+  nameservers when public DNS failed. The missing sudo error was previously
+  hidden. Verify the requested host and exercise the SSH probe on localhost
+  with no fallback addresses. The test must never change host DNS.
+- The handoff test passed separately and in the full suite. All 3,273
+  offline tests passed, six live smoke tests skipped, 95.92% coverage.
+
+### #476 — Shared Google Cloud Storage experiment archives
+
+- Codex owns the archive API and opt-in App hook. Keep naming, publication,
+  verification and indexing independent of the backend and the calling tool.
+- Use the existing gcloud CLI and an optional YAML dependency. Read prior
+  metadata, protect existing objects and regenerate the three root documents.
+- Check UTC names, exclusions, failed transfers, object and byte mismatches,
+  curated entries and shared assets offline. Verify successful attached runs
+  publish exactly once and failed or detached runs never upload.
+- Verified 314 archive, CLI and public API cases, an end-to-end upload
+  and repeat reindex with gcloud and a loopback bucket, two-way compatibility
+  with the v0.7.8 catalog reader and three downstream scheduling cases.
+  Format, lint, the full suite and local package checks passed.
+  Push the branch and link CI and release evidence to
+  [#476](https://github.com/pirl-unc/runplz/issues/476) when DNS recovers.
+
 ### #485 — Invoke plain callables registered dynamically with App.function
 
 - Codex owns the bootstrap fix. Allow a driver to register a module-level

@@ -304,3 +304,20 @@ shell with a failing logout hook, including the detached startup check.
 See the [Bash regressions](../tests/test_docker_setup.py) for
 [#516](https://github.com/pirl-unc/runplz/issues/516) and
 [#517](https://github.com/pirl-unc/runplz/issues/517).
+
+### 2026-12-31 · GCS · rsync silently includes excluded directories
+
+A leading caret in a gcloud list flag starts its delimiter syntax. A
+Python regex test passed while a local gcloud storage rsync dry run still
+included .git, .runplz and cache files. Use relative path matching without
+a leading caret, guard the command argument in the [archive tests](../tests/test_experiments.py)
+and dry-run exclusion changes between two temporary local directories.
+
+### 2026-12-31 · GCP · stalled resolver prevents DNS fallback
+
+A UDP probe timeout does not bound getaddrinfo. During a DNS outage the
+default lookup outlasted the fallback test's entire deadline. Bound the
+default lookup before trying alternate resolvers, and report installation
+only after the replacement succeeds. Exercise both the [real shell and
+a stalled resolver](../tests/test_gcp_placement.py) with temporary files
+([#519](https://github.com/pirl-unc/runplz/issues/519)).

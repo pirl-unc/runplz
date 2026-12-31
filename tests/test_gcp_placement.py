@@ -498,3 +498,57 @@ def test_ensure_worker_dns_subprocess_error(monkeypatch):
     )
     with pytest.raises(gcp.ProvisioningError, match="Cannot verify DNS"):
         gcp.ensure_worker_dns("worker", None, timeout_s=5)
+
+
+def test_stalled_dns_falls_back_and_failed_install_keeps_original(tmp_path):
+    """A broken default resolver cannot block the fallback or hide a write error."""
+    import os
+    import subprocess
+
+    config = tmp_path / "worker resolver.conf"
+    config.write_text("nameserver 192.0.2.1\n")
+    (tmp_path / "sitecustomize.py").write_text(
+        """import os, socket, time
+
+def stalled(*args, **kwargs):
+    time.sleep(30)
+
+class Reply(socket.socket):
+    def sendto(self, data, addr):
+        self.query = data
+        return len(data)
+    def recvfrom(self, n):
+        reply = self.query[:2] + bytes.fromhex('81800001000100000000') + self.query[12:]
+        return reply, ('127.0.0.1', 53)
+
+def fail_install(src, dest):
+    raise PermissionError('read-only resolver')
+
+socket.getaddrinfo = stalled
+socket.socket = Reply
+os.replace = fail_install
+"""
+    )
+    getent = tmp_path / "getent"
+    getent.write_text("#!/bin/sh\necho DNS_OK\nexit 0\n")
+    getent.chmod(0o755)
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), PATH=f"{tmp_path}:{os.environ['PATH']}")
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            gcp.dns_fallback_script(
+                hosts=("unreachable.invalid",),
+                fallback_nameservers=("127.0.0.1",),
+                resolv_conf=str(config),
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    assert result.returncode != 0
+    assert "read-only resolver" in result.stderr
+    assert "DNS_FALLBACK_APPLIED" not in result.stdout
+    assert config.read_text() == "nameserver 192.0.2.1\n"

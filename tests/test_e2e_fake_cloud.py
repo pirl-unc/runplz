@@ -387,6 +387,18 @@ def test_fake_gcp_control_plane_hands_off_to_live_ssh(
         gcp_config=GcpConfig(project="p", zone="z", ssh_ready_wait_seconds=30),
     )
 
+    # The worker here may be the developer's own host. Exercise the real
+    # SSH DNS check without relying on public DNS or installing resolvers.
+    verify_dns = gcp.ensure_worker_dns
+    checked = []
+
+    def check_local_dns(target, opts, *, hosts, fallback_nameservers, timeout_s):
+        checked.append(hosts)
+        return verify_dns(
+            target, opts, hosts=("localhost",), fallback_nameservers=(), timeout_s=timeout_s
+        )
+
+    monkeypatch.setattr(gcp, "ensure_worker_dns", check_local_dns)
     original_lifecycle = gcp.run_on_provisioned_vm
 
     def run_with_harness_options(**kwargs):
@@ -406,6 +418,7 @@ def test_fake_gcp_control_plane_hands_off_to_live_ssh(
     gcp.run(app, fn, [], {})
 
     assert len(handed_off) == 1
+    assert checked == [("storage.googleapis.com",)]
     assert config_path.exists()
     assert fake_cloud.calls_matching(log, "create")
     assert fake_cloud.calls_matching(log, "delete")

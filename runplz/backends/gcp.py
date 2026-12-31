@@ -375,17 +375,25 @@ def dns_fallback_script(
     fallback_str = ",".join(fallback_nameservers)
     hosts_str = ",".join(probe_hosts)
     probe_py = (
-        "import os, socket, struct, sys\n"
+        "import os, socket, struct, sys, threading\n"
         "hosts = sys.argv[1].split(',')\n"
         "ns_list = [n for n in sys.argv[2].split(',') if n]\n"
         "resolv = sys.argv[3]\n"
         "port = int(sys.argv[4])\n"
+        # A socket timeout does not constrain the system resolver. Never let
+        # a stalled NSS lookup consume the SSH deadline before the UDP probes.
         "def resolves(h):\n"
-        "    try:\n"
-        "        socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM)\n"
-        "        return True\n"
-        "    except OSError:\n"
-        "        return False\n"
+        "    ok = threading.Event()\n"
+        "    def lookup():\n"
+        "        try:\n"
+        "            socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM)\n"
+        "        except OSError:\n"
+        "            return\n"
+        "        ok.set()\n"
+        "    thread = threading.Thread(target=lookup, daemon=True)\n"
+        "    thread.start()\n"
+        "    thread.join(2.0)\n"
+        "    return ok.is_set()\n"
         "def udp_probe(ns, host):\n"
         "    parts = host.rstrip('.').split('.')\n"
         "    labels = b''.join(bytes([len(p)]) + p.encode('ascii') for p in parts)\n"
@@ -430,17 +438,31 @@ def dns_fallback_script(
         "print('\\n'.join(lines))\n"
         "print('DNS_CONTENT_END')\n"
     )
+    # Replace a possible systemd-resolved symlink without touching its target.
+    # Keep the original in place if staging or installation fails.
+    install_py = (
+        "import os, sys, tempfile\n"
+        "dest = os.path.abspath(sys.argv[1])\n"
+        "with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as directory:\n"
+        "    path = os.path.join(directory, 'resolv.conf')\n"
+        "    with open(path, 'wb') as out:\n"
+        "        out.write(sys.stdin.buffer.read())\n"
+        "        os.fchmod(out.fileno(), 0o644)\n"
+        "    os.replace(path, dest)\n"
+    )
     sudo_prefix = "sudo " if resolv_conf == "/etc/resolv.conf" else ""
     q_resolv = shlex.quote(resolv_conf)
     q_hosts_loop = " ".join(shlex.quote(h) for h in probe_hosts)
     return (
+        # A minimal image without Python can still prove healthy DNS via
+        # getent. Never run an unbounded getent before Python's fallback.
+        "if ! command -v python3 >/dev/null 2>&1; then "
         "if command -v getent >/dev/null 2>&1; then "
         f"ok=1; for h in {q_hosts_loop}; do "
         'getent ahosts "$h" >/dev/null 2>&1 || { ok=0; break; }; '
         "done; "
         'if [ "$ok" -eq 1 ]; then echo DNS_OK; exit 0; fi; '
         "fi; "
-        "if ! command -v python3 >/dev/null 2>&1; then "
         f"echo DNS_UNREACHABLE={shlex.quote(probe_hosts[0])}; exit 2; "
         "fi; "
         f"out=$(python3 -c {shlex.quote(probe_py)} "
@@ -451,8 +473,9 @@ def dns_fallback_script(
         "applied=$(printf '%s\\n' \"$out\" | sed -n 's/^DNS_WORKING=//p'); "
         "body=$(printf '%s\\n' \"$out\" | sed -n '/^DNS_CONTENT_START$/,/^DNS_CONTENT_END$/p' "
         "| sed '1d;$d'); "
-        f"{sudo_prefix}rm -f {q_resolv}; "
-        f"printf '%s\\n' \"$body\" | {sudo_prefix}tee {q_resolv} >/dev/null; "
+        '[ -n "$applied" ] && [ -n "$body" ] || exit 1; '
+        f"printf '%s\\n' \"$body\" | {sudo_prefix}python3 -c {shlex.quote(install_py)} "
+        f"{q_resolv} || exit 1; "
         "printf 'DNS_FALLBACK_APPLIED=%s\\n' \"$applied\""
     )
 
