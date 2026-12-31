@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, Union
 
 from runplz import telemetry
-from runplz._metadata import write_metadata
+from runplz.metrics import write_metadata
 from runplz.storage.collection import (
     CollectionEntry,
     CollectionFilter,

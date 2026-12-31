@@ -57,7 +57,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from runplz._metadata import write_metadata
+from runplz.metrics import write_metadata
 from runplz.storage.collection import validate_local_files
 from runplz.storage.errors import StorageConfigError, StorageConflictError, StorageNotFoundError
 from runplz.storage.publication import OutputDestination, PublicationReceipt

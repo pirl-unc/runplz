@@ -213,7 +213,7 @@ def main():
         resolved = [ResolvedVolume.from_dict(item) for item in json.loads(raw_volumes)]
         cache = os.environ.get("RUNPLZ_INPUT_CACHE")
         if cache:
-            from runplz._metadata import write_metadata
+            from runplz.metrics import write_metadata
 
             counts = {"hits": 0, "misses": 0}
             publish_targets = stage_into_container_paths(resolved, cache_dir=cache, counts=counts)

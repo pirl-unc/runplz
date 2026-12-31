@@ -1548,11 +1548,18 @@ staging layout, GCE placement and pool ownership checks in 5.30.1.
   Cover regional Ubuntu mirror failures and empty GCE pool disks (#501).
 - [x] Verify fallback for unsupported zonal hardware (#502), with no
   replay for uncertain creates. Check automatic and pinned GPU images.
-- [ ] Run format, lint, offline tests and downstream checks. Link the
-  PR, wait for CI and verify the release.
+- [x] Run format, lint, focused tests and downstream checks.
+- [ ] Verify the full suite and CI, then merge and verify the release.
+  Track results in [PR #506](https://github.com/pirl-unc/runplz/pull/506).
 
 A root worker wrote the four JSON files on a Docker volume under umask
 `077`. UID 1001 collected byte-identical copies with both full and
 metadata-only rsync. Bash tests use stub tools for host setup. The
 read-only GCE image catalog reported both selected image families ready.
 No paid worker was launched.
+
+The first full run identified a private import across modules. The shared
+writer now lives with the public receipt helpers in `runplz.metrics`.
+All 278 focused tests and three downstream worker reuse tests passed.
+The patch meets the declared downstream 5.x constraints. An older
+downstream environment still pins the 4.x line.

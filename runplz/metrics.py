@@ -20,6 +20,7 @@ __all__ = [
     "probe_gpu_peak_vram_mb",
     "normalize_metrics",
     "merge_metrics",
+    "write_metadata",
     "atomic_write_json",
     "write_run_metrics",
     "read_run_metrics",
@@ -31,15 +32,15 @@ __all__ = [
 ]
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
-
-from runplz._metadata import write_metadata
 
 METRICS_RELPATH = ".runplz/metrics.json"
 RECEIPT_RELPATH = ".runplz/run.json"
@@ -249,6 +250,47 @@ def merge_metrics(*layers: Optional[Mapping[str, Any]]) -> dict[str, Any]:
             else:
                 merged[key] = val
     return normalize_metrics(merged)
+
+
+# The launcher owns .runplz on the Docker host. Its SSH user must be able
+# to read these files even if the container replaces them as root.
+_WORKER_FILES = {"metrics.json", "publication.json", "result.json", "cache.json"}
+
+
+def write_metadata(dest: Path, text: str, *, sync: bool = False) -> Path:
+    """Atomically publish metadata, keeping launcher records private.
+
+    Parameters
+    ----------
+    dest : Path
+        Output file. Only worker files in a different user's output
+        directory need read access across the Docker user boundary.
+    text : str
+        Serialized contents to write as UTF-8.
+    sync : bool
+        Flush the completed file to disk before replacing the old version.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=dest.parent, prefix=f".{dest.name}.", delete=False, encoding="utf-8"
+    )
+    try:
+        with tmp:
+            tmp.write(text)
+            tmp.flush()
+            if (
+                dest.parent.name == ".runplz"
+                and dest.name in _WORKER_FILES
+                and hasattr(os, "fchmod")
+                and dest.parent.parent.stat().st_uid != os.geteuid()
+            ):
+                os.fchmod(tmp.fileno(), 0o644)
+            if sync:
+                os.fsync(tmp.fileno())
+        os.replace(tmp.name, dest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return dest
 
 
 def atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> Path:
