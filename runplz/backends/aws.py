@@ -17,12 +17,15 @@ ssh wait until it times out.
 import json
 import math
 import re
+import shlex
 import subprocess
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
+from typing import Optional
 
-from runplz import monitor
+from runplz import monitor, readiness
 from runplz.backends.listing import JobRecord
 from runplz.backends.provisioning import (
     AWS_CPU_SHAPES,
@@ -34,18 +37,28 @@ from runplz.backends.provisioning import (
     CloudCliError,
     ProvisioningError,
     apply_teardown,
+    build_publication_guard_shell,
+    detached_publication_status,
     gpu_candidates,
     gpu_count,
     is_capacity_error,
+    launch_state_path,
+    load_detached_launch,
     make_instance_name,
+    recover_detached_publication,
     resolve_gpu_label,
     resolve_gpu_labels,
     run_cli,
+    save_detached_launch,
     select_machine,
     split_instance_name,
+    validate_detached_durable_outputs,
 )
-from runplz.backends.ssh_common import SshOptions, run_on_provisioned_vm
+from runplz.backends.registry import resolve_detach
+from runplz.backends.ssh_common import SshOptions, run_on_provisioned_vm, ssh_exec
+from runplz.backends.status import BackendStatus
 from runplz.config import resolve_backend_config
+from runplz.storage.runtime import function_outputs
 
 # `run` and `list_jobs` are the driver contract the registry calls; the
 # rest is this driver's own testable surface.
@@ -58,7 +71,16 @@ __all__ = [
     "instance_type_has_gpu",
     "resolve_ami",
     "build_run_instances_command",
+    "build_ec2_self_finish_hook",
+    "validate_detached_outputs",
     "apply_on_finish",
+    "load_launch",
+    "launch_ssh_options",
+    "instance_state",
+    "recover_publication",
+    "publication_status",
+    "status",
+    "kill",
     "DEFAULT_ROOT_DEVICE",
     "list_jobs",
 ]
@@ -152,9 +174,9 @@ def _verify_instance(cfg, instance, name, instance_id, machine):
         raise ProvisioningError("EC2 instance identity or placement could not be confirmed")
 
 
-def run(app, function, args, kwargs, *, outputs_dir: str = "out", pool=None):
+def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None, pool=None):
     if pool is None:
-        return _run(app, function, args, kwargs, outputs_dir, function)
+        return _run(app, function, args, kwargs, outputs_dir, function, detach=detach)
     cfg = resolve_backend_config(app, "aws", function)
 
     def healthy(meta):
@@ -162,8 +184,10 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", pool=None):
         # Never send inputs to an address that no longer belongs to it.
         return _public_ip(cfg, meta["instance_id"]) == meta["ip"]
 
-    with pool.call(function, outputs_dir, healthy) as (worker, lease, placement):
-        return _run(app, function, args, kwargs, outputs_dir, placement, worker, lease)
+    with pool.call(function, outputs_dir, healthy, detach=detach) as (worker, lease, placement):
+        return _run(
+            app, function, args, kwargs, outputs_dir, placement, worker, lease, detach=detach
+        )
 
 
 def _classify_aws_spot_termination(cfg, instance_id):
@@ -268,6 +292,7 @@ def _allocate_aws_worker(
     reused: bool,
     worker,
     release_fn,
+    detached: bool = False,
 ) -> tuple:
     """Provision or reuse an EC2 worker via the shared failover_allocate engine (#522)."""
     from runplz.placement import AttemptOutcome, StockoutLedger, failover_allocate
@@ -345,6 +370,7 @@ def _allocate_aws_worker(
                     ami=ami,
                     # Known only for the AMIs runplz resolves itself.
                     root_device=None if cand_cfg.ami else DEFAULT_ROOT_DEVICE,
+                    detached=detached,
                 ),
                 label=f"aws ec2 run-instances ({name})",
                 timeout=900,
@@ -475,8 +501,14 @@ def _release_aws_worker(
     return apply_on_finish(finish, instance_id, name=name, machine=machine, confirm=confirm)
 
 
-def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease=None):
+def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease=None, detach=None):
     cfg = resolve_backend_config(app, "aws", function)
+    detached = resolve_detach("aws", detach, cfg.detach)
+    if detached and cfg.max_inactivity_seconds is not None:
+        raise ValueError("AWS detach does not support max_inactivity_seconds")
+    assessment = readiness.assess(cfg)
+    if assessment["status"] not in ("not_required", "ready"):
+        raise ProvisioningError(f"EC2 readiness check failed ({assessment['status']})")
     if not (cfg.key_name or "").strip():
         # Raise before anything is created: no billable state exists yet, so
         # this must not go through the teardown path.
@@ -491,6 +523,15 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
             "  - ssh_key_path is optional if the key is already agent-loaded "
             "or named in your ~/.ssh/config."
         )
+    if detached and cfg.on_finish != "leave":
+        durable = validate_detached_outputs(cfg, function)
+        if not durable:
+            print(
+                "+ WARNING: VM-local outputs will be inaccessible after teardown. "
+                "Set outputs= to durable storage or use on_finish='leave' for SSH collection.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     reused = worker is not None and worker.connection is not None
     name = worker.meta["name"] if reused else make_instance_name(app.name, function.name)
@@ -502,13 +543,35 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
     rotation = app.next_placement_rotation() if hasattr(app, "next_placement_rotation") else 0
     candidates = placement_candidates(cfg, placement, policy=policy, rotation_index=rotation)
     instance_type = candidates[0].machine
-    state = worker.meta if reused else {"instance_id": None, "machine": None, "name": name}
+    state = (
+        worker.meta
+        if reused
+        else {
+            "instance_id": None,
+            "machine": None,
+            "name": name,
+            "region": cfg.region,
+            "zone": None,
+            "profile": cfg.placement.scope.profile if cfg.placement else None,
+            "on_finish": cfg.on_finish,
+            "provisioning": "spot" if cfg.spot else "on_demand",
+            "protected_outputs": detached and not cfg.discard_outputs and cfg.on_finish == "delete",
+        }
+    )
 
     print(
-        f"+ aws: name={name} region={cfg.region} instance-type={instance_type} "
-        f"on_finish={cfg.on_finish}",
+        f"+ aws: name={name} region={cfg.region} instance-type={instance_type}"
+        + (" detach=true" if detached else "")
+        + f" on_finish={cfg.on_finish}",
         flush=True,
     )
+
+    submission: dict = {}
+
+    def record_launch(host_out, manifest, opts):
+        _save_launch(host_out, manifest, opts, function_outputs(function))
+        submission.update({key: manifest[key] for key in ("run_id", "backend", "target", "aws")})
+        submission["launch_state"] = "submitted"
 
     def release(preserve=False, *, allow_async=False):
         return _release_aws_worker(
@@ -532,6 +595,7 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
             reused=reused,
             worker=worker,
             release_fn=release,
+            detached=detached,
         )
 
     def teardown():
@@ -544,9 +608,44 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         # anything. state["instance_id"] stays None and the renderers below
         # substitute a placeholder.
         provision()
-        teardown()
+        if detached:
+            print(
+                f"+ [dry-run] detached mode: EC2 instance would handle "
+                f"on_finish={cfg.on_finish!r} for {name} on exit",
+                flush=True,
+            )
+        else:
+            teardown()
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
+
+    baked_check = (
+        cfg.baked_environment.check_command()
+        if cfg.baked_environment is not None and not cfg.use_docker
+        else None
+    )
+
+    def verify_worker(target, opts, timeout_s=60):
+        if baked_check:
+            ssh_exec(
+                target,
+                "command -v rsync >/dev/null && " + baked_check,
+                ssh_opts=opts,
+                timeout_s=timeout_s,
+            )
+
+    def guest_hook():
+        iid = state["instance_id"]
+        assert isinstance(iid, str)
+        return build_ec2_self_finish_hook(
+            cfg,
+            iid,
+            required_outputs=tuple(d.name for d in function_outputs(function) if d.required),
+        )
+
+    manifest_extra: dict = {"detached": detached, "aws": state}
+    if lease:
+        manifest_extra["worker"] = lease
 
     run_on_provisioned_vm(
         app=app,
@@ -555,7 +654,7 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         kwargs=kwargs,
         backend="aws",
         label=name,
-        manifest_extra={"worker": lease} if lease else None,
+        manifest_extra=manifest_extra,
         worker=worker,
         provision=provision,
         teardown=teardown,
@@ -565,12 +664,23 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         max_inactivity_seconds=cfg.max_inactivity_seconds,
         inactivity_action=cfg.inactivity_action,
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
+        verify_worker=verify_worker if baked_check else None,
         classify_termination=(
             (lambda: _classify_aws_spot_termination(cfg, state["instance_id"]))
             if cfg.spot
             else None
         ),
+        detach=detached,
+        post_exit_hook=guest_hook if detached else None,
+        record_launch=record_launch if detached else None,
     )
+    if detached:
+        print(
+            f"+ aws: detached run launched on {state['instance_id']} (region={cfg.region}, "
+            f"on_finish={cfg.on_finish}); follow with `runplz status` / `runplz tail`",
+            flush=True,
+        )
+        return submission
 
 
 def resolve_instance_types(cfg, function) -> list[str]:
@@ -686,7 +796,7 @@ def root_volume_gb(cfg, function):
 
 
 def build_run_instances_command(
-    cfg, function, *, name, instance_type, ami, root_device=None
+    cfg, function, *, name, instance_type, ami, root_device=None, detached: bool = False
 ) -> list:
     """Assemble the `aws ec2 run-instances` argv."""
     cmd = [
@@ -759,6 +869,8 @@ def build_run_instances_command(
             "--instance-market-options",
             '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time"}}',
         ]
+    if detached and cfg.on_finish == "delete" and cfg.discard_outputs:
+        cmd += ["--instance-initiated-shutdown-behavior", "terminate"]
     return cmd
 
 
@@ -929,3 +1041,214 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None, confirm=False)
         ),
     )
     return released
+
+
+def validate_detached_outputs(cfg, function) -> bool:
+    """Require a durable output destination before scheduling automatic EC2 termination."""
+    return validate_detached_durable_outputs(cfg, function, backend_label="AWS")
+
+
+def build_ec2_self_finish_hook(
+    cfg, instance_id: str, *, required_outputs: tuple[str, ...] = ()
+) -> Optional[str]:
+    """Shell snippet run on an EC2 instance after a detached workload exits."""
+    if cfg.on_finish == "leave":
+        return None
+    delete = cfg.on_finish == "delete"
+    action = "terminate-instances" if delete else "stop-instances"
+    iid_q = shlex.quote(instance_id)
+    region_q = shlex.quote(cfg.region)
+    guard = (
+        build_publication_guard_shell(required_outputs)
+        if (delete and not cfg.discard_outputs)
+        else ""
+    )
+    return rf"""
+runplz_finish() {{{guard}
+  for attempt in 1 2 3; do
+    if command -v aws >/dev/null 2>&1 &&
+       timeout 60 aws ec2 {action} --region {region_q} \
+         --instance-ids {iid_q} --output json >/dev/null; then
+      return 0
+    fi
+    echo "runplz: EC2 {action} attempt $attempt failed" >&2
+    sleep "$attempt"
+  done
+  echo "runplz: EC2 {action} failed, attempting shutdown. Check retained volumes." >&2
+  runplz_event self_teardown_failed || true
+  sudo -n shutdown -h now
+}}
+runplz_finish
+"""
+
+
+def _state_path(outputs_dir: Path) -> Path:
+    return launch_state_path("aws", outputs_dir)
+
+
+def _save_launch(out: Path, manifest: dict, opts, outputs) -> None:
+    save_detached_launch("aws", "aws", out, manifest, opts, outputs)
+
+
+def load_launch(outputs_dir: Path) -> dict:
+    """Load and verify local launcher metadata for a detached EC2 run."""
+    return load_detached_launch("aws", "aws", outputs_dir)
+
+
+def launch_ssh_options(outputs_dir: Path) -> SshOptions:
+    state = load_launch(outputs_dir)
+    return SshOptions(identity_file=state.get("identity_file"))
+
+
+def _meta_profile_args(meta: dict) -> list[str]:
+    profile = meta.get("profile")
+    return ["--profile", profile] if profile else []
+
+
+def instance_state(meta: dict) -> str:
+    """Query EC2 state for a verified, runplz-owned detached instance."""
+    iid = meta.get("instance_id")
+    region = meta.get("region")
+    if not iid or not region:
+        return "UNKNOWN"
+    cmd = [
+        "aws",
+        "ec2",
+        "describe-instances",
+        "--region",
+        region,
+        *_meta_profile_args(meta),
+        "--instance-ids",
+        iid,
+        "--output",
+        "json",
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if r.returncode:
+            low = (r.stderr or "").lower()
+            if "invalidinstanceid.notfound" in low:
+                return "DELETED"
+            return "UNKNOWN"
+        payload = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return "UNKNOWN"
+    if not isinstance(payload, dict):
+        return "UNKNOWN"
+    instances = [
+        inst
+        for res in payload.get("Reservations", [])
+        for inst in res.get("Instances", [])
+        if isinstance(inst, dict)
+    ]
+    if not instances:
+        return "DELETED"
+    inst = instances[0]
+    tags = {t.get("Key"): t.get("Value") for t in inst.get("Tags", []) if isinstance(t, dict)}
+    if (
+        inst.get("InstanceId") != iid
+        or tags.get("runplz") != "1"
+        or (meta.get("name") and tags.get("Name") != meta["name"])
+    ):
+        raise RuntimeError("EC2 instance identity changed. Refusing to act on a different VM.")
+    state_name = str((inst.get("State") or {}).get("Name", "")).upper()
+    return state_name or "UNKNOWN"
+
+
+def recover_publication(launch: dict, destination: Optional[str]):
+    """Rebuild a collection receipt from a detached EC2 run's committed output manifest."""
+    return recover_detached_publication(launch, destination, backend="aws")
+
+
+def publication_status(launch: dict) -> tuple[BackendStatus, list]:
+    """Recover a detached EC2 job outcome when durable receipts cover required outputs."""
+    return detached_publication_status(launch, recover_fn=recover_publication)
+
+
+def status(outputs_dir: Path) -> int:
+    """Report live SSH status for a detached EC2 run, falling back to EC2 state after teardown."""
+    launch = load_launch(outputs_dir)
+    meta = launch["aws"]
+    vm_state = instance_state(meta)
+    if vm_state in ("DELETED", "STOPPED", "TERMINATED"):
+        monitor.observe(outputs_dir, "unknown", teardown="released")
+    iid = meta.get("instance_id") or meta.get("name") or "?"
+    if vm_state == "RUNNING":
+        from runplz import runs
+
+        rc = runs.status(
+            outputs_dir=outputs_dir, host_override=launch["target"], run_id_override=None
+        )
+        print(
+            f"instance: {iid} ({vm_state}, region={meta['region']}, on_finish={meta['on_finish']})"
+        )
+        return rc
+    print(
+        f"backend: aws\ninstance: {iid} ({vm_state})\nregion: {meta['region']}\n"
+        f"run_id: {launch['run_id']}\non_finish: {meta['on_finish']}"
+    )
+    result, delivered = publication_status(launch)
+    if result.detail:
+        print(result.detail)
+    if result.state != "unknown":
+        outcome = result.state
+        monitor.observe(
+            outputs_dir,
+            outcome,
+            compute=outcome,
+            delivery="succeeded",
+            published_bytes=sum(f.size for r in delivered for d in r.destinations for f in d.files),
+        )
+    return 0
+
+
+def kill(outputs_dir: Path) -> int:
+    """Terminate or stop a verified, launcher-owned detached EC2 instance."""
+    try:
+        launch = load_launch(outputs_dir)
+        meta = launch["aws"]
+        state = instance_state(meta)
+    except (RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    iid, region, verb = meta["instance_id"], meta["region"], meta["on_finish"]
+    if state in ("DELETED", "TERMINATED"):
+        print(f"aws instance {iid}: already terminated")
+        return 0
+    if state == "UNKNOWN" or verb not in ("leave", "stop", "delete"):
+        print("Cannot verify the EC2 instance or finish policy.", file=sys.stderr)
+        return 2
+    if verb != "delete" and state in ("STOPPING", "STOPPED"):
+        print(f"aws instance {iid}: already stopped")
+        return 0
+    if verb == "leave":
+        from runplz import runs
+
+        return runs.kill(
+            outputs_dir=outputs_dir, host_override=launch["target"], run_id_override=None
+        )
+    action = "terminate-instances" if verb == "delete" else "stop-instances"
+    cmd = [
+        "aws",
+        "ec2",
+        action,
+        "--region",
+        region,
+        *_meta_profile_args(meta),
+        "--instance-ids",
+        iid,
+        "--output",
+        "json",
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()
+        if "invalidinstanceid.notfound" in err.lower():
+            print(f"aws instance {iid}: already terminated")
+            return 0
+        print(err or f"aws ec2 {action} {iid} failed", file=sys.stderr)
+        return int(r.returncode)
+    monitor.observe(outputs_dir, "unknown", teardown="released")
+    past = "stopped" if verb == "stop" else "terminated"
+    print(f"aws instance {iid}: {past} (region={region})")
+    return 0

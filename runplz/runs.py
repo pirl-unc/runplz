@@ -182,12 +182,19 @@ def _recorded_ssh_opts(outputs_dir: Path) -> SshOptions:
     EC2 instance whose IP didn't exist when you wrote your ssh config) would
     fail to authenticate even though the dispatch itself worked.
     """
-    if _manifest_backend(outputs_dir) == "gcp":
+    backend = _manifest_backend(outputs_dir)
+    if backend == "gcp":
         manifest = read_manifest(outputs_dir)
         if manifest.get("detached") or (manifest.get("gcp") or {}).get("iap_tunnel"):
             from runplz.backends import gcp
 
             return gcp.launch_ssh_options(outputs_dir)
+    elif backend == "aws":
+        manifest = read_manifest(outputs_dir)
+        if manifest.get("detached"):
+            from runplz.backends import aws
+
+            return aws.launch_ssh_options(outputs_dir)
     return read_local_ssh_options(outputs_dir)
 
 
@@ -210,8 +217,11 @@ def tail(
         host_override=host_override,
         run_id_override=run_id_override,
     )
-    if not host_override and manifest.get("backend") == "gcp" and manifest.get("detached"):
-        _require_live_gcp(outputs_dir)
+    if not host_override and manifest.get("detached"):
+        if manifest.get("backend") == "gcp":
+            _require_live_gcp(outputs_dir)
+        elif manifest.get("backend") == "aws":
+            _require_live_aws(outputs_dir)
     log_path = remote_shell_path(f"{meta}/last.log")
     flags = "-F" if follow else f"-n {int(lines)}"
     remote_cmd = f'tail {flags} "{log_path}"'
@@ -247,8 +257,8 @@ def status(
             if summary:
                 print(f"metrics: {summary}")
             return 0
-        if backend_name == "gcp" and manifest_local.get("detached"):
-            mod = importlib.import_module("runplz.backends.gcp")
+        if backend_name in ("gcp", "aws") and manifest_local.get("detached"):
+            mod = importlib.import_module(f"runplz.backends.{backend_name}")
             return mod.status(outputs_dir)
         mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "status"):
@@ -467,8 +477,8 @@ def kill(
     if not host_override and not run_id_override and not ssh_overrides:
         manifest_local = read_manifest(outputs_dir)
         backend_name = manifest_local.get("backend")
-        if backend_name == "gcp" and manifest_local.get("detached"):
-            mod = importlib.import_module("runplz.backends.gcp")
+        if backend_name in ("gcp", "aws") and manifest_local.get("detached"):
+            mod = importlib.import_module(f"runplz.backends.{backend_name}")
             return mod.kill(outputs_dir)
         mod = _detached_backend_module(backend_name)
         if mod is not None and hasattr(mod, "kill"):
@@ -925,6 +935,14 @@ def _require_live_gcp(outputs_dir: Path) -> None:
         raise RuntimeError(f"GCP VM is {state}. VM-local files and logs are unavailable.")
 
 
+def _require_live_aws(outputs_dir: Path) -> None:
+    from runplz.backends import aws
+
+    state = aws.instance_state(aws.load_launch(outputs_dir)["aws"])
+    if state != "RUNNING":
+        raise RuntimeError(f"EC2 instance is {state}. VM-local files and logs are unavailable.")
+
+
 def collect(
     outputs_dir: Path,
     *,
@@ -950,7 +968,7 @@ def collect(
 
     receipt = None
     if vm_local and (
-        manifest_backend != "gcp"
+        manifest_backend not in ("gcp", "aws")
         or host_override
         or run_id_override
         or destination
@@ -958,7 +976,7 @@ def collect(
         or not read_manifest(out_dir).get("detached")
     ):
         raise ValueError(
-            "--vm-local requires a detached GCP run without destination or SSH overrides."
+            "--vm-local requires a detached GCP or AWS run without destination or SSH overrides."
         )
     use_receipt = pub_path.is_file()
     if (
@@ -972,21 +990,25 @@ def collect(
             "Earlier receipts are under .runplz/history."
         )
     if (
-        manifest_backend == "gcp"
+        manifest_backend in ("gcp", "aws")
         and not host_override
         and not run_id_override
         and read_manifest(out_dir).get("detached")
     ):
-        from runplz.backends import gcp
-
-        launch = gcp.load_launch(out_dir)
+        cloud_mod = importlib.import_module(f"runplz.backends.{manifest_backend}")
+        launch = cloud_mod.load_launch(out_dir)
         use_receipt = bool(launch["outputs"]) and not vm_local
         if use_receipt:
-            receipt = gcp.recover_publication(launch, destination)
+            receipt = cloud_mod.recover_publication(launch, destination)
         else:
             if destination:
-                raise ValueError("This GCP run has no declared output destinations.")
-            _require_live_gcp(out_dir)
+                raise ValueError(
+                    f"This {manifest_backend.upper()} run has no declared output destinations."
+                )
+            if manifest_backend == "gcp":
+                _require_live_gcp(out_dir)
+            else:
+                _require_live_aws(out_dir)
 
     if destination is not None or (
         use_receipt
@@ -1181,17 +1203,16 @@ class DetachedRun:
                 # Legacy local receipts were emitted only on completion.
                 state = "succeeded"
         elif (
-            backend == "gcp"
+            backend in ("gcp", "aws")
             and manifest.get("detached")
             and not self.host_override
             and not self.run_id_override
             and not self.ssh_overrides
         ):
-            from runplz.backends import gcp
-
-            launch = gcp.load_launch(self.outputs_dir)
-            meta = launch["gcp"]
-            vm_state = gcp.instance_state(meta)
+            cloud_mod = importlib.import_module(f"runplz.backends.{backend}")
+            launch = cloud_mod.load_launch(self.outputs_dir)
+            meta = launch[backend]
+            vm_state = cloud_mod.instance_state(meta)
             if vm_state == "RUNNING":
                 sections, err = _probe_ssh_sections(
                     self.outputs_dir,
@@ -1203,13 +1224,13 @@ class DetachedRun:
                 if state == "unknown":
                     state = "running"
                     detail = detail or err
-            elif vm_state in ("PROVISIONING", "STAGING"):
+            elif vm_state in ("PENDING", "PROVISIONING", "STAGING"):
                 state = "running"
             else:
-                result, _ = gcp.publication_status(launch)
+                result, _ = cloud_mod.publication_status(launch)
                 state, exit_code, detail = result.state, result.exit_code, result.detail
                 if state == "unknown":
-                    if vm_state in ("TERMINATED", "STOPPED", "STOPPING"):
+                    if vm_state in ("TERMINATED", "SHUTTING-DOWN", "STOPPED", "STOPPING"):
                         state = "preempted" if meta.get("provisioning") == "spot" else "stopped"
                     elif vm_state == "DELETED":
                         state = "deleted"

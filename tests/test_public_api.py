@@ -34,6 +34,7 @@ PUBLIC_MODULES = (
         "runplz.metrics",
         "runplz.planning",
         "runplz.placement",
+        "runplz.controller",
         "runplz.preconditions",
         "runplz.prices",
         "runplz.workers",

@@ -56,6 +56,12 @@ from runplz.config import (
     SlurmConfig,
     SshConfig,
 )
+from runplz.controller import (
+    ControllerHandle,
+    ControllerSpec,
+    launch_controller,
+    plan_controller,
+)
 from runplz.discovery import BackendAvailability, detect_backends, resolve_backend
 from runplz.errors import (
     ContainerLaunchError,
@@ -69,6 +75,7 @@ from runplz.errors import (
 from runplz.image import Image, ImageOp
 from runplz.performance import Workload
 from runplz.placement import PlacementCandidate, PlacementPolicy, StockoutLedger
+from runplz.readiness import BakedEnvironment, bake_environment, cleanup_builder
 from runplz.runs import DetachedRun, reattach
 from runplz.teardown import TeardownPool, TeardownRecord, teardown_scope, wait_for_teardowns
 from runplz.version import __version__
@@ -84,6 +91,13 @@ __all__ = [
     "PlacementCandidate",
     "PlacementPolicy",
     "StockoutLedger",
+    "BakedEnvironment",
+    "bake_environment",
+    "cleanup_builder",
+    "ControllerSpec",
+    "ControllerHandle",
+    "launch_controller",
+    "plan_controller",
     "Function",
     "Retries",
     "ShardResult",
