@@ -123,7 +123,12 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
         elif backend == "gcp":
             if detached and cfg.native_environment:
                 raise ValueError("Offline native workers require attached execution")
-            plan["capacity_wait_seconds"] = cfg.capacity_wait_seconds
+            policy = function.app.resolve_placement_policy("gcp", function)
+            plan["capacity_wait_seconds"] = (
+                policy.capacity_wait_seconds
+                if policy is not None and policy.capacity_wait_seconds > 0
+                else cfg.capacity_wait_seconds
+            )
             plan["provisioning"] = cfg.provisioning
             plan["spot_fallback_to_on_demand"] = cfg.spot_fallback_to_on_demand
             for n in eligible:
@@ -135,23 +140,47 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
 
             if detached:
                 gcp.validate_detached_outputs(cfg, function)
+            cands = gcp.placement_candidates(cfg, function, policy=policy)
             plan["placement"] = [
                 {
-                    "machine": m,
-                    "gpu": gcp.placement_gpu(m, a),
-                    "accelerator": a,
-                    "zone": z,
-                    **gcp.placement_policy(cfg, m, a, function_local_nvme_gb(function)),
+                    "machine": cand.machine,
+                    "gpu": gcp.placement_gpu(cand.machine, cand.accelerator),
+                    "accelerator": cand.accelerator,
+                    "zone": cand.zone,
+                    **gcp.placement_policy(
+                        gcp.apply_candidate(cfg, cand) if policy is not None else cfg,
+                        cand.machine,
+                        cand.accelerator,
+                        function_local_nvme_gb(function),
+                    ),
                 }
-                for m, a, z in gcp.placements(cfg, function)
+                for cand in cands
             ]
-            if cfg.machine_type or cfg.accelerator:
+            if (cfg.machine_type or cfg.accelerator) and not (policy and policy.candidates):
                 plan["fallback"] = "pinned machine or accelerator, no model fallback"
         else:
             if cfg.placement:
                 cfg.placement.validate()
-            plan["placement"] = aws.resolve_instance_types(cfg, function)
-            if cfg.instance_type:
+            policy = function.app.resolve_placement_policy("aws", function)
+            aws_cands = aws.placement_candidates(cfg, function, policy=policy)
+            plan["placement"] = [c.machine for c in aws_cands]
+            if policy is not None or cfg.fallback_subnets or cfg.spot_fallback_to_on_demand:
+                plan["placement_candidates"] = [
+                    {
+                        "machine": c.machine,
+                        "region": c.region,
+                        "subnet_id": c.subnet_id,
+                        "provisioning": c.provisioning,
+                    }
+                    for c in aws_cands
+                ]
+                plan["spot_fallback_to_on_demand"] = cfg.spot_fallback_to_on_demand
+                plan["capacity_wait_seconds"] = (
+                    policy.capacity_wait_seconds
+                    if policy is not None and policy.capacity_wait_seconds > 0
+                    else cfg.capacity_wait_seconds
+                )
+            if cfg.instance_type and not (policy and policy.candidates):
                 plan["fallback"] = "pinned instance type, no model fallback"
     elif backend == "brev":
         plan["placement"] = cfg.instance_type or eligible
@@ -161,6 +190,7 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
             else f"up to {cfg.instance_type_fallback_count} types, one per model first."
         )
     elif backend == "slurm":
+        from runplz.backends.slurm import placement_candidates as slurm_candidates
         from runplz.backends.slurm import resolve_gres
 
         if evidence:
@@ -170,9 +200,20 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
                 min_gpu_memory_gb=request.min_memory_gb if request.kind == "gpu" else None,
                 gpu_validation="site-declared typed GRES" if request.kind == "gpu" else None,
             )
-        plan["placement"] = resolve_gres(function, cfg)
-        plan["fallback"] = "one GRES request only, " + (
-            "explicit override" if cfg.gres else "first eligible preference"
+        policy = function.app.resolve_placement_policy("slurm", function)
+        slurm_cands = slurm_candidates(cfg, function, policy=policy)
+        plan["placement"] = slurm_cands[0].accelerator if policy else resolve_gres(function, cfg)
+        if policy is not None:
+            plan["placement_candidates"] = [
+                {"partition": c.zone, "qos": c.qos, "gres": c.accelerator} for c in slurm_cands
+            ]
+        plan["fallback"] = (
+            f"{len(slurm_cands)} ordered Slurm placement candidate(s)"
+            if policy is not None and len(slurm_cands) > 1
+            else (
+                "one GRES request only, "
+                + ("explicit override" if cfg.gres else "first eligible preference")
+            )
         )
     elif backend == "modal":
         from runplz.backends.modal import gpu_for, validate_disk

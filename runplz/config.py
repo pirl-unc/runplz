@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from runplz.inventory import Ec2Placement
+    from runplz.placement import PlacementPolicy
 
 from runplz.accelerators import Device
 from runplz.readiness import NativeEnvironment, Profile, Receipt
@@ -373,6 +374,8 @@ class GcpConfig:
     # (169.254.169.254) fails lookup (e.g. region-scoped VPC Cloud DNS peering).
     # Pass () to disable the worker DNS probe and fallback.
     dns_fallback_nameservers: tuple[str, ...] = ("8.8.8.8", "8.8.4.4")
+    # Optional provider-agnostic placement & stockout failover policy (#522).
+    placement_policy: Optional["PlacementPolicy"] = None
 
     @property
     def provisioning(self):
@@ -485,6 +488,7 @@ class GcpConfig:
         ):
             raise ValueError("GcpConfig.ssh_user must be a non-empty string (or None).")
         _validate_ssh_key_path("GcpConfig", self.ssh_key_path)
+        _validate_placement_policy("GcpConfig", self.placement_policy)
 
 
 @dataclass(frozen=True)
@@ -535,8 +539,15 @@ class AwsConfig:
     iam_instance_profile: Optional[str] = None
     # Root volume size. None → Function.min_disk, else the AMI's default.
     volume_gb: Optional[int] = None
-    # Spot capacity. Cheaper, can be reclaimed mid-run. No retry loop yet.
+    # Spot capacity. Cheaper, can be reclaimed mid-run.
     spot: bool = False
+    # When True (with spot=True), automatically fall back to on-demand capacity
+    # if all Spot placements stock out (#522, parity with GcpConfig).
+    spot_fallback_to_on_demand: bool = False
+    # Additional subnets in the same region tried in order on capacity stockout (#522).
+    fallback_subnets: tuple[str, ...] = ()
+    # Deadline for retrying after a full stockout round (#522, parity with GcpConfig).
+    capacity_wait_seconds: int = 0
     on_finish: str = "delete"
     async_teardown: bool = False
     use_docker: bool = True
@@ -548,6 +559,8 @@ class AwsConfig:
     dry_run: bool = False
     # A read-only subnet resolution pins the launch profile, account and AZ.
     placement: Optional["Ec2Placement"] = None
+    # Optional provider-agnostic placement & stockout failover policy (#522).
+    placement_policy: Optional["PlacementPolicy"] = None
 
     def __post_init__(self):
         if self.placement is not None:
@@ -561,6 +574,25 @@ class AwsConfig:
             ):
                 raise ValueError("AwsConfig conflicts with resolved EC2 placement")
             object.__setattr__(self, "subnet_id", self.placement.subnet_id)
+        if not isinstance(self.spot_fallback_to_on_demand, bool):
+            raise ValueError("AwsConfig.spot_fallback_to_on_demand must be a bool.")
+        if self.spot_fallback_to_on_demand and not self.spot:
+            raise ValueError("AwsConfig.spot_fallback_to_on_demand requires spot=True.")
+        if not isinstance(self.fallback_subnets, (tuple, list)) or not all(
+            isinstance(s, str) and s.strip() for s in self.fallback_subnets
+        ):
+            raise ValueError(
+                "AwsConfig.fallback_subnets must be an ordered sequence of subnet IDs."
+            )
+        object.__setattr__(
+            self, "fallback_subnets", tuple(s.strip() for s in self.fallback_subnets)
+        )
+        if (
+            type(self.capacity_wait_seconds) is not int
+            or not 0 <= self.capacity_wait_seconds <= 86400
+        ):
+            raise ValueError("AwsConfig.capacity_wait_seconds must be an integer from 0 to 86400.")
+        _validate_placement_policy("AwsConfig", self.placement_policy)
         _validate_remote_common("AwsConfig", self, valid_on_finish=_VALID_CLOUD_ON_FINISH)
         _validate_ssh_key_path("AwsConfig", self.ssh_key_path)
         if not (self.region or "").strip():
@@ -825,6 +857,7 @@ class SlurmConfig:
     exclude: tuple[str, ...] = ()
     dry_run: bool = False
     devices: tuple[Device, ...] = ()
+    placement_policy: Optional["PlacementPolicy"] = None
 
     def __post_init__(self):
         if not isinstance(self.devices, tuple):
@@ -902,6 +935,19 @@ class SlurmConfig:
             raise ValueError("SlurmConfig.detach must be a bool.")
         if not isinstance(self.dry_run, bool):
             raise ValueError("SlurmConfig.dry_run must be a bool.")
+        _validate_placement_policy("SlurmConfig", self.placement_policy)
+
+
+def _validate_placement_policy(cls_name: str, policy: Any) -> None:
+    if policy is None:
+        return
+    from runplz.placement import PlacementPolicy
+
+    if not isinstance(policy, PlacementPolicy):
+        raise ValueError(
+            f"{cls_name}.placement_policy must be a PlacementPolicy (or None); "
+            f"got {type(policy).__name__}."
+        )
 
 
 def _validate_ssh_key_path(cls_name: str, path) -> None:

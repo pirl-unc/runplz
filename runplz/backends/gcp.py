@@ -95,6 +95,8 @@ __all__ = [
     "accelerator_value",
     "uses_iap",
     "placements",
+    "placement_candidates",
+    "apply_candidate",
     "placement_policy",
     "boot_disk_gb",
     "gpu_excluded",
@@ -600,6 +602,84 @@ def placement_policy(cfg, machine, accelerator, scratch):
     )
 
 
+def apply_candidate(cfg, candidate):
+    """Apply a PlacementCandidate's zone and purchase model onto a GcpConfig copy."""
+    zone = candidate.zone or cfg.zone
+    if candidate.provisioning == "flex_start":
+        fs = candidate.flex_start or cfg.flex_start
+        if fs is None:
+            raise ValueError(
+                f"GCP candidate {candidate.display()} uses flex_start without FlexStart limits."
+            )
+        return replace(
+            cfg,
+            zone=zone,
+            fallback_zones=(),
+            spot=False,
+            spot_fallback_to_on_demand=False,
+            flex_start=fs,
+        )
+    if candidate.provisioning == "spot":
+        return replace(
+            cfg,
+            zone=zone,
+            fallback_zones=(),
+            spot=True,
+            spot_fallback_to_on_demand=False,
+            flex_start=None,
+        )
+    return replace(
+        cfg,
+        zone=zone,
+        fallback_zones=(),
+        spot=False,
+        spot_fallback_to_on_demand=False,
+        flex_start=None,
+    )
+
+
+def placement_candidates(cfg, function, *, policy=None, rotation_index: int = 0):
+    """Expand GCE placement candidates from ``function`` / ``cfg`` and optional ``policy``."""
+    from runplz.placement import PlacementCandidate
+
+    if policy is not None and policy.candidates:
+        expanded = policy.expand("gcp", [], rotation_index=rotation_index)
+        scratch = function_local_nvme_gb(function)
+        validated = []
+        for cand in expanded:
+            if not cand.machine:
+                raise ValueError(f"GCP PlacementCandidate requires machine: {cand!r}")
+            zone = cand.zone or cfg.zone
+            accel = cand.accelerator
+            if accel and not accel.startswith("type="):
+                accel = accelerator_value(accel, gpu_count(function))
+            normalized = replace(cand, zone=zone, accelerator=accel)
+            cand_cfg = apply_candidate(cfg, normalized)
+            placement_policy(cand_cfg, normalized.machine, normalized.accelerator, scratch)
+            validated.append(normalized)
+        return validated
+
+    defaults = [
+        PlacementCandidate(
+            provider="gcp",
+            machine=machine,
+            accelerator=accel,
+            zone=zone,
+            provisioning=cfg.provisioning,
+            flex_start=cfg.flex_start,
+        )
+        for machine, accel, zone in placements(cfg, function)
+    ]
+    if policy is not None:
+        expanded = policy.expand("gcp", defaults, rotation_index=rotation_index)
+        scratch = function_local_nvme_gb(function)
+        for cand in expanded:
+            cand_cfg = apply_candidate(cfg, cand)
+            placement_policy(cand_cfg, cand.machine, cand.accelerator, scratch)
+        return expanded
+    return defaults
+
+
 def placements(cfg, function):
     shapes = resolve_shapes(cfg, function)
     for machine, accelerator in shapes:
@@ -806,42 +886,6 @@ def _missing_zonal_hardware(reason, machine, accelerator, zone):
     if match[1] == "machine":
         return match[2] == machine
     return bool(accelerator and accelerator.startswith(f"type={match[2]},"))
-
-
-class _CapacityWait:
-    def __init__(self, budget):
-        self.deadline = monotonic() + budget
-        self.backoff = min(4.0, budget / 2)
-        self.count = 0
-        self.waited = 0.0
-        self.unsupported: set[tuple] = set()
-
-    def placements(self, candidates):
-        """Resume this iterator only after an explicit stockout."""
-        first_round = True
-        while candidates:
-            for placement in candidates:
-                if not first_round and monotonic() >= self.deadline:
-                    return
-                self.count += 1
-                yield placement
-            first_round = False
-            candidates = [p for p in candidates if p not in self.unsupported]
-            remaining = self.deadline - monotonic()
-            if not candidates or remaining <= 0:
-                return
-            delay = min(remaining, random.uniform(self.backoff / 2, self.backoff))
-            print(
-                f"+ gcp: stockout after {self.count} attempts, waiting {delay:.1f}s",
-                flush=True,
-            )
-            start = monotonic()
-            try:
-                monitor.wait_for_capacity(delay)
-            finally:
-                self.waited += monotonic() - start
-                monitor.event(capacity_wait_seconds=self.waited)
-            self.backoff = min(30.0, self.backoff * 2)
 
 
 @dataclass
@@ -1074,14 +1118,11 @@ def _release_gcp_worker(
 def _try_gcp_insert_candidate(
     state: _GcpRunState,
     placement,
-    phase_cfg,
-    cand_machine: str,
-    cand_accel: Optional[str],
-    zone: str,
-    wait: _CapacityWait,
+    base_cfg,
+    candidate,
+    attempt_num: int,
+    waited_s: float,
     *,
-    phase_idx: int,
-    total_attempts: int,
     detached: bool,
     reused: bool,
     preserve_at_deadline: bool,
@@ -1089,18 +1130,16 @@ def _try_gcp_insert_candidate(
     worker=None,
     warm_cancel=None,
 ):
-    """Attempt one GCE placement insert.
-
-    Returns ``(status, value)`` where ``status`` is one of:
-    - ``"reused"``: value is existing worker connection tuple
-    - ``"allocated"``: value is the insert operation response
-    - ``"unsupported"``: unsupported machine/accelerator in this zone (skip)
-    - ``"capacity"``: value is the capacity ``CloudCliError``
-    """
+    """Attempt one GCE placement insert and return an :class:`AttemptOutcome`."""
+    from runplz.placement import AttemptOutcome
     from runplz.planning import hardware
-    from runplz.teardown import active_teardown_pool
 
-    cfg = replace(phase_cfg, zone=zone, fallback_zones=())
+    if warm_cancel is not None and warm_cancel.is_set():
+        raise CancelledError()
+    cfg = apply_candidate(base_cfg, candidate)
+    cand_machine = candidate.machine
+    cand_accel = candidate.accelerator
+    zone = cfg.zone
     state.cfg = cfg
     choice = placement_policy(cfg, cand_machine, cand_accel, function_local_nvme_gb(placement))
     state.local_ssd = bool(choice["local_ssd_gb"])
@@ -1113,18 +1152,19 @@ def _try_gcp_insert_candidate(
         accelerator=cand_accel,
         local_ssd=state.local_ssd,
         provisioning=cfg.provisioning,
+        request_valid_for_seconds=(
+            cfg.flex_start.request_valid_for_seconds if cfg.flex_start else None
+        ),
     )
-    if phase_idx > 0:
-        wait.count += 1
     monitor.event(
         "provisioning",
         allocated_at=None,
         released_at=None,
         teardown="unknown",
-        capacity_attempts=0 if reused else wait.count,
+        capacity_attempts=0 if reused else attempt_num,
         provisioning=cfg.provisioning,
         request_valid_for_seconds=state.meta["request_valid_for_seconds"],
-        capacity_wait_seconds=wait.waited,
+        capacity_wait_seconds=waited_s,
         zone=zone,
         region=zone.rsplit("-", 1)[0],
         machine=cand_machine,
@@ -1150,102 +1190,85 @@ def _try_gcp_insert_candidate(
             allocation="reused",
             no_worker_created=0,
         )
-        return "reused", worker.connection
+        return AttemptOutcome("allocated", value=("reused", worker.connection))
 
-    quota_drained = False
-    while True:
-        command = build_create_command(
-            cfg,
-            placement,
-            name=state.name,
-            machine_type=cand_machine,
-            accelerator=cand_accel,
-            detached=detached,
-            launch_id=state.launch_id,
-            preserve_at_deadline=preserve_at_deadline,
-            worker_lifetime_seconds=worker_lifetime_seconds,
+    command = build_create_command(
+        cfg,
+        placement,
+        name=state.name,
+        machine_type=cand_machine,
+        accelerator=cand_accel,
+        detached=detached,
+        launch_id=state.launch_id,
+        preserve_at_deadline=preserve_at_deadline,
+        worker_lifetime_seconds=worker_lifetime_seconds,
+    )
+    # Only rejection or confirmed deletion gets us to another
+    # insert. Keep the dict shared with the receipt, but scope
+    # every identity pin to this insert, including replacements.
+    state.meta.pop("instance_id", None)
+    state.meta.pop("launch_id", None)
+    start = monotonic()
+    if not cfg.dry_run:
+        state.creation = "unverified"
+    failure = None
+    operation = None
+    try:
+        operation = run_cli(
+            command,
+            label=f"gcloud compute instances create {state.name}",
+            timeout=max(
+                900,
+                (cfg.flex_start.request_valid_for_seconds if cfg.flex_start else 0) + 300,
+            ),
+            dry_run=cfg.dry_run,
+            parse_json=True,
+            # A lost response must not be followed by a second allocation.
+            policy=RetryPolicy(),
         )
-        # Only rejection or confirmed deletion gets us to another
-        # insert. Keep the dict shared with the receipt, but scope
-        # every identity pin to this insert, including replacements.
-        state.meta.pop("instance_id", None)
-        state.meta.pop("launch_id", None)
-        start = monotonic()
-        if not cfg.dry_run:
-            state.creation = "unverified"
-        failure = None
-        operation = None
-        try:
-            operation = run_cli(
-                command,
-                label=f"gcloud compute instances create {state.name}",
-                timeout=max(
-                    900,
-                    (cfg.flex_start.request_valid_for_seconds if cfg.flex_start else 0) + 300,
-                ),
-                dry_run=cfg.dry_run,
-                parse_json=True,
-                # A lost response must not be followed by a second allocation.
-                policy=RetryPolicy(),
-            )
-        except CloudCliError as exc:
-            reason = str(exc).lower().split("  stderr: ", 1)[-1]
-            if "returned output that is not json" in reason:
-                # A malformed response may describe an accepted request.
-                monitor.event(allocation="uncertain", reason="transport")
-            elif _missing_zonal_hardware(reason, cand_machine, cand_accel, zone):
-                state.creation = "none"
-                monitor.event(allocation="rejected", reason="validation", no_worker_created=1)
-                wait.unsupported.add((cand_machine, cand_accel, zone))
-                if len(wait.unsupported) == total_attempts:
-                    raise
-                print(f"+ gcp: skipping unsupported {cand_machine} in {zone}", flush=True)
-                return "unsupported", None
-            elif exc.kind in ("quota", "validation"):
-                failure = exc
-            elif (
-                ALREADY_EXISTS in reason
-                or "timed out" in reason
-                or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
-                or "timeout" in reason
-            ):
-                print(f"+ gcp: verifying uncertain create for {state.name} in {zone}", flush=True)
-                monitor.event(allocation="uncertain", reason="transport")
-            elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
-                failure = exc
-            else:
-                raise
-        if cfg.flex_start and not cfg.dry_run and failure is None:
-            # Errors from a status read cannot establish that the insert failed.
-            failure = _flex_result(operation, state.meta, state.launch_id, start, warm_cancel)
-            monitor.event(queue_elapsed_seconds=monotonic() - start)
-        if failure is None:
-            return "allocated", operation
-        state.creation = "none"
-        # If a quota ceiling hits while earlier VMs in this zone are still
-        # deleting in the background (#521), drain them once and retry.
-        if (
-            failure.kind == "quota"
-            and not quota_drained
-            and active_teardown_pool().pending_count(backend="gcp", zone=zone) > 0
+    except CloudCliError as exc:
+        reason = str(exc).lower().split("  stderr: ", 1)[-1]
+        if "returned output that is not json" in reason:
+            # A malformed response may describe an accepted request.
+            monitor.event(allocation="uncertain", reason="transport")
+        elif _missing_zonal_hardware(reason, cand_machine, cand_accel, zone):
+            state.creation = "none"
+            monitor.event(allocation="rejected", reason="validation", no_worker_created=1)
+            print(f"+ gcp: skipping unsupported {cand_machine} in {zone}", flush=True)
+            return AttemptOutcome("unsupported", error=exc)
+        elif exc.kind in ("quota", "validation"):
+            failure = exc
+        elif (
+            ALREADY_EXISTS in reason
+            or "timed out" in reason
+            or GCP_RETRY_POLICY.transient(reason.replace("try again", ""))
+            or "timeout" in reason
         ):
-            quota_drained = True
-            print(
-                f"+ gcp: quota limit in {zone} with pending background teardowns; "
-                "waiting for same-zone deletions to complete before retrying",
-                flush=True,
-            )
-            active_teardown_pool().wait(backend="gcp", zone=zone)
-            continue
-        monitor.event(
-            allocation="rejected",
-            reason=failure.kind,
-            no_worker_created=1 if failure.kind == "capacity" else None,
-        )
-        if failure.kind != "capacity":
-            raise failure
-        print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
-        return "capacity", failure
+            print(f"+ gcp: verifying uncertain create for {state.name} in {zone}", flush=True)
+            monitor.event(allocation="uncertain", reason="transport")
+        elif len(reason) < 2000 and is_capacity_error(reason, "gcp"):
+            failure = exc
+        else:
+            raise
+    if cfg.flex_start and not cfg.dry_run and failure is None:
+        # Errors from a status read cannot establish that the insert failed.
+        failure = _flex_result(operation, state.meta, state.launch_id, start, warm_cancel)
+        monitor.event(queue_elapsed_seconds=monotonic() - start)
+    if failure is None:
+        return AttemptOutcome("allocated", value=("created", operation))
+    state.creation = "none"
+    if failure.kind == "quota":
+        monitor.event(allocation="rejected", reason="quota")
+        return AttemptOutcome("quota", error=failure)
+    monitor.event(
+        allocation="rejected",
+        reason=failure.kind,
+        no_worker_created=1 if failure.kind == "capacity" else None,
+    )
+    if failure.kind != "capacity":
+        raise failure
+    print(f"+ gcp: {cand_machine} unavailable in {zone}", flush=True)
+    return AttemptOutcome("capacity", error=failure)
 
 
 def _allocate_gcp_worker(
@@ -1254,7 +1277,8 @@ def _allocate_gcp_worker(
     app,
     function,
     placement,
-    attempts: list[tuple],
+    candidates: list,
+    policy,
     detached: bool,
     private_ssh: bool,
     reused: bool,
@@ -1264,7 +1288,9 @@ def _allocate_gcp_worker(
     warm_cancel,
     release_fn,
 ) -> tuple:
-    """Run placement allocation, ownership verification, and SSH enrollment with dead-boot retry."""
+    """Run provider-agnostic failover allocation, ownership checks, and dead-boot retry."""
+    from runplz.placement import StockoutLedger, failover_allocate
+    from runplz.teardown import active_teardown_pool
 
     def warm_ssh_budget():
         assert worker is not None
@@ -1275,77 +1301,106 @@ def _allocate_gcp_worker(
             raise ProvisioningError("SSH readiness deadline expired during warm-up")
         return math.ceil(remaining)
 
-    boot_replacements = 0
-    tried_boot_zones: set[str] = set()
     base_cfg = state.cfg
+    ledger = getattr(app, "stockout_ledger", None)
+    if ledger is None or reused:
+        ledger = StockoutLedger(clock=lambda: monotonic())
+    wait_budget = (
+        policy.capacity_wait_seconds
+        if policy is not None and policy.capacity_wait_seconds > 0
+        else base_cfg.capacity_wait_seconds
+    )
+    stockout_cd = policy.stockout_cooldown_seconds if policy is not None else 300.0
+    quota_cd = policy.quota_cooldown_seconds if policy is not None else 60.0
+    dead_boot_cd = policy.dead_boot_cooldown_seconds if policy is not None else 600.0
+    max_boot_replacements = (
+        policy.max_dead_boot_replacements if policy is not None else MAX_DEAD_BOOT_REPLACEMENTS
+    )
+    failover_on_quota = bool(policy.failover_on_quota) if policy is not None else False
+    has_explicit_policy = policy is not None and bool(policy.candidates or policy.purchase_models)
+
+    def _drain_same_zone_quota(cand) -> bool:
+        zone = cand.zone or base_cfg.zone
+        if active_teardown_pool().pending_count(backend="gcp", zone=zone) > 0:
+            print(
+                f"+ gcp: quota limit in {zone} with pending background teardowns; "
+                "waiting for same-zone deletions to complete before retrying",
+                flush=True,
+            )
+            active_teardown_pool().wait(backend="gcp", zone=zone)
+            return True
+        return False
+
+    boot_replacements = 0
     while True:
-        last_stockout = None
-        wait = _CapacityWait(base_cfg.capacity_wait_seconds)
-        if boot_replacements > 0:
-            # Prefer an untried zone when replacing a dead-boot VM; fall back to
-            # retrying the same zone (fresh instance name -> different host).
-            ordered_attempts = [p for p in attempts if p[2] not in tried_boot_zones] + [
-                p for p in attempts if p[2] in tried_boot_zones
-            ]
-        else:
-            ordered_attempts = attempts
-        phases = [(base_cfg, wait.placements(ordered_attempts))]
-        if base_cfg.spot and base_cfg.spot_fallback_to_on_demand and not reused:
-            on_demand_attempts = [
-                p
-                for p in ordered_attempts
-                if p[0] not in ("a3-highgpu-1g", "a3-highgpu-2g", "a3-highgpu-4g")
-            ]
-            if on_demand_attempts:
-                on_demand_cfg = replace(base_cfg, spot=False, spot_fallback_to_on_demand=False)
-                phases.append((on_demand_cfg, iter(on_demand_attempts)))
 
-        allocated = False
-        operation = None
-        for phase_idx, (phase_cfg, phase_iter) in enumerate(phases):
-            if phase_idx > 0:
+        def _try_one(cand, attempt_num, waited_s):
+            return _try_gcp_insert_candidate(
+                state,
+                placement,
+                base_cfg,
+                cand,
+                attempt_num,
+                waited_s,
+                detached=detached,
+                reused=reused,
+                preserve_at_deadline=preserve_at_deadline,
+                worker_lifetime_seconds=worker_lifetime_seconds,
+                worker=worker,
+                warm_cancel=warm_cancel,
+            )
+
+        try:
+            chosen, result_pair, _, _ = failover_allocate(
+                candidates,
+                try_candidate=_try_one,
+                ledger=ledger,
+                capacity_wait_seconds=wait_budget,
+                stockout_cooldown_seconds=stockout_cd,
+                quota_cooldown_seconds=quota_cd,
+                failover_on_quota=failover_on_quota,
+                on_quota_wait=_drain_same_zone_quota,
+                clock=lambda: monotonic(),
+                uniform_fn=lambda lo, hi: random.uniform(lo, hi),
+                provider_label="gcp",
+            )
+        except CapacityExhausted as spot_exc:
+            if (
+                base_cfg.spot
+                and base_cfg.spot_fallback_to_on_demand
+                and not reused
+                and not has_explicit_policy
+            ):
+                on_demand_cands = [
+                    replace(c, provisioning="on_demand", flex_start=None)
+                    for c in candidates
+                    if c.machine not in ("a3-highgpu-1g", "a3-highgpu-2g", "a3-highgpu-4g")
+                ]
+                if not on_demand_cands:
+                    raise
                 print("+ gcp: Spot capacity exhausted; falling back to on-demand", flush=True)
-            for cand_machine, cand_accel, zone in phase_iter:
-                if (cand_machine, cand_accel, zone) in wait.unsupported:
-                    continue
-                if warm_cancel is not None and warm_cancel.is_set():
-                    raise CancelledError()
-                outcome, payload = _try_gcp_insert_candidate(
-                    state,
-                    placement,
-                    phase_cfg,
-                    cand_machine,
-                    cand_accel,
-                    zone,
-                    wait,
-                    phase_idx=phase_idx,
-                    total_attempts=len(attempts),
-                    detached=detached,
-                    reused=reused,
-                    preserve_at_deadline=preserve_at_deadline,
-                    worker_lifetime_seconds=worker_lifetime_seconds,
-                    worker=worker,
-                    warm_cancel=warm_cancel,
+                chosen, result_pair, _, _ = failover_allocate(
+                    on_demand_cands,
+                    try_candidate=_try_one,
+                    ledger=ledger,
+                    capacity_wait_seconds=0,
+                    stockout_cooldown_seconds=stockout_cd,
+                    quota_cooldown_seconds=quota_cd,
+                    failover_on_quota=failover_on_quota,
+                    on_quota_wait=_drain_same_zone_quota,
+                    clock=lambda: monotonic(),
+                    uniform_fn=lambda lo, hi: random.uniform(lo, hi),
+                    provider_label="gcp",
+                    prior_attempts=spot_exc.attempts,
+                    prior_waited_seconds=spot_exc.waited_seconds,
                 )
-                if outcome == "reused":
-                    return payload
-                if outcome == "allocated":
-                    allocated = True
-                    operation = payload
-                    break
-                if outcome == "capacity":
-                    last_stockout = payload
-            if allocated:
-                break
-        if not allocated:
-            assert last_stockout is not None
-            monitor.event(capacity_exhausted=1)
-            raise CapacityExhausted(
-                f"No worker created after {wait.count} placement attempts: {last_stockout}",
-                attempts=wait.count,
-                waited_seconds=wait.waited,
-            ) from last_stockout
+            else:
+                raise
 
+        kind, payload = result_pair
+        if kind == "reused":
+            return payload
+        operation = payload
         cfg = state.cfg
         if not cfg.dry_run and not cfg.flex_start:
             # A synchronous insert may return the new VM. Pin its ID,
@@ -1387,8 +1442,8 @@ def _allocate_gcp_worker(
                     raise WorkerBootError(
                         str(boot_exc), worker_released=False, reason=boot_exc.reason
                     ) from boot_exc
-                tried_boot_zones.add(cfg.zone)
-                if boot_replacements < MAX_DEAD_BOOT_REPLACEMENTS and not (
+                ledger.record_dead_boot(chosen, cooldown_seconds=dead_boot_cd)
+                if boot_replacements < max_boot_replacements and not (
                     warm_cancel is not None and warm_cancel.is_set()
                 ):
                     boot_replacements += 1
@@ -1398,7 +1453,7 @@ def _allocate_gcp_worker(
                     print(
                         f"+ gcp: dead-boot worker {old_name} confirmed deleted; "
                         f"launching replacement {state.name} "
-                        f"({boot_replacements}/{MAX_DEAD_BOOT_REPLACEMENTS})",
+                        f"({boot_replacements}/{max_boot_replacements})",
                         flush=True,
                     )
                     continue
@@ -1529,15 +1584,39 @@ def _run(
             )
     reused = worker is not None and worker.connection is not None
     name = worker.meta["instance"] if reused else make_instance_name(app.name, function.name)
-    attempts = placements(cfg, placement)
+    policy = (
+        app.resolve_placement_policy("gcp", function)
+        if hasattr(app, "resolve_placement_policy")
+        else cfg.placement_policy
+    )
+    rotation = app.next_placement_rotation() if hasattr(app, "next_placement_rotation") else 0
     if reused:
+        from runplz.placement import PlacementCandidate
+
         cfg = replace(cfg, zone=worker.meta["zone"], fallback_zones=())
-        attempts = [(worker.meta["machine_type"], worker.meta["accelerator"], cfg.zone)]
-    machine_type, accelerator, _ = attempts[0]
-    if cfg.dry_run or len(attempts) > 1:
-        for i, (machine, accel, zone) in enumerate(attempts, 1):
-            gpu = placement_gpu(machine, accel)
-            print(f"+ gcp: placement {i}: {machine} gpu={gpu} zone={zone}", flush=True)
+        candidates = [
+            PlacementCandidate(
+                provider="gcp",
+                machine=worker.meta["machine_type"],
+                accelerator=worker.meta["accelerator"],
+                zone=cfg.zone,
+                provisioning=cfg.provisioning,
+                flex_start=cfg.flex_start,
+            )
+        ]
+    else:
+        candidates = placement_candidates(cfg, placement, policy=policy, rotation_index=rotation)
+    first_cand = candidates[0]
+    machine_type, accelerator = first_cand.machine, first_cand.accelerator
+    if cfg.dry_run or len(candidates) > 1:
+        mixed_models = len({c.provisioning for c in candidates}) > 1
+        for i, cand in enumerate(candidates, 1):
+            gpu = placement_gpu(cand.machine, cand.accelerator)
+            suffix = f" provisioning={cand.provisioning}" if mixed_models else ""
+            print(
+                f"+ gcp: placement {i}: {cand.machine} gpu={gpu} zone={cand.zone}{suffix}",
+                flush=True,
+            )
 
     print(
         f"+ gcp: instance={name} zone={cfg.zone} machine-type={machine_type}"
@@ -1600,7 +1679,8 @@ def _run(
                 app=app,
                 function=function,
                 placement=placement,
-                attempts=attempts,
+                candidates=candidates,
+                policy=policy,
                 detached=detached,
                 private_ssh=private_ssh,
                 reused=reused,
@@ -1684,7 +1764,9 @@ def _run(
 
     # The selected zone/instance is not known until provision() returns.
     post_exit_hook = (
-        (guest_hook if (cfg.fallback_zones or private_ssh) else guest_hook()) if detached else None
+        (guest_hook if (cfg.fallback_zones or private_ssh or len(candidates) > 1) else guest_hook())
+        if detached
+        else None
     )
     manifest_extra = {"detached": detached, "gcp": state.meta}
     if worker is not None:

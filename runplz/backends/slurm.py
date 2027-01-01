@@ -25,6 +25,7 @@ __all__ = [
     "format_slurm_time",
     "resolve_gres",
     "resolve_partition_and_qos",
+    "placement_candidates",
     "sif_cache_path",
     "resolve_sif_cache_dir",
     "ensure_cached_sif",
@@ -191,6 +192,64 @@ def resolve_partition_and_qos(
         qos = effective_cfg.qos
 
     return partition, qos
+
+
+def placement_candidates(
+    config: SlurmConfig,
+    function: Any,
+    *,
+    policy: Any = None,
+    rotation_index: int = 0,
+):
+    """Expand ordered Slurm partition/QoS/GRES candidates from ``config`` and ``policy``."""
+    from runplz.placement import PlacementCandidate
+
+    partition, qos = resolve_partition_and_qos(function, config)
+    gres = resolve_gres(function, config)
+    default = PlacementCandidate(
+        provider="slurm",
+        accelerator=gres,
+        zone=partition,
+        qos=qos,
+        provisioning="batch",
+    )
+    if policy is None:
+        return [default]
+    return policy.expand("slurm", [default], rotation_index=rotation_index)
+
+
+def _apply_slurm_candidate(config: SlurmConfig, candidate) -> SlurmConfig:
+    updates: dict[str, Any] = {}
+    if candidate.zone is not None:
+        updates["partition"] = candidate.zone
+        updates["gpu_partition"] = candidate.zone
+    if candidate.qos is not None:
+        updates["qos"] = candidate.qos
+        updates["gpu_qos"] = candidate.qos
+    if candidate.accelerator is not None:
+        updates["gres"] = candidate.accelerator
+    return replace(config, **updates) if updates else config
+
+
+def _classify_sbatch_error(stderr: str) -> str:
+    low = (stderr or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "invalid partition",
+            "invalid qos",
+            "invalid generic resource",
+            "requested node configuration is not available",
+            "partition's node count",
+        )
+    ):
+        return "unsupported"
+    if any(
+        tok in low
+        for tok in ("association", "qos", "limit", "account", "maxjobs", "maxsubmit", "quota")
+    ):
+        return "quota"
+    return "capacity"
 
 
 def _ssh_options(config: SlurmConfig) -> SshOptions:
@@ -893,7 +952,15 @@ def run(
 ) -> Optional[dict[str, Any]]:
     """Submit and run ``function`` as a Slurm batch job."""
     config: SlurmConfig = resolve_backend_config(app, "slurm", function)
-    partition, qos = resolve_partition_and_qos(function, config)
+    policy = (
+        app.resolve_placement_policy("slurm", function)
+        if hasattr(app, "resolve_placement_policy")
+        else config.placement_policy
+    )
+    rotation = app.next_placement_rotation() if hasattr(app, "next_placement_rotation") else 0
+    candidates = placement_candidates(config, function, policy=policy, rotation_index=rotation)
+    active_config = _apply_slurm_candidate(config, candidates[0]) if len(candidates) > 1 else config
+    partition, qos = resolve_partition_and_qos(function, active_config)
     effective_host = host if host is not None else config.host
     effective_detach = resolve_detach("slurm", detach, config.detach)
     ssh_opts = _ssh_options(config)
@@ -978,7 +1045,7 @@ def run(
         log_path=log_path,
         script_rel=script_rel,
         function=function,
-        config=config,
+        config=active_config,
         env=env,
         secret_names=secret_names,
         secrets_file=secrets_file,
@@ -1019,19 +1086,74 @@ def run(
             mode=0o600,
         )
 
-    _write_cluster_file(
-        sbatch_path,
-        sbatch_script,
-        host=effective_host,
-        ssh_opts=ssh_opts,
-        mode=0o755,
-    )
+    if len(candidates) > 1:
+        from runplz.placement import AttemptOutcome, StockoutLedger, failover_allocate
 
-    submit = _exec_cluster(
-        ["sbatch", "--parsable", sbatch_path],
-        host=effective_host,
-        ssh_opts=ssh_opts,
-    )
+        ledger = getattr(app, "stockout_ledger", None) or StockoutLedger()
+
+        def _try_slurm_candidate(cand, _attempt, _waited):
+            cand_cfg = _apply_slurm_candidate(config, cand)
+            cand_script = render_sbatch_script(
+                job_name=job_name,
+                run_dir=run_dir,
+                repo_dir=repo_dir,
+                out_dir=remote_out,
+                log_path=log_path,
+                script_rel=script_rel,
+                function=function,
+                config=cand_cfg,
+                env=env,
+                secret_names=secret_names,
+                secrets_file=secrets_file,
+                volume_binds=volume_binds,
+                image_uri_override=image_uri_override,
+            )
+            _write_cluster_file(
+                sbatch_path,
+                cand_script,
+                host=effective_host,
+                ssh_opts=ssh_opts,
+                mode=0o755,
+            )
+            try:
+                res = _exec_cluster(
+                    ["sbatch", "--parsable", sbatch_path],
+                    host=effective_host,
+                    ssh_opts=ssh_opts,
+                )
+                return AttemptOutcome("allocated", value=(cand_cfg, res))
+            except subprocess.CalledProcessError as exc:
+                kind = _classify_sbatch_error(exc.stderr or "")
+                print(
+                    f"+ slurm: {cand.display()} rejected by sbatch ({kind}); trying next candidate",
+                    flush=True,
+                )
+                return AttemptOutcome(kind, error=exc)
+
+        _, (active_config, submit), _, _ = failover_allocate(
+            candidates,
+            try_candidate=_try_slurm_candidate,
+            ledger=ledger,
+            capacity_wait_seconds=policy.capacity_wait_seconds if policy else 0,
+            stockout_cooldown_seconds=policy.stockout_cooldown_seconds if policy else 300.0,
+            quota_cooldown_seconds=policy.quota_cooldown_seconds if policy else 60.0,
+            failover_on_quota=bool(policy.failover_on_quota) if policy else True,
+            provider_label="slurm",
+        )
+        partition, qos = resolve_partition_and_qos(function, active_config)
+    else:
+        _write_cluster_file(
+            sbatch_path,
+            sbatch_script,
+            host=effective_host,
+            ssh_opts=ssh_opts,
+            mode=0o755,
+        )
+        submit = _exec_cluster(
+            ["sbatch", "--parsable", sbatch_path],
+            host=effective_host,
+            ssh_opts=ssh_opts,
+        )
     raw_job_id = (submit.stdout or "").strip().splitlines()
     if not raw_job_id or not raw_job_id[0].strip():
         raise FinalizationError(f"sbatch returned empty job ID (stderr: {submit.stderr.strip()})")

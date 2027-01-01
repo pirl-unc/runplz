@@ -33,6 +33,7 @@ PUBLIC_MODULES = (
         "runplz.experiments",
         "runplz.metrics",
         "runplz.planning",
+        "runplz.placement",
         "runplz.preconditions",
         "runplz.prices",
         "runplz.workers",
