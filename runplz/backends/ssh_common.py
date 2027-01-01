@@ -59,6 +59,7 @@ __all__ = [
     "PreconditionFailed",
     "docker_wait_script",
     "ensure_docker",
+    "nvidia_persistenced_ready_script",
     "remote_has_nvidia",
     "build_image",
     "run_container_detached",
@@ -1510,6 +1511,55 @@ runplz_apt_update() {
 runplz_apt_update
 """
 
+
+def nvidia_persistenced_ready_script(*, refresh_cdi: bool = True) -> str:
+    """Return a POSIX-sh guard ensuring ``/run/nvidia-persistenced/socket`` or CDI is valid.
+
+    On GPU VMs where ``nvidia-persistenced`` was not started (for example after
+    a ``get-docker.sh`` fallback or on a reused VM), CDI specs that reference
+    ``/run/nvidia-persistenced/socket`` cause ``docker run --gpus all`` to fail
+    during OCI init with ENOENT. This fast guard is a no-op when the socket
+    already exists; otherwise it starts ``nvidia-persistenced`` and, if the
+    socket still does not appear, refreshes any stale CDI spec referencing it.
+    """
+    cdi_refresh = ""
+    if refresh_cdi:
+        cdi_refresh = (
+            "if [ ! -S /run/nvidia-persistenced/socket ] "
+            "&& command -v nvidia-ctk >/dev/null 2>&1; then "
+            "  if command -v systemctl >/dev/null 2>&1; then "
+            "    sudo systemctl restart nvidia-cdi-refresh.service >/dev/null 2>&1 || true; "
+            "  fi; "
+            "  for runplz_cdi in /var/run/cdi/nvidia.yaml /etc/cdi/nvidia.yaml; do "
+            '    if [ -f "$runplz_cdi" ] '
+            '&& grep -Fq "/run/nvidia-persistenced/socket" "$runplz_cdi"; then '
+            '      sudo nvidia-ctk cdi generate --output="$runplz_cdi" >/dev/null 2>&1 || true; '
+            "    fi; "
+            "  done; "
+            "fi; "
+        )
+    return (
+        "if [ -d /proc/driver/nvidia ] && [ ! -S /run/nvidia-persistenced/socket ]; then "
+        "  runplz_npd=0; "
+        "  if command -v systemctl >/dev/null 2>&1; then "
+        "    sudo systemctl start nvidia-persistenced >/dev/null 2>&1 && runplz_npd=1 || true; "
+        "  fi; "
+        "  if [ ! -S /run/nvidia-persistenced/socket ] "
+        "&& command -v nvidia-persistenced >/dev/null 2>&1; then "
+        "    sudo nvidia-persistenced >/dev/null 2>&1 && runplz_npd=1 || true; "
+        "  fi; "
+        '  if [ "$runplz_npd" = 1 ] && [ ! -S /run/nvidia-persistenced/socket ] '
+        "&& command -v sleep >/dev/null 2>&1; then "
+        "    for _ in 1 2 3 4 5 6 7 8 9 10; do "
+        "      if [ -S /run/nvidia-persistenced/socket ]; then break; fi; "
+        "      sleep 0.2 || sleep 1 || true; "
+        "    done; "
+        "  fi; "
+        f"  {cdi_refresh}"
+        "fi; "
+    )
+
+
 # Only run on the fallback path. Restarting a working daemon on a shared
 # SSH host can interrupt other jobs. A retry can find Docker already installed.
 _INSTALL_DOCKER = (
@@ -1550,6 +1600,9 @@ if [ -d /proc/driver/nvidia ]; then
         fi
     fi
     sudo nvidia-ctk runtime configure --runtime=docker
+    """
+    + nvidia_persistenced_ready_script(refresh_cdi=False)
+    + r"""
     # Current toolkits maintain /var/run/cdi/nvidia.yaml. Avoid a duplicate
     # static spec, but support older packages without the refresh service.
     if ! sudo systemctl restart nvidia-cdi-refresh.service; then
@@ -2274,8 +2327,10 @@ def run_container_detached(
             '{ echo "Invalid Docker image ID" >&2; exit 1; }; '
         )
         image_ref = '--pull=never "$runplz_image"'
+    nvidia_ready = nvidia_persistenced_ready_script() if gpu_flag else ""
     start = (
         f"set -euo pipefail; "
+        f"{nvidia_ready}"
         f"{read_image}"
         f'mkdir -p "{out_dir}" && '
         f"sudo docker run -d --name {container_name} {label_flags} "
@@ -2351,6 +2406,16 @@ def run_container_detached(
             error_type=type(exc).__name__,
             exit_code=getattr(exc, "returncode", None),
         )
+        if event == "container_launch_failed" and isinstance(exc, subprocess.CalledProcessError):
+            from runplz.errors import ContainerLaunchError
+
+            raise ContainerLaunchError(
+                f"Failed to start container {container_name} on {target} "
+                f"(exit {exc.returncode}): {exc}",
+                exit_code=exc.returncode,
+                backend=remote_run.backend if remote_run is not None else None,
+                backend_state="CONTAINER_LAUNCH_FAILED",
+            ) from exc
         raise
 
 
@@ -4331,27 +4396,37 @@ def dispatch_to_target(
             container_name = make_container_name(function.name)
             if not packed and not skip_image_build:
                 build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+            prev_launch_attempted = worker.launch_attempted if worker is not None else False
             if worker is not None:
                 # A lost launch reply can still mean recoverable output.
                 worker.launch_attempted = True
-            run_container_detached(
-                target=target,
-                container_name=container_name,
-                function=function,
-                rel_script=str(rel_script),
-                args=args,
-                kwargs=kwargs,
-                gpu_flag=gpu_flag,
-                app_name=app.name,
-                remote_run=remote_run,
-                image_build_run_id=image_build_run_id if skip_image_build else None,
-                ssh_opts=ssh_opts,
-                staged_volumes=staged_volumes,
-                bind_mounts=bind_mounts,
-                secrets_file_shell=secrets_file_shell,
-                scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
-                post_exit_hook=post_exit_hook,
-            )
+            try:
+                run_container_detached(
+                    target=target,
+                    container_name=container_name,
+                    function=function,
+                    rel_script=str(rel_script),
+                    args=args,
+                    kwargs=kwargs,
+                    gpu_flag=gpu_flag,
+                    app_name=app.name,
+                    remote_run=remote_run,
+                    image_build_run_id=image_build_run_id if skip_image_build else None,
+                    ssh_opts=ssh_opts,
+                    staged_volumes=staged_volumes,
+                    bind_mounts=bind_mounts,
+                    secrets_file_shell=secrets_file_shell,
+                    scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
+                    post_exit_hook=post_exit_hook,
+                )
+            except Exception as exc:
+                from runplz.errors import ContainerLaunchError
+
+                if worker is not None and isinstance(exc, ContainerLaunchError):
+                    # Confirmed non-transport container launch failure: this container
+                    # never started, so a fresh VM has no job output to preserve.
+                    worker.launch_attempted = prev_launch_attempted
+                raise
             if detach:
                 detached_launched = True
             else:

@@ -55,6 +55,8 @@ __all__ = [
     "gpu_count",
     "eligible_gpus",
     "gpu_vram_gb",
+    "next_gpu_vram_tier",
+    "max_host_memory_gb",
     "check_pinned_memory",
     "machine_offering",
     "validate_pinned_machine",
@@ -1015,6 +1017,182 @@ def gpu_vram_gb(label: str) -> Optional[int]:
     return {"A10": 24, "H200": 141, "B200": 192, "RTX-PRO-6000": 96, "NVIDIA-RTX-PRO-6000": 96}.get(
         base, int(explicit[2]) if explicit else None
     )
+
+
+_STANDARD_GPU_VRAM_TIERS: tuple[int, ...] = (16, 24, 40, 48, 80, 96, 141, 192)
+# PyTorch reports usable GiB (~7-10% below nominal decimal GB due to GiB->GB
+# conversion plus ECC/driver overhead). Scaling by 1.12 cleanly separates every
+# NVIDIA GPU tier (T4 14.56 GiB -> 16.3, L4 22.3 GiB -> 25.0, A100-40 39.4 -> 44.1).
+_OBSERVED_GIB_TO_NOMINAL_GB_FACTOR = 1.12
+
+
+def _expand_provider_gpu_labels(
+    function,
+    table: dict[str, GpuShapes],
+    *,
+    exclude_gpus: tuple[str, ...] = (),
+) -> list[str]:
+    excluded: set[str] = set()
+    for raw in exclude_gpus:
+        if raw.upper() == "A100":
+            excluded.update(k for k in table if k.startswith("A100-"))
+            continue
+        mapped = resolve_gpu_in_table(raw, table, None)
+        if mapped:
+            excluded.add(mapped)
+
+    raw_gpu = getattr(function, "gpu", None)
+    candidates = gpu_candidates(raw_gpu)
+    if not candidates:
+        return [
+            name
+            for _, name in sorted(
+                (entry.vram_gb, label) for label, entry in table.items() if label not in excluded
+            )
+        ]
+
+    expanded: list[str] = []
+    for cand in candidates:
+        base = cand.split(":", 1)[0].rstrip("!").strip()
+        if base.upper() == "A100":
+            for variant in ("A100-40GB", "A100-80GB"):
+                if variant in table and variant not in excluded and variant not in expanded:
+                    expanded.append(variant)
+            continue
+        mapped = resolve_gpu_in_table(cand, table, None)
+        if mapped is not None and mapped not in excluded and mapped not in expanded:
+            expanded.append(mapped)
+    return expanded
+
+
+def max_host_memory_gb(
+    function,
+    *,
+    backend: Optional[str] = None,
+    exclude_gpus: tuple[str, ...] = (),
+) -> Optional[float]:
+    """Return the maximum host RAM (GB) across eligible GPU shapes on ``backend``.
+
+    Uses the exact same ``resolve_gpu_labels`` resolution as the GCE and EC2
+    drivers so host-RAM OOM retries cap to a shape that ``select_machine`` can
+    actually provision. Returns ``None`` for CPU-only functions or backends
+    without a VM catalog.
+    """
+    if backend not in ("gcp", "aws"):
+        return None
+    if not (getattr(function, "gpu", None) or getattr(function, "min_gpu_memory", None)):
+        return None
+    table = GCP_GPUS if backend == "gcp" else AWS_GPUS
+    try:
+        labels = resolve_gpu_labels(function, table)
+    except CloudCliError:
+        return None
+    excluded: set[str] = set()
+    for raw in exclude_gpus:
+        if raw.upper() == "A100":
+            excluded.update(k for k in table if k.startswith("A100-"))
+            continue
+        mapped = resolve_gpu_in_table(raw, table, None)
+        if mapped:
+            excluded.add(mapped)
+    min_cpu, _ = _resource_minimums(function)
+    gpus = gpu_count(function)
+    best: Optional[float] = None
+    for label in labels:
+        if label in excluded:
+            continue
+        entry = table[label]
+        for offering in entry.offerings:
+            if offering.gpus == gpus and offering.vcpus >= min_cpu:
+                if best is None or offering.memory_gb > best:
+                    best = offering.memory_gb
+    return best
+
+
+def next_gpu_vram_tier(
+    function,
+    *,
+    backend: Optional[str] = None,
+    observed_capacity_gb: Optional[float] = None,
+    multiplier: float = 1.5,
+    max_gpu_memory: Optional[float] = None,
+    exclude_gpus: tuple[str, ...] = (),
+) -> Optional[int]:
+    """Return the next higher per-GPU VRAM floor (GB) after a GPU OOM.
+
+    Keeps the user's GPU preference list and host CPU/RAM constraints valid on
+    catalog-backed providers (``gcp`` / ``aws``) so retries step cleanly from
+    e.g. T4 (16 GB) -> L4 (24 GB) -> A100-40GB (40 GB) -> A100-80GB (80 GB)
+    without inflating host RAM or selecting an impossible VM shape.
+    """
+    if multiplier <= 1.0:
+        return None
+    declared_vram = float(getattr(function, "min_gpu_memory", None) or 0)
+    raw_gpu = getattr(function, "gpu", None)
+    candidates = gpu_candidates(raw_gpu)
+
+    valid_tiers: list[int] = []
+    primary_vram: float = 0.0
+    if backend in ("gcp", "aws"):
+        table = GCP_GPUS if backend == "gcp" else AWS_GPUS
+        labels = _expand_provider_gpu_labels(function, table, exclude_gpus=exclude_gpus)
+        min_cpu, min_memory = _resource_minimums(function)
+        gpus = gpu_count(function)
+        feasible: list[tuple[int, str]] = []
+        for label in labels:
+            entry = table[label]
+            if any(
+                o.satisfies(min_cpu=min_cpu, min_memory=min_memory, gpus=gpus)
+                for o in entry.offerings
+            ):
+                feasible.append((entry.vram_gb, label))
+        for vram, _ in feasible:
+            if vram >= declared_vram:
+                primary_vram = float(vram)
+                break
+        valid_tiers = sorted({vram for vram, _ in feasible})
+    elif candidates:
+        tiers: list[int] = []
+        for cand in candidates:
+            base = cand.split(":", 1)[0].rstrip("!").strip()
+            if base.upper() == "A100":
+                tiers.extend((40, 80))
+                continue
+            size = gpu_vram_gb(cand)
+            if size is not None:
+                tiers.append(size)
+        for vram in tiers:
+            if vram >= declared_vram:
+                primary_vram = float(vram)
+                break
+        valid_tiers = sorted(set(tiers))
+    else:
+        primary_vram = declared_vram
+        valid_tiers = list(_STANDARD_GPU_VRAM_TIERS)
+
+    observed_floor = (
+        float(observed_capacity_gb) * _OBSERVED_GIB_TO_NOMINAL_GB_FACTOR
+        if observed_capacity_gb is not None and observed_capacity_gb > 0
+        else 0.0
+    )
+    failed_floor = max(declared_vram, primary_vram, observed_floor)
+    higher = [
+        tier
+        for tier in valid_tiers
+        if tier > failed_floor and (max_gpu_memory is None or tier <= float(max_gpu_memory))
+    ]
+    if not higher:
+        return None
+    base_nominal = max(
+        declared_vram,
+        primary_vram,
+        float(observed_capacity_gb) if observed_capacity_gb and observed_capacity_gb > 0 else 0.0,
+    )
+    target = base_nominal * float(multiplier) if base_nominal > 0 else 0.0
+    for tier in higher:
+        if tier >= target:
+            return tier
+    return higher[-1]
 
 
 def eligible_gpus(gpu, minimum) -> list[str]:

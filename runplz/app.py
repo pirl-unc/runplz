@@ -64,8 +64,10 @@ from runplz.config import (
     validate_backend_config_overrides,
 )
 from runplz.errors import (
+    ContainerLaunchError,
     DiskFullError,
     FinalizationError,
+    GpuOutOfMemoryError,
     JobTimeoutError,
     OutOfMemoryError,
     PreemptedError,
@@ -98,6 +100,8 @@ class Retries:
     on: Optional[tuple[type[BaseException], ...]] = None
     memory_multiplier: float = 2.0
     max_memory: Optional[float] = None
+    gpu_memory_multiplier: float = 1.5
+    max_gpu_memory: Optional[float] = None
     disk_multiplier: float = 2.0
     max_disk: Optional[float] = None
     timeout_multiplier: float = 1.5
@@ -152,6 +156,24 @@ class Retries:
             raise ValueError(
                 f"Retries(max_memory=...) must be a positive number (GB) or None; "
                 f"got {self.max_memory!r}."
+            )
+        if (
+            isinstance(self.gpu_memory_multiplier, bool)
+            or not isinstance(self.gpu_memory_multiplier, (int, float))
+            or self.gpu_memory_multiplier < 1.0
+        ):
+            raise ValueError(
+                f"Retries(gpu_memory_multiplier=...) must be >= 1.0; "
+                f"got {self.gpu_memory_multiplier!r}."
+            )
+        if self.max_gpu_memory is not None and (
+            isinstance(self.max_gpu_memory, bool)
+            or not isinstance(self.max_gpu_memory, (int, float))
+            or self.max_gpu_memory <= 0
+        ):
+            raise ValueError(
+                f"Retries(max_gpu_memory=...) must be a positive number (GB) or None; "
+                f"got {self.max_gpu_memory!r}."
             )
         if (
             isinstance(self.disk_multiplier, bool)
@@ -233,8 +255,12 @@ def _failure_kind(exc: BaseException) -> str:
     """Map an exception to the worker-facing ``RUNPLZ_PREV_FAILURE`` token (#274)."""
     if isinstance(exc, PreemptedError):
         return "preempted"
+    if isinstance(exc, GpuOutOfMemoryError):
+        return "gpu_oom"
     if isinstance(exc, OutOfMemoryError):
         return "oom"
+    if isinstance(exc, ContainerLaunchError):
+        return "container_launch_failed"
     if isinstance(exc, DiskFullError):
         return "disk_full"
     if isinstance(exc, JobTimeoutError):
@@ -728,6 +754,48 @@ class Function:
         attempt: Optional[int] = None,
     ) -> "Function":
         """Return a thread-safe Function clone with resources escalated for ``exc`` (#257)."""
+        if isinstance(exc, GpuOutOfMemoryError):
+            if policy.gpu_memory_multiplier <= 1.0:
+                return current_fn
+            from runplz.backends.provisioning import next_gpu_vram_tier
+
+            backend = self.app._backend
+            exclude_gpus: tuple[str, ...] = ()
+            if backend in ("gcp", "aws"):
+                cfg = resolve_backend_config(self.app, backend, current_fn)
+                pinned = (
+                    getattr(cfg, "machine_type", None)
+                    or getattr(cfg, "accelerator", None)
+                    or getattr(cfg, "instance_type", None)
+                )
+                if pinned:
+                    print(
+                        f"[runplz] {current_fn.name}: GpuOutOfMemoryError retry cannot escalate "
+                        f"GPU VRAM with pinned hardware ({pinned}); keeping existing settings.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return current_fn
+                if backend == "gcp":
+                    exclude_gpus = getattr(cfg, "exclude_gpus", ()) if cfg is not None else ()
+            next_vram = next_gpu_vram_tier(
+                current_fn,
+                backend=backend,
+                observed_capacity_gb=exc.gpu_capacity_gb,
+                multiplier=policy.gpu_memory_multiplier,
+                max_gpu_memory=policy.max_gpu_memory,
+                exclude_gpus=exclude_gpus,
+            )
+            if next_vram is None:
+                print(
+                    f"[runplz] {current_fn.name}: GpuOutOfMemoryError retry found no higher "
+                    "eligible GPU VRAM tier; keeping existing GPU/RAM settings.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return current_fn
+            return current_fn.with_options(min_gpu_memory=next_vram)
+
         if isinstance(exc, OutOfMemoryError):
             if current_fn.min_memory is None:
                 if policy.memory_multiplier > 1.0:
@@ -744,6 +812,20 @@ class Function:
             next_mem = round(float(current_fn.min_memory) * float(policy.memory_multiplier), 4)
             if policy.max_memory is not None:
                 next_mem = min(next_mem, float(policy.max_memory))
+            backend = self.app._backend
+            if backend in ("gcp", "aws"):
+                cfg = resolve_backend_config(self.app, backend, current_fn)
+                pinned = getattr(cfg, "machine_type", None) or getattr(cfg, "instance_type", None)
+                if not pinned:
+                    from runplz.backends.provisioning import max_host_memory_gb
+
+                    cap = max_host_memory_gb(
+                        current_fn,
+                        backend=backend,
+                        exclude_gpus=getattr(cfg, "exclude_gpus", ()) if cfg is not None else (),
+                    )
+                    if cap is not None and cap >= float(current_fn.min_memory):
+                        next_mem = min(next_mem, cap)
             if next_mem <= current_fn.min_memory:
                 return current_fn
             return current_fn.with_options(min_memory=next_mem)
@@ -915,7 +997,12 @@ class Function:
                         attempt_fn, exc, policy=policy, attempt=attempt
                     )
                     resource_note = ""
-                    if next_fn.min_memory != attempt_fn.min_memory:
+                    if next_fn.min_gpu_memory != attempt_fn.min_gpu_memory:
+                        resource_note = (
+                            f" (min_gpu_memory {attempt_fn.min_gpu_memory} -> "
+                            f"{next_fn.min_gpu_memory} GB)"
+                        )
+                    elif next_fn.min_memory != attempt_fn.min_memory:
                         resource_note = (
                             f" (min_memory {attempt_fn.min_memory} -> {next_fn.min_memory} GB)"
                         )

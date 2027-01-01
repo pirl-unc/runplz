@@ -61,9 +61,11 @@ from runplz import Retries
         max_retries=3,
         delay=2.0,
         backoff=2.0,
-        memory_multiplier=2.0,   # scales min_memory on OutOfMemoryError (16 -> 32 -> 64 GB)
-        max_memory=128,          # upper cap in GB
-        timeout_multiplier=1.5,  # scales timeout (+ max_runtime_seconds) on JobTimeoutError
+        memory_multiplier=2.0,      # scales min_memory on host OutOfMemoryError (16 -> 32 -> 64 GB)
+        max_memory=128,             # upper host-RAM cap in GB
+        gpu_memory_multiplier=1.5,  # scales min_gpu_memory on GpuOutOfMemoryError (e.g. T4 -> L4 -> A100)
+        max_gpu_memory=80,          # upper per-GPU VRAM cap in GB
+        timeout_multiplier=1.5,     # scales timeout (+ max_runtime_seconds) on JobTimeoutError
         checkpoint_uri="r2://my-bucket/runs/exp1/ckpt",  # optional persistent checkpoint URI
         checkpoint_interval=300, # periodic sync interval in seconds (also flushes on SIGTERM/exit)
     ),
@@ -78,7 +80,7 @@ def heavy_stage(sample: str): ...
 Every attempt injects retry metadata into the worker environment across all backends:
 - `RUNPLZ_ATTEMPT` — 1-based attempt number (`1`, `2`, ...)
 - `RUNPLZ_MAX_ATTEMPTS` — total configured attempts (`max_retries + 1`)
-- `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `oom`, `disk_full`, `timeout`, or `error`) when `attempt > 1`
+- `RUNPLZ_PREV_FAILURE` — previous attempt's failure class (`preempted`, `gpu_oom`, `oom`, `container_launch_failed`, `disk_full`, `timeout`, or `error`) when `attempt > 1`
 - `RUNPLZ_CHECKPOINT_DIR` — worker directory synced to/from `Retries(checkpoint_uri=...)` (read this variable in the job)
 
 When `checkpoint_uri` is set (`r2://`, `s3://`, `gs://`, `drive://`, `file://`, local path, or `storage.ref(...)`), `runplz` automatically forwards matching credentials/profiles, pre-stages existing checkpoints into `$RUNPLZ_CHECKPOINT_DIR` before your function starts, and syncs new/modified files back periodically, on `SIGTERM`, and on exit.
@@ -129,10 +131,13 @@ the original job error controls retry behavior.
 
 ### Typed failure hierarchy
 
-All backends classify failures into four subclasses of `RuntimeError` (so default retries automatically catch them without duplicating per-backend logic):
+All backends classify failures into typed subclasses of `RuntimeError` (so default retries automatically catch them without duplicating per-backend logic):
 
 - `JobFailureError` — base class carrying `.backend`, `.exit_code`, `.backend_state`, `.reason`.
-- `OutOfMemoryError` — Slurm `OUT_OF_MEMORY` / exit 137, Docker/Modal/Colab/Cloudflare/SSH OOM (exit 137 / OOM-killer). Escalates `min_memory` on retry.
+- `GpuOutOfMemoryError` — subclass of `OutOfMemoryError` raised on CUDA/accelerator OOM (for example `torch.OutOfMemoryError: CUDA out of memory`). Escalates `min_gpu_memory` to the next eligible GPU VRAM tier without inflating host RAM.
+- `OutOfMemoryError` — Slurm `OUT_OF_MEMORY` / exit 137, Docker/Modal/Colab/Cloudflare/SSH host OOM (exit 137 / OOM-killer). Escalates `min_memory` on retry (capped to the largest eligible GPU offering on GCE/EC2).
+- `ContainerLaunchError` — confirmed non-transport container startup failure before user code starts (for example missing NVIDIA CDI/persistenced runtime socket). Retried with unchanged resources.
+- `DiskFullError` — disk exhaustion (`ENOSPC`). Escalates `min_disk` / `local_nvme_gb` on retry.
 - `JobTimeoutError` — Slurm `TIMEOUT` / `DEADLINE`, runtime cap, exit 124. Escalates `timeout` (and `max_runtime_seconds` when configured) on retry.
 - `PreemptedError` — Slurm `PREEMPTED` / `NODE_FAIL`, GCP/AWS Spot instance reclamation. Retries cleanly without inflating resources.
 

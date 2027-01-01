@@ -13,7 +13,17 @@ from unittest.mock import Mock
 
 import pytest
 
-from runplz import App, GcpConfig, Image, Retries, dashboard, monitor, storage, workers
+from runplz import (
+    App,
+    ContainerLaunchError,
+    GcpConfig,
+    Image,
+    Retries,
+    dashboard,
+    monitor,
+    storage,
+    workers,
+)
 from runplz.backends import gcp, prestage
 from runplz.backends import ssh_common as ssh
 from runplz.backends.provisioning import CloudCliError
@@ -1288,3 +1298,44 @@ def test_max_workers_alias_preserves_existing_configurations():
         WorkerReuse(max_workers=2, max_concurrency=1)
     with pytest.raises(ValueError, match="positive"):
         WorkerReuse(max_workers=False)
+
+
+def test_container_launch_error_deletes_fresh_vm_and_retries_on_new_worker(vm, monkeypatch):
+    """Issue #523: confirmed ContainerLaunchError on a fresh VM deletes it rather than stopping."""
+    first_error = ContainerLaunchError(
+        "open /run/nvidia-persistenced/socket: no such file or directory",
+        exit_code=127,
+        backend="gcp",
+        backend_state="CONTAINER_LAUNCH_FAILED",
+    )
+    attempts = {"n": 0}
+    real_start = ssh.run_container_detached
+
+    def fail_first_launch(**kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            vm.calls.append(kw)
+            raise first_error
+        return real_start(**kw)
+
+    monkeypatch.setattr(ssh, "run_container_detached", fail_first_launch)
+    with vm.app.reuse_workers(**LIMITS):
+        vm.fn.remote(retries=Retries(1, delay=0.0))
+
+    assert attempts["n"] == 2
+    assert len(vm.creates) == 2
+    assert len(vm.deletes) == 2
+    assert not vm.stops
+
+
+def test_container_launch_error_on_reused_vm_still_preserves_prior_work(vm):
+    """A reused VM that already ran a job keeps its boot disk if a later launch fails."""
+    with vm.app.reuse_workers(**LIMITS):
+        vm.fn.remote()
+        vm.fail = ContainerLaunchError("launch failed", exit_code=127, backend="gcp")
+        with pytest.raises(ContainerLaunchError):
+            vm.fn.remote()
+
+    assert len(vm.creates) == 1
+    assert len(vm.stops) == 1
+    assert not vm.deletes
