@@ -19,6 +19,7 @@ from pathlib import Path
 __all__ = [
     "Invocation",
     "event",
+    "capture_teardown_reporter",
     "group_status",
     "groups",
     "label",
@@ -282,24 +283,25 @@ class Invocation:
                 queue_elapsed_seconds=None,
                 allocation="requested",
             )
-        self.row = _safe(
-            {
-                **self.identity,
-                **self.row,
-                **changes,
-                "state": state or self.row.get("state"),
-                "timestamp": time.time(),
-            }
-        )
-        if placement:
-            self.placements.append(self.row)
-        elif getattr(self, "placements", None) and (
-            "allocation" in changes or "teardown" in changes
-        ):
-            self.placements[-1] = self.row
         with self._event_lock:
-            self._events.append(self.row)
-        _append(self.row)
+            self.row = _safe(
+                {
+                    **self.identity,
+                    **self.row,
+                    **changes,
+                    "state": state or self.row.get("state"),
+                    "timestamp": time.time(),
+                }
+            )
+            if placement:
+                self.placements.append(self.row)
+            elif getattr(self, "placements", None) and (
+                "allocation" in changes or "teardown" in changes
+            ):
+                self.placements[-1] = self.row
+            row = self.row
+            self._events.append(row)
+        _append(row)
 
     def cancel_wait(self):
         # Synchronize with leaving the sleep. A successful cancel means
@@ -476,6 +478,21 @@ def event(state=None, *, allocated=False, **fields):
         if fields.get("teardown") == "released":
             fields["released_at"] = time.time()
         current.emit(state, **fields)
+
+
+def capture_teardown_reporter():
+    """Capture a thread-safe callback that records teardown completion on the active invocation."""
+    current = _ACTIVE.get()
+    if current is None:
+        return None
+
+    def _report(outcome: str) -> None:
+        fields: dict = {"teardown": outcome}
+        if outcome == "released":
+            fields["released_at"] = time.time()
+        current.emit(**fields)
+
+    return _report
 
 
 _NETWORK_COUNTS = (

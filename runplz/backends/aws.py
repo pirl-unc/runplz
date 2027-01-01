@@ -18,6 +18,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 import time
 from dataclasses import replace
 
@@ -164,6 +165,226 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", pool=None):
         return _run(app, function, args, kwargs, outputs_dir, placement, worker, lease)
 
 
+def _classify_aws_spot_termination(cfg, instance_id):
+    """Inspect EC2 instance state after a dispatch error to detect Spot preemption."""
+    if not cfg.spot or not instance_id:
+        return None
+    r = subprocess.run(
+        [
+            "aws",
+            "ec2",
+            "describe-instances",
+            "--region",
+            cfg.region,
+            *_profile(cfg),
+            "--instance-ids",
+            instance_id,
+            "--output",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    try:
+        payload = json.loads(r.stdout)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for res in payload.get("Reservations", []):
+        for inst in res.get("Instances", []):
+            reason_code = str((inst.get("StateReason") or {}).get("Code", ""))
+            state_name = str((inst.get("State") or {}).get("Name", "")).lower()
+            if "spot" in reason_code.lower() or state_name in (
+                "shutting-down",
+                "terminated",
+                "stopping",
+                "stopped",
+            ):
+                return "PREEMPTED"
+    return None
+
+
+def _allocate_aws_worker(
+    cfg,
+    placement,
+    *,
+    name: str,
+    type_candidates: list[str],
+    state: dict,
+    reused: bool,
+    worker,
+    release_fn,
+) -> tuple:
+    """Provision or reuse an EC2 worker with capacity failover and quota-drain retry."""
+    from runplz.planning import hardware
+    from runplz.teardown import active_teardown_pool
+
+    if reused and worker is not None:
+        monitor.event(
+            "provisioning",
+            machine=state["machine"],
+            region=cfg.region,
+            zone=state["zone"],
+            provisioning="spot" if cfg.spot else "on_demand",
+            **hardware("aws", state["machine"], None),
+        )
+        monitor.event(allocation="reused", allocated_at=worker.allocated_at, no_worker_created=0)
+        return worker.connection
+    ami = cfg.ami or resolve_ami(cfg, placement)
+    created = None
+    target_zone = cfg.placement.zone if cfg.placement else cfg.region
+
+    for idx, cand_type in enumerate(type_candidates):
+        quota_drained = False
+        failed_over = False
+        while True:
+            monitor.event(
+                "provisioning",
+                machine=cand_type,
+                provisioning="spot" if cfg.spot else "on_demand",
+                capacity_attempts=idx + 1,
+                region=cfg.region,
+                zone=cfg.placement.zone if cfg.placement else None,
+                zone_id=cfg.placement.zone_id if cfg.placement else None,
+                **hardware("aws", cand_type, None),
+            )
+            if cfg.placement:
+                cfg.placement.validate(live=not cfg.dry_run)
+            try:
+                created = run_cli(
+                    build_run_instances_command(
+                        cfg,
+                        placement,
+                        name=name,
+                        instance_type=cand_type,
+                        ami=ami,
+                        # Known only for the AMIs runplz resolves itself.
+                        root_device=None if cfg.ami else DEFAULT_ROOT_DEVICE,
+                    ),
+                    label=f"aws ec2 run-instances ({name})",
+                    timeout=900,
+                    policy=NO_RETRIES,
+                    dry_run=cfg.dry_run,
+                    parse_json=True,
+                )
+                break
+            except (CloudCliError, OSError) as exc:
+                if (
+                    isinstance(exc, CloudCliError)
+                    and exc.kind == "quota"
+                    and not quota_drained
+                    and active_teardown_pool().pending_count(backend="aws", zone=target_zone) > 0
+                ):
+                    quota_drained = True
+                    print(
+                        f"+ aws: quota limit in {target_zone} with pending background teardowns; "
+                        "waiting for terminations to complete before retrying",
+                        flush=True,
+                    )
+                    active_teardown_pool().wait(backend="aws", zone=target_zone)
+                    continue
+                stockout = (
+                    isinstance(exc, CloudCliError)
+                    and exc.kind == "capacity"
+                    and is_capacity_error(str(exc).split("  stderr: ", 1)[-1], "aws")
+                )
+                monitor.event(
+                    allocation="rejected" if stockout else "uncertain",
+                    reason=exc.kind if isinstance(exc, CloudCliError) else "unknown",
+                    no_worker_created=1 if stockout else None,
+                )
+                if idx + 1 < len(type_candidates) and stockout:
+                    next_type = type_candidates[idx + 1]
+                    print(
+                        f"+ aws: {cand_type} unavailable (capacity); "
+                        f"failing over to {next_type}...",
+                        flush=True,
+                    )
+                    failed_over = True
+                    break
+                if stockout:
+                    raise CapacityExhausted(str(exc), attempts=idx + 1, waited_seconds=0) from exc
+                raise ProvisioningError(str(exc)) from exc
+        if failed_over:
+            continue
+        try:
+            instance_id = _instance_id_from(created, dry_run=cfg.dry_run)
+            if cfg.placement and not cfg.dry_run:
+                assert isinstance(created, dict)
+                _verify_instance(cfg, created["Instances"][0], name, instance_id, cand_type)
+        except ProvisioningError:
+            monitor.event(allocation="uncertain", no_worker_created=None)
+            raise
+        state.update(instance_id=instance_id, machine=cand_type)
+        break
+    instance_id = state["instance_id"]
+    if not instance_id:
+        raise ProvisioningError("No EC2 instance was confirmed")
+    zone = created["Instances"][0].get("Placement", {}).get("AvailabilityZone") if created else None
+    state["zone"] = zone
+    monitor.event(allocated=True, zone=zone)
+    try:
+        _wait_running(cfg, instance_id)
+        ip = _public_ip(cfg, instance_id)
+    except (CloudCliError, OSError) as exc:
+        raise ProvisioningError(str(exc)) from exc
+    # The target is only knowable after the box exists, so the options
+    # travel back with it.
+    connection = (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
+    if worker is not None:
+        state.update(ip=ip, zone=zone)
+        worker.meta = state
+        worker.allocated_at = time.time()
+        worker.release = release_fn
+        worker.connection = connection
+    return connection
+
+
+def _release_aws_worker(
+    cfg,
+    state: dict,
+    *,
+    name: str,
+    confirm: bool = False,
+    preserve: bool = False,
+    allow_async: bool = False,
+) -> bool:
+    """Release an EC2 instance synchronously or via TeardownPool (#521)."""
+    from runplz.teardown import active_teardown_pool, is_async_teardown_active
+
+    finish = replace(cfg, on_finish="stop") if preserve else cfg
+    instance_id = state["instance_id"]
+    machine = state["machine"]
+    zone = state.get("zone") or cfg.region
+    if (
+        allow_async
+        and not preserve
+        and not cfg.dry_run
+        and finish.on_finish != "leave"
+        and instance_id is not None
+        and is_async_teardown_active(finish)
+    ):
+        monitor.event(teardown="requested")
+        reporter = monitor.capture_teardown_reporter()
+        active_teardown_pool().submit(
+            backend="aws",
+            target=instance_id,
+            action=finish.on_finish,
+            zone=zone,
+            release_fn=lambda: bool(
+                apply_on_finish(finish, instance_id, name=name, machine=machine, confirm=confirm)
+            ),
+            reporter=reporter,
+        )
+        return True
+    return apply_on_finish(finish, instance_id, name=name, machine=machine, confirm=confirm)
+
+
 def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease=None):
     cfg = resolve_backend_config(app, "aws", function)
     if not (cfg.key_name or "").strip():
@@ -196,124 +417,32 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         flush=True,
     )
 
-    def provision():
-        from runplz.planning import hardware
-
-        if reused and worker is not None:
-            monitor.event(
-                "provisioning",
-                machine=state["machine"],
-                region=cfg.region,
-                zone=state["zone"],
-                provisioning="spot" if cfg.spot else "on_demand",
-                **hardware("aws", state["machine"], None),
-            )
-            monitor.event(
-                allocation="reused", allocated_at=worker.allocated_at, no_worker_created=0
-            )
-            return worker.connection
-        ami = cfg.ami or resolve_ami(cfg, placement)
-        created = None
-
-        for idx, cand_type in enumerate(type_candidates):
-            monitor.event(
-                "provisioning",
-                machine=cand_type,
-                provisioning="spot" if cfg.spot else "on_demand",
-                capacity_attempts=idx + 1,
-                region=cfg.region,
-                zone=cfg.placement.zone if cfg.placement else None,
-                zone_id=cfg.placement.zone_id if cfg.placement else None,
-                **hardware("aws", cand_type, None),
-            )
-            if cfg.placement:
-                cfg.placement.validate(live=not cfg.dry_run)
-            try:
-                created = run_cli(
-                    build_run_instances_command(
-                        cfg,
-                        placement,
-                        name=name,
-                        instance_type=cand_type,
-                        ami=ami,
-                        # Known only for the AMIs runplz resolves itself.
-                        root_device=None if cfg.ami else DEFAULT_ROOT_DEVICE,
-                    ),
-                    label=f"aws ec2 run-instances ({name})",
-                    timeout=900,
-                    policy=NO_RETRIES,
-                    dry_run=cfg.dry_run,
-                    parse_json=True,
-                )
-            except (CloudCliError, OSError) as exc:
-                stockout = (
-                    isinstance(exc, CloudCliError)
-                    and exc.kind == "capacity"
-                    and is_capacity_error(str(exc).split("  stderr: ", 1)[-1], "aws")
-                )
-                monitor.event(
-                    allocation="rejected" if stockout else "uncertain",
-                    reason=exc.kind if isinstance(exc, CloudCliError) else "unknown",
-                    no_worker_created=1 if stockout else None,
-                )
-                if idx + 1 < len(type_candidates) and stockout:
-                    next_type = type_candidates[idx + 1]
-                    print(
-                        f"+ aws: {cand_type} unavailable (capacity); "
-                        f"failing over to {next_type}...",
-                        flush=True,
-                    )
-                    continue
-                if stockout:
-                    raise CapacityExhausted(str(exc), attempts=idx + 1, waited_seconds=0) from exc
-                raise ProvisioningError(str(exc)) from exc
-            try:
-                instance_id = _instance_id_from(created, dry_run=cfg.dry_run)
-                if cfg.placement and not cfg.dry_run:
-                    _verify_instance(cfg, created["Instances"][0], name, instance_id, cand_type)
-            except ProvisioningError:
-                monitor.event(allocation="uncertain", no_worker_created=None)
-                raise
-            state.update(instance_id=instance_id, machine=cand_type)
-            break
-        instance_id = state["instance_id"]
-        if not instance_id:
-            raise ProvisioningError("No EC2 instance was confirmed")
-        zone = (
-            created["Instances"][0].get("Placement", {}).get("AvailabilityZone")
-            if created
-            else None
-        )
-        monitor.event(allocated=True, zone=zone)
-        try:
-            _wait_running(cfg, instance_id)
-            ip = _public_ip(cfg, instance_id)
-        except (CloudCliError, OSError) as exc:
-            raise ProvisioningError(str(exc)) from exc
-        # The target is only knowable after the box exists, so the options
-        # travel back with it.
-        connection = (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
-        if worker is not None:
-            state.update(ip=ip, zone=zone)
-            worker.meta = state
-            worker.allocated_at = time.time()
-            worker.release = release
-            worker.connection = connection
-        return connection
-
-    def release(preserve=False):
-        finish = replace(cfg, on_finish="stop") if preserve else cfg
-        return apply_on_finish(
-            finish,
-            state["instance_id"],
+    def release(preserve=False, *, allow_async=False):
+        return _release_aws_worker(
+            cfg,
+            state,
             name=name,
-            machine=state["machine"],
             confirm=worker is not None,
+            preserve=preserve,
+            allow_async=allow_async,
+        )
+
+    def provision():
+        return _allocate_aws_worker(
+            cfg,
+            placement,
+            name=name,
+            type_candidates=type_candidates,
+            state=state,
+            reused=reused,
+            worker=worker,
+            release_fn=release,
         )
 
     def teardown():
         if worker is None or worker.connection is None:
-            release()
+            allow_async = sys.exc_info()[0] is None and worker is None
+            release(allow_async=allow_async)
 
     if cfg.dry_run:
         # Show the whole command sequence without creating or dispatching
@@ -323,49 +452,6 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         teardown()
         print("+ [dry-run] nothing was created; no dispatch attempted", flush=True)
         return
-
-    def classify_termination():
-        instance_id = state["instance_id"]
-        if not cfg.spot or not instance_id:
-            return None
-        r = subprocess.run(
-            [
-                "aws",
-                "ec2",
-                "describe-instances",
-                "--region",
-                cfg.region,
-                *_profile(cfg),
-                "--instance-ids",
-                instance_id,
-                "--output",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if r.returncode != 0:
-            return None
-        try:
-            payload = json.loads(r.stdout)
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        for res in payload.get("Reservations", []):
-            for inst in res.get("Instances", []):
-                reason_code = str((inst.get("StateReason") or {}).get("Code", ""))
-                state_name = str((inst.get("State") or {}).get("Name", "")).lower()
-                if "spot" in reason_code.lower() or state_name in (
-                    "shutting-down",
-                    "terminated",
-                    "stopping",
-                    "stopped",
-                ):
-                    return "PREEMPTED"
-        return None
 
     run_on_provisioned_vm(
         app=app,
@@ -384,7 +470,11 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         max_inactivity_seconds=cfg.max_inactivity_seconds,
         inactivity_action=cfg.inactivity_action,
         ssh_ready_wait_seconds=cfg.ssh_ready_wait_seconds,
-        classify_termination=classify_termination if cfg.spot else None,
+        classify_termination=(
+            (lambda: _classify_aws_spot_termination(cfg, state["instance_id"]))
+            if cfg.spot
+            else None
+        ),
     )
 
 
@@ -730,6 +820,8 @@ def apply_on_finish(cfg, instance_id, *, name: str, machine=None, confirm=False)
             )
             released = True
             monitor.event(teardown="released")
+        elif not cfg.dry_run:
+            released = True
 
     apply_teardown(
         on_finish=cfg.on_finish,

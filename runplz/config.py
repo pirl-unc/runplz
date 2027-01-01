@@ -102,6 +102,9 @@ class BrevConfig:
     # default because legitimate build/download phases can be quiet.
     max_inactivity_seconds: Optional[int] = None
     inactivity_action: str = "diagnose"
+    # When True, normal completion triggers VM stop/delete in a bounded
+    # background thread pool so downstream stages start immediately (#521).
+    async_teardown: bool = False
     # How long to wait for the freshly-provisioned Brev box to become
     # SSH-reachable before giving up. Default 1800s (30 min) covers
     # 8×A100/H100 cold boots on Denvr / OCI (observed 15-18 min). Bump
@@ -332,6 +335,9 @@ class GcpConfig:
     # default because an ephemeral box nothing will reuse is a pure
     # billing leak if left running.
     on_finish: str = "delete"
+    # When True, verified completions trigger VM stop/delete in a bounded
+    # background thread pool so downstream stages start immediately (#521).
+    async_teardown: bool = False
     # Launch the workload detached and return immediately without holding SSH
     # open. When True, `on_finish` (`delete`/`stop`) is delegated to the VM
     # itself via a post-exit cleanup hook with a seven-day provider limit
@@ -532,6 +538,7 @@ class AwsConfig:
     # Spot capacity. Cheaper, can be reclaimed mid-run. No retry loop yet.
     spot: bool = False
     on_finish: str = "delete"
+    async_teardown: bool = False
     use_docker: bool = True
     max_runtime_seconds: Optional[int] = None
     # Same watchdog as the other three remote configs; see GcpConfig.
@@ -956,6 +963,9 @@ def _validate_remote_common(
             f"{cls_name}.ssh_ready_wait_seconds must be a positive int; "
             f"got {cfg.ssh_ready_wait_seconds!r}."
         )
+    async_td = getattr(cfg, "async_teardown", False)
+    if not isinstance(async_td, bool):
+        raise ValueError(f"{cls_name}.async_teardown must be a bool; got {async_td!r}.")
 
 
 BACKEND_CONFIG_TYPES: dict[str, type[Any]] = {

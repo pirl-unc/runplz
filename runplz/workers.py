@@ -337,13 +337,25 @@ class WorkerPool:
             for worker in workers:
                 worker.prefetch_cancel.set()
         try:
-            for worker in workers:
-                self._expire(worker)
+            self._expire_many(workers)
         finally:
             self._executor.shutdown(wait=True, cancel_futures=True)
             for worker in workers:
                 worker.transfers.shutdown(wait=True, cancel_futures=True)
             self.app.worker_pool = None
+
+    def _expire_many(self, workers):
+        if len(workers) <= 1:
+            for worker in workers:
+                self._expire(worker)
+            return
+        with ThreadPoolExecutor(
+            max_workers=min(8, len(workers)),
+            thread_name_prefix="runplz-pool-retire",
+        ) as pool:
+            futures = [pool.submit(self._expire, worker) for worker in workers]
+            for fut in futures:
+                fut.result()
 
     def _expired(self, worker):
         now = time.monotonic()
@@ -352,18 +364,64 @@ class WorkerPool:
     def _retire(self, worker, *, preserve=False, current=False):
         worker.prefetch_cancel.set()
         worker.transfers.shutdown(wait=False, cancel_futures=True)
+        cfg = worker.key[0] if isinstance(worker.key, tuple) and worker.key else None
+        preserve = preserve and self.policy.preserve_on_error
+        from runplz import monitor
+        from runplz.teardown import active_teardown_pool, is_async_teardown_active
+
+        if worker.release and not preserve and is_async_teardown_active(cfg):
+            release_fn = worker.release
+            receipts = list(worker.receipts)
+            meta = worker.meta or {}
+            backend = self.app._backend or "worker"
+            target = (
+                meta.get("instance") or meta.get("instance_id") or meta.get("name") or worker.id
+            )
+            zone = meta.get("zone")
+            action = getattr(cfg, "on_finish", "delete")
+            reporter = monitor.capture_teardown_reporter() if current else None
+            if current:
+                monitor.event(teardown="requested")
+            for path in receipts:
+                monitor.observe(path, teardown="requested")
+
+            def _on_done(ok: bool) -> None:
+                for path in receipts:
+                    monitor.observe(path, teardown="released" if ok else "failed")
+                if not ok:
+                    with self._lock:
+                        self._unconfirmed_worker = worker.id
+                        self._lock.notify_all()
+
+            try:
+                active_teardown_pool().submit(
+                    backend=backend,
+                    target=str(target),
+                    action=str(action),
+                    zone=zone,
+                    release_fn=lambda: bool(release_fn(False)),
+                    reporter=reporter,
+                    on_done=_on_done,
+                )
+            except Exception:
+                # Fall back to synchronous teardown if submission failed.
+                pass
+            else:
+                with self._lock:
+                    if worker in self._workers:
+                        self._workers.remove(worker)
+                    self._lock.notify_all()
+                return
+
         released = worker.release is None
         try:
             if worker.release:
                 # Only the current call owns synchronous teardown events. An
                 # evicted or idle VM can belong to a different invocation.
-                preserve = preserve and self.policy.preserve_on_error
                 if current:
                     released = worker.release(preserve)
                 else:
                     released = contextvars.Context().run(worker.release, preserve)
-                from runplz import monitor
-
                 for path in worker.receipts:
                     monitor.observe(path, teardown="released" if released else "failed")
         finally:
@@ -373,7 +431,8 @@ class WorkerPool:
                 # The just-completed call must not be retried for this.
                 if not released:
                     self._unconfirmed_worker = worker.id
-                self._workers.remove(worker)
+                if worker in self._workers:
+                    self._workers.remove(worker)
                 self._lock.notify_all()
 
     def _expire(self, worker):
@@ -391,8 +450,7 @@ class WorkerPool:
         """Retire all idle workers past their deadline immediately."""
         with self._lock:
             workers = list(self._workers)
-        for worker in workers:
-            self._expire(worker)
+        self._expire_many(workers)
 
     def _acquire(self, key, lifetime, *, warm):
         with self._lock:

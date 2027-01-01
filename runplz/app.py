@@ -1653,6 +1653,24 @@ class App:
 
         return WorkerPool(self, WorkerReuse(**limits))
 
+    def teardown_scope(self, *, max_workers: int = 8):
+        """Enable non-blocking parallel VM teardown and confirm all deletions on exit (#521)."""
+        from runplz.teardown import teardown_scope
+
+        return teardown_scope(max_workers=max_workers)
+
+    def wait_for_teardowns(
+        self,
+        timeout: Optional[float] = None,
+        *,
+        backend: Optional[str] = None,
+        zone: Optional[str] = None,
+    ):
+        """Wait for all pending background VM teardowns to complete (#521)."""
+        from runplz.teardown import wait_for_teardowns
+
+        return wait_for_teardowns(timeout=timeout, backend=backend, zone=zone)
+
     def bind(
         self,
         backend: str,

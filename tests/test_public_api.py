@@ -36,6 +36,7 @@ PUBLIC_MODULES = (
         "runplz.preconditions",
         "runplz.prices",
         "runplz.workers",
+        "runplz.teardown",
         "runplz.storage.retention",
         "runplz.storage.ranges",
         "runplz.quota",

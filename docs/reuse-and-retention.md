@@ -337,3 +337,28 @@ Soft delete, retention locks, lifecycle rules and noncurrent versions can
 delay or prevent reclamation. Deleting a current S3 version can expose an
 older version. Configure bucket policy separately and ensure it cannot
 expire live inputs or diagnostic copies earlier than intended.
+
+## Non-blocking and parallel VM teardown
+
+By default, attached cloud runs wait for `gcloud compute instances delete`,
+`aws ec2 terminate-instances`, or `brev delete` before returning to the caller.
+In multi-wave DAGs, wrap the driver in `with app.teardown_scope():` (or
+`with runplz.teardown_scope():`) or set `async_teardown=True` on `GcpConfig`,
+`AwsConfig`, or `BrevConfig` so verified runs return immediately while VM
+deletions execute in parallel in a bounded background pool:
+
+```python
+with app.teardown_scope() as teardowns:
+    wave1 = stage1.spawn()
+    wave1.get()  # returns as soon as outputs are verified; VM deletes in background
+    wave2 = stage2.spawn()
+    wave2.get()
+# Scope exit confirms every VM and disk deletion completed before returning.
+```
+
+You can also drain pending deletions explicitly with
+`runplz.wait_for_teardowns(timeout=..., backend=..., zone=...)` (an `atexit`
+hook drains the default pool before process exit). If a subsequent allocation
+hits a provider quota limit in a zone with pending background teardowns, runplz
+drains same-zone deletions and retries that zone automatically. Multi-worker
+`reuse_workers()` pools also retire idle workers in parallel on scope exit.
