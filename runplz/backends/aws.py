@@ -53,6 +53,7 @@ __all__ = [
     "run",
     "resolve_instance_type",
     "resolve_instance_types",
+    "placement_candidates",
     "root_volume_gb",
     "instance_type_has_gpu",
     "resolve_ami",
@@ -209,18 +210,67 @@ def _classify_aws_spot_termination(cfg, instance_id):
     return None
 
 
+def placement_candidates(cfg, function, *, policy=None, rotation_index: int = 0):
+    """Expand EC2 placement candidates from ``function`` / ``cfg`` and optional ``policy``."""
+    from runplz.placement import PlacementCandidate
+
+    if policy is not None and policy.candidates:
+        expanded = policy.expand("aws", [], rotation_index=rotation_index)
+        validated = []
+        for cand in expanded:
+            if not cand.machine:
+                raise ValueError(f"AWS PlacementCandidate requires machine: {cand!r}")
+            validated.append(
+                replace(
+                    cand,
+                    region=cand.region or cfg.region,
+                    subnet_id=cand.subnet_id or cfg.subnet_id,
+                )
+            )
+        return validated
+
+    if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.instance_type:
+        types = resolve_instance_types(cfg, function)
+    else:
+        types = [resolve_instance_type(cfg, function)]
+    subnets = (
+        tuple(dict.fromkeys(s for s in (cfg.subnet_id, *cfg.fallback_subnets) if s))
+        if (cfg.subnet_id or cfg.fallback_subnets)
+        else (None,)
+    )
+    provisioning = "spot" if cfg.spot else "on_demand"
+    defaults = [
+        PlacementCandidate(
+            provider="aws",
+            machine=inst_type,
+            region=cfg.region,
+            zone=cfg.placement.zone if cfg.placement else None,
+            subnet_id=subnet,
+            provisioning=provisioning,
+        )
+        for inst_type in types
+        for subnet in subnets
+    ]
+    if policy is not None:
+        return policy.expand("aws", defaults, rotation_index=rotation_index)
+    return defaults
+
+
 def _allocate_aws_worker(
     cfg,
     placement,
     *,
+    app,
     name: str,
-    type_candidates: list[str],
+    candidates: list,
+    policy,
     state: dict,
     reused: bool,
     worker,
     release_fn,
 ) -> tuple:
-    """Provision or reuse an EC2 worker with capacity failover and quota-drain retry."""
+    """Provision or reuse an EC2 worker via the shared failover_allocate engine (#522)."""
+    from runplz.placement import AttemptOutcome, StockoutLedger, failover_allocate
     from runplz.planning import hardware
     from runplz.teardown import active_teardown_pool
 
@@ -236,106 +286,146 @@ def _allocate_aws_worker(
         monitor.event(allocation="reused", allocated_at=worker.allocated_at, no_worker_created=0)
         return worker.connection
     ami = cfg.ami or resolve_ami(cfg, placement)
-    created = None
-    target_zone = cfg.placement.zone if cfg.placement else cfg.region
+    ledger = getattr(app, "stockout_ledger", None)
+    if ledger is None:
+        ledger = StockoutLedger()
+    wait_budget = (
+        policy.capacity_wait_seconds
+        if policy is not None and policy.capacity_wait_seconds > 0
+        else cfg.capacity_wait_seconds
+    )
+    stockout_cd = policy.stockout_cooldown_seconds if policy is not None else 300.0
+    quota_cd = policy.quota_cooldown_seconds if policy is not None else 60.0
+    failover_on_quota = bool(policy.failover_on_quota) if policy is not None else False
+    has_explicit_policy = policy is not None and bool(policy.candidates or policy.purchase_models)
 
-    for idx, cand_type in enumerate(type_candidates):
-        quota_drained = False
-        failed_over = False
-        while True:
-            monitor.event(
-                "provisioning",
-                machine=cand_type,
-                provisioning="spot" if cfg.spot else "on_demand",
-                capacity_attempts=idx + 1,
-                region=cfg.region,
-                zone=cfg.placement.zone if cfg.placement else None,
-                zone_id=cfg.placement.zone_id if cfg.placement else None,
-                **hardware("aws", cand_type, None),
+    def _drain_same_zone_quota(cand) -> bool:
+        target_zone = cand.zone or (cfg.placement.zone if cfg.placement else cfg.region)
+        if active_teardown_pool().pending_count(backend="aws", zone=target_zone) > 0:
+            print(
+                f"+ aws: quota limit in {target_zone} with pending background teardowns; "
+                "waiting for terminations to complete before retrying",
+                flush=True,
             )
-            if cfg.placement:
-                cfg.placement.validate(live=not cfg.dry_run)
-            try:
-                created = run_cli(
-                    build_run_instances_command(
-                        cfg,
-                        placement,
-                        name=name,
-                        instance_type=cand_type,
-                        ami=ami,
-                        # Known only for the AMIs runplz resolves itself.
-                        root_device=None if cfg.ami else DEFAULT_ROOT_DEVICE,
-                    ),
-                    label=f"aws ec2 run-instances ({name})",
-                    timeout=900,
-                    policy=NO_RETRIES,
-                    dry_run=cfg.dry_run,
-                    parse_json=True,
-                )
-                break
-            except (CloudCliError, OSError) as exc:
-                if (
-                    isinstance(exc, CloudCliError)
-                    and exc.kind == "quota"
-                    and not quota_drained
-                    and active_teardown_pool().pending_count(backend="aws", zone=target_zone) > 0
-                ):
-                    quota_drained = True
-                    print(
-                        f"+ aws: quota limit in {target_zone} with pending background teardowns; "
-                        "waiting for terminations to complete before retrying",
-                        flush=True,
-                    )
-                    active_teardown_pool().wait(backend="aws", zone=target_zone)
-                    continue
-                stockout = (
-                    isinstance(exc, CloudCliError)
-                    and exc.kind == "capacity"
-                    and is_capacity_error(str(exc).split("  stderr: ", 1)[-1], "aws")
-                )
-                monitor.event(
-                    allocation="rejected" if stockout else "uncertain",
-                    reason=exc.kind if isinstance(exc, CloudCliError) else "unknown",
-                    no_worker_created=1 if stockout else None,
-                )
-                if idx + 1 < len(type_candidates) and stockout:
-                    next_type = type_candidates[idx + 1]
-                    print(
-                        f"+ aws: {cand_type} unavailable (capacity); "
-                        f"failing over to {next_type}...",
-                        flush=True,
-                    )
-                    failed_over = True
-                    break
-                if stockout:
-                    raise CapacityExhausted(str(exc), attempts=idx + 1, waited_seconds=0) from exc
-                raise ProvisioningError(str(exc)) from exc
-        if failed_over:
-            continue
+            active_teardown_pool().wait(backend="aws", zone=target_zone)
+            return True
+        return False
+
+    def _try_one(cand, attempt_num, waited_s):
+        cand_type = cand.machine
+        cand_spot = cand.provisioning == "spot"
+        cand_subnet = cand.subnet_id or cfg.subnet_id
+        cand_cfg = replace(
+            cfg,
+            spot=cand_spot,
+            spot_fallback_to_on_demand=False,
+            subnet_id=cand_subnet,
+            placement=cfg.placement if cand_subnet == cfg.subnet_id else None,
+        )
+        monitor.event(
+            "provisioning",
+            machine=cand_type,
+            provisioning="spot" if cand_spot else "on_demand",
+            capacity_attempts=attempt_num,
+            capacity_wait_seconds=waited_s,
+            region=cand_cfg.region,
+            zone=cand.zone or (cand_cfg.placement.zone if cand_cfg.placement else None),
+            zone_id=cand_cfg.placement.zone_id if cand_cfg.placement else None,
+            **hardware("aws", cand_type, None),
+        )
+        if cand_cfg.placement:
+            cand_cfg.placement.validate(live=not cand_cfg.dry_run)
         try:
-            instance_id = _instance_id_from(created, dry_run=cfg.dry_run)
-            if cfg.placement and not cfg.dry_run:
+            created = run_cli(
+                build_run_instances_command(
+                    cand_cfg,
+                    placement,
+                    name=name,
+                    instance_type=cand_type,
+                    ami=ami,
+                    # Known only for the AMIs runplz resolves itself.
+                    root_device=None if cand_cfg.ami else DEFAULT_ROOT_DEVICE,
+                ),
+                label=f"aws ec2 run-instances ({name})",
+                timeout=900,
+                policy=NO_RETRIES,
+                dry_run=cand_cfg.dry_run,
+                parse_json=True,
+            )
+        except (CloudCliError, OSError) as exc:
+            if isinstance(exc, CloudCliError) and exc.kind == "quota":
+                monitor.event(allocation="rejected", reason="quota")
+                return AttemptOutcome("quota", error=ProvisioningError(str(exc)))
+            stockout = (
+                isinstance(exc, CloudCliError)
+                and exc.kind == "capacity"
+                and is_capacity_error(str(exc).split("  stderr: ", 1)[-1], "aws")
+            )
+            monitor.event(
+                allocation="rejected" if stockout else "uncertain",
+                reason=exc.kind if isinstance(exc, CloudCliError) else "unknown",
+                no_worker_created=1 if stockout else None,
+            )
+            if stockout:
+                print(f"+ aws: {cand.display()} unavailable (capacity)", flush=True)
+                return AttemptOutcome("capacity", error=exc)
+            raise ProvisioningError(str(exc)) from exc
+        try:
+            instance_id = _instance_id_from(created, dry_run=cand_cfg.dry_run)
+            if cand_cfg.placement and not cand_cfg.dry_run:
                 assert isinstance(created, dict)
-                _verify_instance(cfg, created["Instances"][0], name, instance_id, cand_type)
+                _verify_instance(cand_cfg, created["Instances"][0], name, instance_id, cand_type)
         except ProvisioningError:
             monitor.event(allocation="uncertain", no_worker_created=None)
             raise
-        state.update(instance_id=instance_id, machine=cand_type)
-        break
-    instance_id = state["instance_id"]
+        return AttemptOutcome("allocated", value=(cand_cfg, cand_type, instance_id, created))
+
+    try:
+        _, (chosen_cfg, chosen_type, instance_id, created), _, _ = failover_allocate(
+            candidates,
+            try_candidate=_try_one,
+            ledger=ledger,
+            capacity_wait_seconds=wait_budget,
+            stockout_cooldown_seconds=stockout_cd,
+            quota_cooldown_seconds=quota_cd,
+            failover_on_quota=failover_on_quota,
+            on_quota_wait=_drain_same_zone_quota,
+            provider_label="aws",
+        )
+    except CapacityExhausted as spot_exc:
+        if cfg.spot and cfg.spot_fallback_to_on_demand and not has_explicit_policy:
+            on_demand_cands = [replace(c, provisioning="on_demand") for c in candidates]
+            print("+ aws: Spot capacity exhausted; falling back to on-demand", flush=True)
+            _, (chosen_cfg, chosen_type, instance_id, created), _, _ = failover_allocate(
+                on_demand_cands,
+                try_candidate=_try_one,
+                ledger=ledger,
+                capacity_wait_seconds=0,
+                stockout_cooldown_seconds=stockout_cd,
+                quota_cooldown_seconds=quota_cd,
+                failover_on_quota=failover_on_quota,
+                on_quota_wait=_drain_same_zone_quota,
+                provider_label="aws",
+                prior_attempts=spot_exc.attempts,
+                prior_waited_seconds=spot_exc.waited_seconds,
+            )
+        else:
+            raise
+
+    state.update(instance_id=instance_id, machine=chosen_type)
     if not instance_id:
         raise ProvisioningError("No EC2 instance was confirmed")
     zone = created["Instances"][0].get("Placement", {}).get("AvailabilityZone") if created else None
     state["zone"] = zone
     monitor.event(allocated=True, zone=zone)
     try:
-        _wait_running(cfg, instance_id)
-        ip = _public_ip(cfg, instance_id)
+        _wait_running(chosen_cfg, instance_id)
+        ip = _public_ip(chosen_cfg, instance_id)
     except (CloudCliError, OSError) as exc:
         raise ProvisioningError(str(exc)) from exc
     # The target is only knowable after the box exists, so the options
     # travel back with it.
-    connection = (f"{cfg.ssh_user}@{ip}", SshOptions(identity_file=cfg.ssh_key_path))
+    connection = (f"{chosen_cfg.ssh_user}@{ip}", SshOptions(identity_file=chosen_cfg.ssh_key_path))
     if worker is not None:
         state.update(ip=ip, zone=zone)
         worker.meta = state
@@ -404,11 +494,14 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
 
     reused = worker is not None and worker.connection is not None
     name = worker.meta["name"] if reused else make_instance_name(app.name, function.name)
-    if len(gpu_candidates(getattr(function, "gpu", None))) > 1 and not cfg.instance_type:
-        type_candidates = resolve_instance_types(cfg, placement)
-    else:
-        type_candidates = [resolve_instance_type(cfg, placement)]
-    instance_type = type_candidates[0]
+    policy = (
+        app.resolve_placement_policy("aws", function)
+        if hasattr(app, "resolve_placement_policy")
+        else cfg.placement_policy
+    )
+    rotation = app.next_placement_rotation() if hasattr(app, "next_placement_rotation") else 0
+    candidates = placement_candidates(cfg, placement, policy=policy, rotation_index=rotation)
+    instance_type = candidates[0].machine
     state = worker.meta if reused else {"instance_id": None, "machine": None, "name": name}
 
     print(
@@ -431,8 +524,10 @@ def _run(app, function, args, kwargs, outputs_dir, placement, worker=None, lease
         return _allocate_aws_worker(
             cfg,
             placement,
+            app=app,
             name=name,
-            type_candidates=type_candidates,
+            candidates=candidates,
+            policy=policy,
             state=state,
             reused=reused,
             worker=worker,

@@ -68,6 +68,7 @@ from runplz.errors import (
 )
 from runplz.image import Image, ImageOp
 from runplz.performance import Workload
+from runplz.placement import PlacementCandidate, PlacementPolicy, StockoutLedger
 from runplz.runs import DetachedRun, reattach
 from runplz.teardown import TeardownPool, TeardownRecord, teardown_scope, wait_for_teardowns
 from runplz.version import __version__
@@ -80,6 +81,9 @@ __all__ = [
     "Accelerator",
     "Device",
     "Workload",
+    "PlacementCandidate",
+    "PlacementPolicy",
+    "StockoutLedger",
     "Function",
     "Retries",
     "ShardResult",

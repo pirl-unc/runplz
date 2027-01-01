@@ -75,6 +75,7 @@ from runplz.errors import (
 )
 from runplz.experiments import ExperimentArchive
 from runplz.image import Image
+from runplz.placement import PlacementPolicy, StockoutLedger, resolve_placement_policy
 from runplz.preconditions import PRECONDITION_KEYS
 
 DEFAULT_MAP_MAX_CONCURRENCY = 32
@@ -597,6 +598,7 @@ class Function:
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
         retries: Union[int, Retries] = 0,
         stage: Optional[str] = None,
+        placement_policy: Optional[PlacementPolicy] = None,
     ):
         fn_name: str = getattr(fn, "__name__")
         resolved_min_gpus = 1 if min_gpus is None else min_gpus
@@ -607,8 +609,11 @@ class Function:
                 raise ValueError("Use accelerator instead of gpu, min_gpus or min_gpu_memory")
         if workload is not None and not isinstance(workload, performance.Workload):
             raise TypeError("Expected workload=Workload(...)")
+        if placement_policy is not None and not isinstance(placement_policy, PlacementPolicy):
+            raise TypeError("Expected placement_policy=PlacementPolicy(...)")
         self.workload = workload
         self.accelerator = accelerator
+        self.placement_policy = placement_policy
         normalized_gpu = _normalize_gpu_spec(fn_name, gpu)
         _validate_resources(
             fn_name=fn_name,
@@ -674,6 +679,7 @@ class Function:
             "secrets",
             "backend_config",
             "retries",
+            "placement_policy",
         }
         unknown = sorted(set(overrides) - allowed)
         if unknown:
@@ -719,6 +725,7 @@ class Function:
             backend_config=merged_bc,
             retries=retries_arg,
             stage=overrides.get("stage", self.stage),
+            placement_policy=overrides.get("placement_policy", self.placement_policy),
         )
         clone.module_file = self.module_file
         return clone
@@ -732,7 +739,12 @@ class Function:
         if self.app.worker_pool:
             raise ValueError("Cannot change backend in a worker scope")
         configs = {key: getattr(self.app, key) for key in BACKEND_CONFIG_ATTRS.values()}
-        app = App(self.app.name, **configs)
+        app = App(
+            self.app.name,
+            placement_policy=self.app.placement_policy,
+            stockout_ledger=self.app.stockout_ledger,
+            **configs,
+        )
         clone = self.with_options()
         clone.app = app
         app.functions[clone.name] = clone
@@ -1459,9 +1471,18 @@ class App:
         cloudflare_config: Optional[CloudflareConfig] = None,
         slurm_config: Optional[SlurmConfig] = None,
         experiment_archive: Optional[ExperimentArchive] = None,
+        placement_policy: Optional[PlacementPolicy] = None,
+        stockout_ledger: Optional[StockoutLedger] = None,
     ):
+        if placement_policy is not None and not isinstance(placement_policy, PlacementPolicy):
+            raise TypeError("Expected placement_policy=PlacementPolicy(...)")
+        if stockout_ledger is not None and not isinstance(stockout_ledger, StockoutLedger):
+            raise TypeError("Expected stockout_ledger=StockoutLedger(...)")
         self.name = name
         self.experiment_archive = experiment_archive
+        self.placement_policy = placement_policy
+        self.stockout_ledger = stockout_ledger if stockout_ledger is not None else StockoutLedger()
+        self._placement_rotation = 0
         self._archive_spawns: Optional[list[concurrent.futures.Future]] = None
         self.brev_config = brev_config or BrevConfig()
         self.modal_config = modal_config or ModalConfig()
@@ -1542,6 +1563,7 @@ class App:
         backend_config: Optional[Mapping[str, Mapping[str, Any]]] = None,
         retries: Union[int, Retries] = 0,
         stage: Optional[str] = None,
+        placement_policy: Optional[PlacementPolicy] = None,
     ):
         def decorator(fn: Callable) -> Function:
             f = Function(
@@ -1566,6 +1588,7 @@ class App:
                 backend_config=backend_config,
                 retries=retries,
                 stage=stage,
+                placement_policy=placement_policy,
             )
             self.functions[f.name] = f
             return f
@@ -1927,6 +1950,19 @@ class App:
     def resolve_config(self, backend: str, function: Optional[Function] = None) -> Any:
         """Return the effective backend config for ``(self, backend, function)``."""
         return resolve_backend_config(self, backend, function)
+
+    def resolve_placement_policy(
+        self, backend: str, function: Optional[Function] = None
+    ) -> Optional[PlacementPolicy]:
+        """Return the effective :class:`PlacementPolicy` for ``(self, backend, function)``."""
+        return resolve_placement_policy(self, backend, function)
+
+    def next_placement_rotation(self) -> int:
+        """Return a monotonically increasing index used to rotate zones across shards."""
+        with self._spawn_lock:
+            idx = self._placement_rotation
+            self._placement_rotation += 1
+            return idx
 
     def _is_detached_dispatch(
         self, call_kwargs: Mapping[str, Any], function: Optional[Function] = None
