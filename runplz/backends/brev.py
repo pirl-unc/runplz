@@ -16,6 +16,7 @@ import math
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -244,7 +245,26 @@ def _run(app, function, args, kwargs, instance, outputs_dir, placement, worker=N
                 flush=True,
             )
         elif worker is None:
-            _apply_on_finish(instance=instance, cfg=cfg, expected_id=created_id)
+            from runplz.teardown import active_teardown_pool, is_async_teardown_active
+
+            if (
+                sys.exc_info()[0] is None
+                and cfg.on_finish != "leave"
+                and is_async_teardown_active(cfg)
+            ):
+                monitor.event(teardown="requested")
+                reporter = monitor.capture_teardown_reporter()
+                active_teardown_pool().submit(
+                    backend="brev",
+                    target=instance,
+                    action=cfg.on_finish,
+                    release_fn=lambda: bool(
+                        _apply_on_finish(instance=instance, cfg=cfg, expected_id=created_id)
+                    ),
+                    reporter=reporter,
+                )
+            else:
+                _apply_on_finish(instance=instance, cfg=cfg, expected_id=created_id)
 
     # `brev create` has its own wait-for-ready loop, but on some providers
     # (8-GPU boxes, slow pull of large container images) it returns before

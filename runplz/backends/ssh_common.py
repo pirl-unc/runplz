@@ -4165,6 +4165,319 @@ class DispatchResult:
     failure_tail: str = ""
 
 
+def _prepare_dispatch_storage_and_scratch(
+    *,
+    function,
+    backend: str,
+    mode: str,
+    target: str,
+    remote_run: RemoteRunContext,
+    secret_env: dict[str, str],
+    ssh_opts: Optional[SshOptions],
+    packed: bool,
+    worker,
+    lease,
+) -> tuple[Any, list[Any], list[str], Optional[str], Optional[str]]:
+    """Resolve volumes, stage secrets, and prepare NVMe scratch / worker cache mounts."""
+    from runplz.storage.runtime import (
+        function_local_nvme_gb,
+        function_volumes,
+        resolve_host_bind_mount,
+    )
+    from runplz.storage.volumes import resolve_volumes
+
+    resolved_volumes = resolve_volumes(backend, function_volumes(function), fn_name=function.name)
+    mount_volumes = [rv for rv in resolved_volumes if rv.delivery == "mount"]
+    staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
+    bind_mounts: list[str] = []
+    if mount_volumes:
+        if mode != "docker":
+            raise ValueError(
+                f"{function.name}: native shared/worker mounts on backend={backend!r} "
+                "require Docker mode (use_docker=True) or volume mode='stage'."
+            )
+        for rv in mount_volumes:
+            bind_mounts.append(resolve_host_bind_mount(rv, worker_id=target))
+
+    secrets_file_shell: Optional[str] = None
+    if secret_env:
+        secrets_file_shell = f"{remote_run.run_root_shell}/.secrets.env"
+        _stage_remote_secrets_file(
+            target,
+            secrets_file_shell,
+            secret_env,
+            docker_format=(mode == "docker"),
+            ssh_opts=ssh_opts,
+        )
+
+    scratch_host_dir: Optional[str] = None
+    if packed:
+        scratch_host_dir = worker.scratch
+    elif function_local_nvme_gb(function) is not None:
+        scratch_host_dir = prepare_local_nvme_scratch(
+            target, remote_run=remote_run, ssh_opts=ssh_opts
+        )
+    if lease:
+        root = f"{scratch_host_dir or '/var/tmp'}/runplz-{lease['id']}"
+        prestaged = lease.get("prestage_cache")
+        if prestaged or any(v.lifetime == "cache" for v in staged_volumes):
+            cache = prestaged or worker_cache_dir(lease["id"], scratch_host_dir)
+            if mode == "docker":
+                bind_mounts.append(f"{cache}:/runplz-cache:rw")
+                cache = "/runplz-cache"
+            env = {**function.env, "RUNPLZ_INPUT_CACHE": cache}
+            if prestaged:
+                env["RUNPLZ_PRESTAGE_CACHE"] = cache
+            function = function.with_options(env=env)
+        if lease["shared"] or scratch_host_dir:
+            directory = "shared" if lease["shared"] else remote_run.run_id
+            scratch_host_dir = f"{root}/{directory}"
+    if scratch_host_dir and mode == "docker":
+        bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
+    return function, staged_volumes, bind_mounts, secrets_file_shell, scratch_host_dir
+
+
+def _execute_dispatch_mode(
+    *,
+    app,
+    function,
+    args: list,
+    kwargs: dict,
+    target: str,
+    rel_script: Path,
+    mode: str,
+    remote_run: RemoteRunContext,
+    max_runtime_seconds: Optional[int],
+    max_inactivity_seconds: Optional[int],
+    inactivity_action: str,
+    ssh_opts: Optional[SshOptions],
+    skip_image_build: bool,
+    image_build_run_id: Optional[str],
+    detach: bool,
+    post_exit_hook: Optional[str],
+    staged_volumes: list[Any],
+    bind_mounts: list[str],
+    secrets_file_shell: Optional[str],
+    scratch_host_dir: Optional[str],
+    packed: bool,
+    worker,
+    lease,
+    native,
+    set_container_name: Callable[[str], None],
+) -> tuple[Optional[int], bool]:
+    """Run the remote workload in ``container``, ``docker``, or ``native`` mode."""
+    if mode == "container":
+        exit_code = run_container_mode(
+            target=target,
+            function=function,
+            rel_script=str(rel_script),
+            args=args,
+            kwargs=kwargs,
+            remote_run=remote_run,
+            max_runtime_seconds=max_runtime_seconds,
+            max_inactivity_seconds=max_inactivity_seconds,
+            inactivity_action=inactivity_action,
+            ssh_opts=ssh_opts,
+            staged_volumes=staged_volumes,
+            secrets_file_shell=secrets_file_shell,
+            scratch_path=scratch_host_dir,
+            detach=detach,
+            post_exit_hook=post_exit_hook,
+        )
+        return exit_code, bool(detach and exit_code is None)
+
+    if mode == "docker":
+        if packed:
+            gpu_flag = ""
+            if function.gpu or function.min_gpu_memory:
+                count = function.min_gpus
+                start = lease["slot"] * count
+                devices = ",".join(str(i) for i in range(start, start + count))
+                # Docker parses --gpus as CSV, including the inner quotes.
+                gpu_flag = "--gpus " + shlex.quote(f'"device={devices}"')
+            with worker.build_lock:
+                if remote_run.image_id not in worker.built_images:
+                    build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+                    worker.built_images.add(remote_run.image_id)
+        else:
+            ensure_docker(target, ssh_opts=ssh_opts)
+            gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
+        container_name = make_container_name(function.name)
+        set_container_name(container_name)
+        if not packed and not skip_image_build:
+            build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
+        prev_launch_attempted = worker.launch_attempted if worker is not None else False
+        if worker is not None:
+            # A lost launch reply can still mean recoverable output.
+            worker.launch_attempted = True
+        try:
+            run_container_detached(
+                target=target,
+                container_name=container_name,
+                function=function,
+                rel_script=str(rel_script),
+                args=args,
+                kwargs=kwargs,
+                gpu_flag=gpu_flag,
+                app_name=app.name,
+                remote_run=remote_run,
+                image_build_run_id=image_build_run_id if skip_image_build else None,
+                ssh_opts=ssh_opts,
+                staged_volumes=staged_volumes,
+                bind_mounts=bind_mounts,
+                secrets_file_shell=secrets_file_shell,
+                scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
+                post_exit_hook=post_exit_hook,
+            )
+        except Exception as exc:
+            from runplz.errors import ContainerLaunchError
+
+            if worker is not None and isinstance(exc, ContainerLaunchError):
+                # Confirmed non-transport container launch failure: this container
+                # never started, so a fresh VM has no job output to preserve.
+                worker.launch_attempted = prev_launch_attempted
+            raise
+        if detach:
+            return None, True
+        exit_code = stream_and_wait(
+            target,
+            container_name,
+            max_runtime_seconds=max_runtime_seconds,
+            max_inactivity_seconds=max_inactivity_seconds,
+            inactivity_action=inactivity_action,
+            remote_run=remote_run,
+            ssh_opts=ssh_opts,
+        )
+        return exit_code, False
+
+    exit_code = run_native(
+        **({"native_environment": native} if native else {}),
+        target=target,
+        function=function,
+        rel_script=str(rel_script),
+        args=args,
+        kwargs=kwargs,
+        has_nvidia=remote_has_nvidia(target, ssh_opts=ssh_opts),
+        remote_run=remote_run,
+        max_runtime_seconds=max_runtime_seconds,
+        max_inactivity_seconds=max_inactivity_seconds,
+        inactivity_action=inactivity_action,
+        ssh_opts=ssh_opts,
+        staged_volumes=staged_volumes,
+        secrets_file_shell=secrets_file_shell,
+        scratch_path=scratch_host_dir,
+        detach=detach,
+        post_exit_hook=post_exit_hook,
+    )
+    return exit_code, bool(detach and exit_code is None)
+
+
+def _finalize_dispatch_and_salvage(
+    *,
+    target: str,
+    host_out: Path,
+    remote_run: RemoteRunContext,
+    ssh_opts: Optional[SshOptions],
+    outputs: tuple,
+    exit_code: Optional[int],
+    synced: bool,
+    detached_launched: bool,
+    cancellation: Optional[OrchestratorKilled],
+    container_name: Optional[str],
+    secrets_file_shell: Optional[str],
+) -> str:
+    """Capture failure tail, salvage outputs, clean remote state, and re-raise signals."""
+    failure_tail = ""
+    with _defer_cleanup_signals() as pending:
+        if cancellation is not None:
+            pending.append(cancellation)
+
+        @contextlib.contextmanager
+        def cleanup_step(label):
+            # Also protects callers/tests that raise the sentinel directly.
+            try:
+                yield
+            except OrchestratorKilled as exc:
+                pending.append(exc)
+            except Exception as exc:
+                print(f"+ warning: {label}: {type(exc).__name__}: {exc}", flush=True)
+
+        if pending:
+            with cleanup_step("could not record cancellation"):
+                _record_remote_event(
+                    target,
+                    remote_run,
+                    "orchestrator_signalled",
+                    ssh_opts=ssh_opts,
+                    signal=pending[0].signal_name,
+                )
+        # Each step is independent: failure/cancellation in one must not
+        # skip later salvage or container removal before host teardown.
+        # When a detached launch succeeded cleanly (and was not cancelled),
+        # leave the remote workload running and skip failure teardown.
+        if not detached_launched or pending:
+            if exit_code is None or exit_code != 0:
+                with cleanup_step("could not fetch failure tail"):
+                    failure_tail = fetch_failure_tail(
+                        target=target,
+                        container_name=container_name,
+                        remote_run=remote_run,
+                        ssh_opts=ssh_opts,
+                    )
+            if not synced:
+                with cleanup_step("could not collect outputs after failure"):
+                    rsync_down(
+                        target,
+                        host_out,
+                        remote_run=remote_run,
+                        ssh_opts=ssh_opts,
+                        timeout_s=_SALVAGE_TIMEOUT_S,
+                        metadata_only=bool(outputs),
+                    )
+            if failure_tail:
+                print(
+                    f"--- last {FAILURE_TAIL_LINES} lines of remote output ---\n"
+                    f"{failure_tail}\n"
+                    f"--- end remote output ---",
+                    flush=True,
+                )
+            if secrets_file_shell is not None:
+                with cleanup_step("failed to remove remote secrets file"):
+                    ssh_capture(
+                        target,
+                        f'rm -f "{secrets_file_shell}" >/dev/null 2>&1 || true',
+                        ssh_opts=ssh_opts,
+                    )
+            if container_name is not None:
+                with cleanup_step(f"failed to remove container {container_name}"):
+                    ssh_capture(
+                        target,
+                        f"sudo docker rm -f {container_name} >/dev/null 2>&1 || true",
+                        ssh_opts=ssh_opts,
+                    )
+        if pending:
+            # A signal during cleanup may arrive AFTER the transfer.
+            # The local record must survive even failed/unavailable SSH.
+            if cancellation is None:
+                with cleanup_step("could not record cancellation"):
+                    _record_remote_event(
+                        target,
+                        remote_run,
+                        "orchestrator_signalled",
+                        ssh_opts=ssh_opts,
+                        signal=pending[0].signal_name,
+                    )
+            _record_local_event(
+                host_out,
+                remote_run,
+                "orchestrator_signalled",
+                signal=pending[0].signal_name,
+            )
+    if pending:
+        raise pending[0]
+    return failure_tail
+
+
 def dispatch_to_target(
     *,
     app,
@@ -4214,28 +4527,20 @@ def dispatch_to_target(
     if mode == "docker" and skip_image_build and not image_build_run_id:
         raise ValueError("skip_image_build requires image_build_run_id from prepare_fanout()")
     repo = app.require_repo_root(context="dispatch_to_target()")
-    from runplz.storage.runtime import (
-        function_local_nvme_gb,
-        function_outputs,
-        function_volumes,
-        resolve_dispatch_secrets,
-    )
+    from runplz.storage.runtime import function_outputs, resolve_dispatch_secrets
 
     _, secret_env = resolve_dispatch_secrets(function, args=args, kwargs=kwargs)
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
-
     write_local_ssh_options(host_out, ssh_opts)
 
     remote_run = make_remote_run_context(
-        backend=backend,
-        target=target,
-        function_name=function.name,
+        backend=backend, target=target, function_name=function.name
     )
     if detach:
         remote_run = dataclasses.replace(remote_run, detached=True)
     lease = (manifest_extra or {}).get("worker")
-    packed = worker is not None and lease and "slot" in lease
+    packed = bool(worker is not None and lease and "slot" in lease)
     if packed:
         remote_run = dataclasses.replace(remote_run, image_id=app._fanout_id or uuid.uuid4().hex)
     manifest = build_remote_run_manifest(
@@ -4297,170 +4602,60 @@ def dispatch_to_target(
             raise
 
         rel_script = Path(function.module_file).resolve().relative_to(repo)
-
         if mode not in ("docker", "native", "container"):
             raise ValueError(f"mode must be 'docker', 'native' or 'container'; got {mode!r}")
 
-        from runplz.storage.runtime import resolve_host_bind_mount
-        from runplz.storage.volumes import resolve_volumes
-
-        resolved_volumes = resolve_volumes(
-            backend, function_volumes(function), fn_name=function.name
+        (
+            function,
+            staged_volumes,
+            bind_mounts,
+            secrets_file_shell,
+            scratch_host_dir,
+        ) = _prepare_dispatch_storage_and_scratch(
+            function=function,
+            backend=backend,
+            mode=mode,
+            target=target,
+            remote_run=remote_run,
+            secret_env=secret_env,
+            ssh_opts=ssh_opts,
+            packed=packed,
+            worker=worker,
+            lease=lease,
         )
-        mount_volumes = [rv for rv in resolved_volumes if rv.delivery == "mount"]
-        staged_volumes = [rv for rv in resolved_volumes if rv.delivery in ("stage", "publish")]
-        bind_mounts: list[str] = []
-        if mount_volumes:
-            if mode != "docker":
-                raise ValueError(
-                    f"{function.name}: native shared/worker mounts on backend={backend!r} "
-                    "require Docker mode (use_docker=True) or volume mode='stage'."
-                )
-            for rv in mount_volumes:
-                bind_mounts.append(resolve_host_bind_mount(rv, worker_id=target))
 
-        if secret_env:
-            secrets_file_shell = f"{remote_run.run_root_shell}/.secrets.env"
-            _stage_remote_secrets_file(
-                target,
-                secrets_file_shell,
-                secret_env,
-                docker_format=(mode == "docker"),
-                ssh_opts=ssh_opts,
-            )
-
-        scratch_host_dir: Optional[str] = None
-        if packed:
-            scratch_host_dir = worker.scratch
-        elif function_local_nvme_gb(function) is not None:
-            scratch_host_dir = prepare_local_nvme_scratch(
-                target, remote_run=remote_run, ssh_opts=ssh_opts
-            )
-        if lease:
-            root = f"{scratch_host_dir or '/var/tmp'}/runplz-{lease['id']}"
-            prestaged = lease.get("prestage_cache")
-            if prestaged or any(v.lifetime == "cache" for v in staged_volumes):
-                cache = prestaged or worker_cache_dir(lease["id"], scratch_host_dir)
-                if mode == "docker":
-                    bind_mounts.append(f"{cache}:/runplz-cache:rw")
-                    cache = "/runplz-cache"
-                env = {**function.env, "RUNPLZ_INPUT_CACHE": cache}
-                if prestaged:
-                    env["RUNPLZ_PRESTAGE_CACHE"] = cache
-                function = function.with_options(env=env)
-            if lease["shared"] or scratch_host_dir:
-                directory = "shared" if lease["shared"] else remote_run.run_id
-                scratch_host_dir = f"{root}/{directory}"
-        if scratch_host_dir and mode == "docker":
-            bind_mounts.append(f"{scratch_host_dir}:{CONTAINER_SCRATCH_DIR}:rw")
+        def _set_container_name(name: str) -> None:
+            nonlocal container_name
+            container_name = name
 
         monitor.event("running")
-        if mode == "container":
-            exit_code = run_container_mode(
-                target=target,
-                function=function,
-                rel_script=str(rel_script),
-                args=args,
-                kwargs=kwargs,
-                remote_run=remote_run,
-                max_runtime_seconds=max_runtime_seconds,
-                max_inactivity_seconds=max_inactivity_seconds,
-                inactivity_action=inactivity_action,
-                ssh_opts=ssh_opts,
-                staged_volumes=staged_volumes,
-                secrets_file_shell=secrets_file_shell,
-                scratch_path=scratch_host_dir,
-                detach=detach,
-                post_exit_hook=post_exit_hook,
-            )
-            if detach and exit_code is None:
-                detached_launched = True
-        elif mode == "docker":
-            if packed:
-                gpu_flag = ""
-                if function.gpu or function.min_gpu_memory:
-                    count = function.min_gpus
-                    start = lease["slot"] * count
-                    devices = ",".join(str(i) for i in range(start, start + count))
-                    # Docker parses --gpus as CSV, including the inner quotes.
-                    gpu_flag = "--gpus " + shlex.quote(f'"device={devices}"')
-                with worker.build_lock:
-                    if remote_run.image_id not in worker.built_images:
-                        build_image(
-                            target, function.image, remote_run=remote_run, ssh_opts=ssh_opts
-                        )
-                        worker.built_images.add(remote_run.image_id)
-            else:
-                ensure_docker(target, ssh_opts=ssh_opts)
-                gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
-            container_name = make_container_name(function.name)
-            if not packed and not skip_image_build:
-                build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
-            prev_launch_attempted = worker.launch_attempted if worker is not None else False
-            if worker is not None:
-                # A lost launch reply can still mean recoverable output.
-                worker.launch_attempted = True
-            try:
-                run_container_detached(
-                    target=target,
-                    container_name=container_name,
-                    function=function,
-                    rel_script=str(rel_script),
-                    args=args,
-                    kwargs=kwargs,
-                    gpu_flag=gpu_flag,
-                    app_name=app.name,
-                    remote_run=remote_run,
-                    image_build_run_id=image_build_run_id if skip_image_build else None,
-                    ssh_opts=ssh_opts,
-                    staged_volumes=staged_volumes,
-                    bind_mounts=bind_mounts,
-                    secrets_file_shell=secrets_file_shell,
-                    scratch_path=CONTAINER_SCRATCH_DIR if scratch_host_dir is not None else None,
-                    post_exit_hook=post_exit_hook,
-                )
-            except Exception as exc:
-                from runplz.errors import ContainerLaunchError
-
-                if worker is not None and isinstance(exc, ContainerLaunchError):
-                    # Confirmed non-transport container launch failure: this container
-                    # never started, so a fresh VM has no job output to preserve.
-                    worker.launch_attempted = prev_launch_attempted
-                raise
-            if detach:
-                detached_launched = True
-            else:
-                exit_code = stream_and_wait(
-                    target,
-                    container_name,
-                    max_runtime_seconds=max_runtime_seconds,
-                    max_inactivity_seconds=max_inactivity_seconds,
-                    inactivity_action=inactivity_action,
-                    remote_run=remote_run,
-                    ssh_opts=ssh_opts,
-                )
-        else:
-            exit_code = run_native(
-                **({"native_environment": native} if native else {}),
-                target=target,
-                function=function,
-                rel_script=str(rel_script),
-                args=args,
-                kwargs=kwargs,
-                has_nvidia=remote_has_nvidia(target, ssh_opts=ssh_opts),
-                remote_run=remote_run,
-                max_runtime_seconds=max_runtime_seconds,
-                max_inactivity_seconds=max_inactivity_seconds,
-                inactivity_action=inactivity_action,
-                ssh_opts=ssh_opts,
-                staged_volumes=staged_volumes,
-                secrets_file_shell=secrets_file_shell,
-                scratch_path=scratch_host_dir,
-                detach=detach,
-                post_exit_hook=post_exit_hook,
-            )
-            if detach and exit_code is None:
-                detached_launched = True
+        exit_code, detached_launched = _execute_dispatch_mode(
+            app=app,
+            function=function,
+            args=args,
+            kwargs=kwargs,
+            target=target,
+            rel_script=rel_script,
+            mode=mode,
+            remote_run=remote_run,
+            max_runtime_seconds=max_runtime_seconds,
+            max_inactivity_seconds=max_inactivity_seconds,
+            inactivity_action=inactivity_action,
+            ssh_opts=ssh_opts,
+            skip_image_build=skip_image_build,
+            image_build_run_id=image_build_run_id,
+            detach=detach,
+            post_exit_hook=post_exit_hook,
+            staged_volumes=staged_volumes,
+            bind_mounts=bind_mounts,
+            secrets_file_shell=secrets_file_shell,
+            scratch_host_dir=scratch_host_dir,
+            packed=packed,
+            worker=worker,
+            lease=lease,
+            native=native,
+            set_container_name=_set_container_name,
+        )
         # A successful detach has a local launch record already. Reconnecting
         # here races the worker's teardown and can destroy a healthy job on
         # transient transfer failure.
@@ -4482,93 +4677,19 @@ def dispatch_to_target(
         cancellation = exc
         raise
     finally:
-        with _defer_cleanup_signals() as pending:
-            if cancellation is not None:
-                pending.append(cancellation)
-
-            @contextlib.contextmanager
-            def cleanup_step(label):
-                # Also protects callers/tests that raise the sentinel directly.
-                try:
-                    yield
-                except OrchestratorKilled as exc:
-                    pending.append(exc)
-                except Exception as exc:
-                    print(f"+ warning: {label}: {type(exc).__name__}: {exc}", flush=True)
-
-            if pending:
-                with cleanup_step("could not record cancellation"):
-                    _record_remote_event(
-                        target,
-                        remote_run,
-                        "orchestrator_signalled",
-                        ssh_opts=ssh_opts,
-                        signal=pending[0].signal_name,
-                    )
-            # Each step is independent: failure/cancellation in one must not
-            # skip later salvage or container removal before host teardown.
-            # When a detached launch succeeded cleanly (and was not cancelled),
-            # leave the remote workload running and skip failure teardown.
-            if not detached_launched or pending:
-                if exit_code is None or exit_code != 0:
-                    with cleanup_step("could not fetch failure tail"):
-                        failure_tail = fetch_failure_tail(
-                            target=target,
-                            container_name=container_name,
-                            remote_run=remote_run,
-                            ssh_opts=ssh_opts,
-                        )
-                if not synced:
-                    with cleanup_step("could not collect outputs after failure"):
-                        rsync_down(
-                            target,
-                            host_out,
-                            remote_run=remote_run,
-                            ssh_opts=ssh_opts,
-                            timeout_s=_SALVAGE_TIMEOUT_S,
-                            metadata_only=bool(outputs),
-                        )
-                if failure_tail:
-                    print(
-                        f"--- last {FAILURE_TAIL_LINES} lines of remote output ---\n"
-                        f"{failure_tail}\n"
-                        f"--- end remote output ---",
-                        flush=True,
-                    )
-                if secrets_file_shell is not None:
-                    with cleanup_step("failed to remove remote secrets file"):
-                        ssh_capture(
-                            target,
-                            f'rm -f "{secrets_file_shell}" >/dev/null 2>&1 || true',
-                            ssh_opts=ssh_opts,
-                        )
-                if container_name is not None:
-                    with cleanup_step(f"failed to remove container {container_name}"):
-                        ssh_capture(
-                            target,
-                            f"sudo docker rm -f {container_name} >/dev/null 2>&1 || true",
-                            ssh_opts=ssh_opts,
-                        )
-            if pending:
-                # A signal during cleanup may arrive AFTER the transfer.
-                # The local record must survive even failed/unavailable SSH.
-                if cancellation is None:
-                    with cleanup_step("could not record cancellation"):
-                        _record_remote_event(
-                            target,
-                            remote_run,
-                            "orchestrator_signalled",
-                            ssh_opts=ssh_opts,
-                            signal=pending[0].signal_name,
-                        )
-                _record_local_event(
-                    host_out,
-                    remote_run,
-                    "orchestrator_signalled",
-                    signal=pending[0].signal_name,
-                )
-        if pending:
-            raise pending[0]
+        failure_tail = _finalize_dispatch_and_salvage(
+            target=target,
+            host_out=host_out,
+            remote_run=remote_run,
+            ssh_opts=ssh_opts,
+            outputs=outputs,
+            exit_code=exit_code,
+            synced=synced,
+            detached_launched=detached_launched,
+            cancellation=cancellation,
+            container_name=container_name,
+            secrets_file_shell=secrets_file_shell,
+        )
     result = DispatchResult(
         exit_code=exit_code,
         container_name=container_name,

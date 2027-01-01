@@ -69,6 +69,7 @@ from runplz.errors import (
 from runplz.image import Image, ImageOp
 from runplz.performance import Workload
 from runplz.runs import DetachedRun, reattach
+from runplz.teardown import TeardownPool, TeardownRecord, teardown_scope, wait_for_teardowns
 from runplz.version import __version__
 
 __all__ = [
@@ -97,6 +98,10 @@ __all__ = [
     "PreemptedError",
     "DetachedRun",
     "reattach",
+    "TeardownPool",
+    "TeardownRecord",
+    "teardown_scope",
+    "wait_for_teardowns",
     "Image",
     "ImageOp",
     "storage",
