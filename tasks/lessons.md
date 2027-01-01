@@ -321,3 +321,19 @@ default lookup before trying alternate resolvers, and report installation
 only after the replacement succeeds. Exercise both the [real shell and
 a stalled resolver](../tests/test_gcp_placement.py) with temporary files
 ([#519](https://github.com/pirl-unc/runplz/issues/519)).
+
+### 2026-12-31 · GCE / retries · persistenced socket ENOENT and CUDA OOM escalation
+
+NVIDIA CDI specs reference `/run/nvidia-persistenced/socket`, which fails
+`docker run --gpus all` during OCI init if `nvidia-persistenced` was not
+started. Guard GPU launches by starting `nvidia-persistenced` (or refreshing
+stale CDI specs) before `docker run`, wrap confirmed non-255 launch failures
+in `ContainerLaunchError` so `Retries` retries them, and restore
+`worker.launch_attempted` so a brand-new broken VM is deleted cleanly.
+Classify CUDA/accelerator OOMs into `GpuOutOfMemoryError` separately from
+host RAM `OutOfMemoryError` so retries step `min_gpu_memory` across eligible
+provider VRAM tiers without inflating `min_memory` past catalog limits.
+Covered in [docker setup](../tests/test_docker_setup.py),
+[retry escalation](../tests/test_retry_escalation.py), and
+[worker reuse](../tests/test_worker_reuse.py)
+([#523](https://github.com/pirl-unc/runplz/issues/523)).

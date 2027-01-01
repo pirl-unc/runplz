@@ -7,7 +7,7 @@ from unittest import mock
 
 import pytest
 
-from runplz import App, Image, runs
+from runplz import App, ContainerLaunchError, Image, runs
 from runplz.backends import ssh_common as sc
 
 
@@ -295,6 +295,35 @@ def test_docker_run_failure_records_container_launch_failed():
     with (
         mock.patch.object(sc, "ssh_exec", side_effect=failure),
         mock.patch.object(sc, "_record_remote_event") as record,
+        pytest.raises(ContainerLaunchError) as raised,
+    ):
+        sc.run_container_detached(
+            target="box",
+            container_name="runplz-train-abc123",
+            function=function,
+            rel_script="job.py",
+            args=[],
+            kwargs={},
+            gpu_flag="",
+            remote_run=remote_run,
+        )
+
+    assert raised.value.__cause__ is failure
+    assert raised.value.exit_code == 125
+    assert raised.value.backend == "ssh"
+    assert raised.value.backend_state == "CONTAINER_LAUNCH_FAILED"
+    assert record.call_args.args[2] == "container_launch_failed"
+    assert record.call_args.kwargs["container"] == "runplz-train-abc123"
+
+
+def test_docker_run_exit_255_stays_unconfirmed_and_not_container_launch_error():
+    remote_run = _remote_run()
+    failure = subprocess.CalledProcessError(255, "ssh")
+    function = SimpleNamespace(name="train", env={}, image=Image.from_registry("python:3.12"))
+    with (
+        mock.patch.object(sc, "ssh_exec", side_effect=failure),
+        mock.patch.object(sc, "container_exists", return_value=True),
+        mock.patch.object(sc, "_record_remote_event") as record,
         pytest.raises(subprocess.CalledProcessError) as raised,
     ):
         sc.run_container_detached(
@@ -309,8 +338,8 @@ def test_docker_run_failure_records_container_launch_failed():
         )
 
     assert raised.value is failure
-    assert record.call_args.args[2] == "container_launch_failed"
-    assert record.call_args.kwargs["container"] == "runplz-train-abc123"
+    assert not isinstance(raised.value, ContainerLaunchError)
+    assert record.call_args.args[2] == "container_launch_unconfirmed"
 
 
 def _app(tmp_path, *, preconditions=None):

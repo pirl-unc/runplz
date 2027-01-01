@@ -58,7 +58,9 @@ from runplz.config import (
 )
 from runplz.discovery import BackendAvailability, detect_backends, resolve_backend
 from runplz.errors import (
+    ContainerLaunchError,
     DiskFullError,
+    GpuOutOfMemoryError,
     JobFailureError,
     JobTimeoutError,
     OutOfMemoryError,
@@ -88,6 +90,8 @@ __all__ = [
     "gather",
     "JobFailureError",
     "OutOfMemoryError",
+    "GpuOutOfMemoryError",
+    "ContainerLaunchError",
     "DiskFullError",
     "JobTimeoutError",
     "PreemptedError",

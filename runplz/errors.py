@@ -4,7 +4,11 @@ All failure classes inherit from :class:`RuntimeError` so existing callers
 catching ``RuntimeError`` remain 100% backwards compatible, while retry and
 resource-escalation logic can distinguish:
 
-- :class:`OutOfMemoryError` — escalate ``min_memory`` (clamped to ``max_memory``)
+- :class:`GpuOutOfMemoryError` — escalate GPU VRAM tier (``min_gpu_memory``) without
+  inflating host RAM
+- :class:`OutOfMemoryError` — escalate host ``min_memory`` (clamped to ``max_memory``)
+- :class:`ContainerLaunchError` — retryable host/container runtime init failure
+  (for example missing ``/run/nvidia-persistenced/socket``) before user code starts
 - :class:`DiskFullError` — escalate ``min_disk`` / ``local_nvme_gb`` (clamped to ``max_disk``)
 - :class:`JobTimeoutError` — escalate ``timeout`` (and ``max_runtime_seconds``)
 - :class:`PreemptedError` — retry with identical resources (no inflation)
@@ -17,23 +21,44 @@ __all__ = [
     "on_completion",
     "JobFailureError",
     "OutOfMemoryError",
+    "GpuOutOfMemoryError",
+    "ContainerLaunchError",
     "DiskFullError",
     "JobTimeoutError",
     "PreemptedError",
     "classify_failure",
 ]
 
+import re
 import sys
 from contextlib import contextmanager
 from typing import Optional
 
 _OOM_STATES = frozenset({"OUT_OF_MEMORY", "OOM", "OOMKILLED", "OOM_KILL"})
+_GPU_OOM_STATES = frozenset({"GPU_OUT_OF_MEMORY", "GPU_OOM", "CUDA_OOM"})
 _DISK_FULL_STATES = frozenset({"DISK_FULL", "ENOSPC", "NO_SPACE"})
 _TIMEOUT_STATES = frozenset({"TIMEOUT", "DEADLINE", "TIMED_OUT", "RUNTIME_CAP_REACHED"})
 _PREEMPTED_STATES = frozenset(
     {"PREEMPTED", "NODE_FAIL", "SPOT_PREEMPTED", "SPOT_TERMINATED", "DISCONNECTED"}
 )
 
+_GPU_OOM_MARKERS = (
+    "cuda out of memory",
+    "torch.cuda.outofmemoryerror",
+    "torch.outofmemoryerror",
+    "hip out of memory",
+    "mps backend out of memory",
+    "xpu out of memory",
+    "cuda error: out of memory",
+    "cudaerroroutofmemory",
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+    "oom when allocating tensor",
+)
+_GPU_CAPACITY_RE = re.compile(
+    r"gpu\s+\d+\s+has\s+a\s+total\s+capacity\s+of\s+(\d+(?:\.\d+)?)\s*gib",
+    re.IGNORECASE,
+)
 _OOM_MARKERS = (
     "out_of_memory",
     "out of memory",
@@ -108,6 +133,31 @@ class OutOfMemoryError(JobFailureError):
     """Raised when a remote/container job was terminated for exceeding memory."""
 
 
+class GpuOutOfMemoryError(OutOfMemoryError):
+    """Raised when a remote/container job exhausted GPU/accelerator VRAM."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: Optional[int] = None,
+        backend: Optional[str] = None,
+        backend_state: Optional[str] = None,
+        gpu_capacity_gb: Optional[float] = None,
+    ):
+        super().__init__(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state,
+        )
+        self.gpu_capacity_gb = gpu_capacity_gb
+
+
+class ContainerLaunchError(JobFailureError):
+    """Raised when container runtime startup fails before user code executes."""
+
+
 class DiskFullError(JobFailureError):
     """Raised when a remote/container job failed due to disk space exhaustion (ENOSPC)."""
 
@@ -137,6 +187,21 @@ def classify_failure(
     """
     state_norm = (backend_state or "").strip().upper()
     haystack = f"{message}\n{stderr}".lower() if infer_from_text else ""
+
+    if state_norm in _GPU_OOM_STATES or (
+        oom_killed is not True
+        and exit_code != 137
+        and any(marker in haystack for marker in _GPU_OOM_MARKERS)
+    ):
+        match = _GPU_CAPACITY_RE.search(haystack)
+        capacity_gb = float(match.group(1)) if match else None
+        return GpuOutOfMemoryError(
+            message,
+            exit_code=exit_code,
+            backend=backend,
+            backend_state=backend_state or "GPU_OUT_OF_MEMORY",
+            gpu_capacity_gb=capacity_gb,
+        )
 
     if (
         oom_killed is True

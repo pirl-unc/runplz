@@ -14,7 +14,9 @@ import pytest
 from runplz import (
     App,
     AwsConfig,
+    ContainerLaunchError,
     GcpConfig,
+    GpuOutOfMemoryError,
     Image,
     JobFailureError,
     JobTimeoutError,
@@ -25,6 +27,7 @@ from runplz import (
     SshConfig,
 )
 from runplz.backends import aws, gcp, local, modal, registry, slurm, ssh_common
+from runplz.backends.provisioning import max_host_memory_gb, next_gpu_vram_tier
 from runplz.errors import classify_failure
 
 
@@ -613,3 +616,283 @@ def test_retry_escalation_and_spot_probe_edge_cases(tmp_path):
             pytest.raises(RuntimeError, match="ordinary fail"),
         ):
             aws.run(app_aws, a_fn, [], {}, outputs_dir=str(tmp_path / "a_out"))
+
+
+def test_classify_failure_distinguishes_gpu_oom_from_host_oom():
+    """PyTorch CUDA OOM classifies as GpuOutOfMemoryError with parsed capacity (#523)."""
+    pytorch_stderr = (
+        "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. "
+        "GPU 0 has a total capacity of 14.56 GiB of which 120.00 MiB is free."
+    )
+    gpu_oom = classify_failure(
+        "Remote run exited with status 1",
+        exit_code=1,
+        backend="gcp",
+        stderr=pytorch_stderr,
+    )
+    assert isinstance(gpu_oom, GpuOutOfMemoryError)
+    assert isinstance(gpu_oom, OutOfMemoryError)
+    assert isinstance(gpu_oom, RuntimeError)
+    assert gpu_oom.gpu_capacity_gb == pytest.approx(14.56)
+    assert gpu_oom.backend == "gcp"
+    assert gpu_oom.exit_code == 1
+
+    # Exit 137 / oom_killed=True remains host OutOfMemoryError, NOT GpuOutOfMemoryError,
+    # even if earlier log lines mentioned a caught CUDA OOM warning.
+    host_oom_137 = classify_failure("killed", exit_code=137, backend="gcp", stderr=pytorch_stderr)
+    assert type(host_oom_137) is OutOfMemoryError
+    assert not isinstance(host_oom_137, GpuOutOfMemoryError)
+
+    host_oom_flag = classify_failure(
+        "docker oom", oom_killed=True, backend="gcp", stderr=pytorch_stderr
+    )
+    assert type(host_oom_flag) is OutOfMemoryError
+    assert not isinstance(host_oom_flag, GpuOutOfMemoryError)
+
+    # Generic host allocation error stays host OutOfMemoryError.
+    host_oom_text = classify_failure(
+        "MemoryError: Cannot allocate memory", exit_code=1, backend="gcp"
+    )
+    assert type(host_oom_text) is OutOfMemoryError
+
+
+def test_gpu_oom_retry_escalates_vram_tier_without_inflating_host_ram(tmp_path, capsys):
+    """Issue #523: CUDA OOM on T4 -> L4 -> A100-40GB -> A100-80GB while keeping min_memory=24."""
+    repo, script = _make_repo(tmp_path)
+    img = Image.from_registry("python:3.11-slim")
+    app = App("gce-vram-esc", gcp_config=GcpConfig(project="p", zone="us-central1-a"))
+
+    with pytest.raises(ValueError, match="gpu_memory_multiplier"):
+        Retries(gpu_memory_multiplier=0.5)
+    with pytest.raises(ValueError, match="max_gpu_memory"):
+        Retries(max_gpu_memory=0)
+
+    @app.function(
+        image=img,
+        gpu=["T4", "L4", "A100"],
+        min_cpu=4,
+        min_memory=24,
+        retries=Retries(3, delay=0.0),
+    )
+    def train():
+        return "trained"
+
+    train.module_file = str(script)
+    app.bind("gcp", repo_root=repo)
+
+    seen: list[tuple[float | None, float | None, tuple[str, str | None], str | None]] = []
+    observed_capacities = [14.56, 22.30, 39.40]
+
+    def fake_run(app_obj, fn, args, kwargs, **kw):
+        cfg = app_obj.resolve_config("gcp", fn)
+        shapes = gcp.resolve_shapes(cfg, fn)
+        prev_fail = fn.env.get("RUNPLZ_PREV_FAILURE")
+        seen.append((fn.min_memory, fn.min_gpu_memory, shapes[0], prev_fail))
+        attempt_idx = len(seen) - 1
+        if attempt_idx < len(observed_capacities):
+            cap = observed_capacities[attempt_idx]
+            raise GpuOutOfMemoryError(
+                f"CUDA out of memory (GPU 0 has a total capacity of {cap} GiB)",
+                exit_code=1,
+                backend="gcp",
+                gpu_capacity_gb=cap,
+            )
+        return shapes[0][0]
+
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fake_run)):
+        result = train.remote()
+
+    assert result == "a2-ultragpu-1g"
+    assert seen == [
+        (24, None, ("n1-standard-8", "type=nvidia-tesla-t4,count=1"), None),
+        (24, 24, ("g2-standard-8", None), "gpu_oom"),
+        (24, 40, ("a2-highgpu-1g", None), "gpu_oom"),
+        (24, 80, ("a2-ultragpu-1g", None), "gpu_oom"),
+    ]
+    assert train.min_memory == 24
+    assert train.min_gpu_memory is None
+    err = capsys.readouterr().err
+    assert "min_gpu_memory None -> 24 GB" in err
+    assert "min_gpu_memory 24 -> 40 GB" in err
+    assert "min_gpu_memory 40 -> 80 GB" in err
+
+
+def test_gpu_oom_observed_capacity_skips_stockout_tier_and_respects_caps(tmp_path, capsys):
+    """When attempt 1 already fell back to L4 (22.3 GiB), retry skips straight to A100-40GB."""
+    repo, script = _make_repo(tmp_path)
+    img = Image.from_registry("python:3.11-slim")
+    app = App("gce-skip", gcp_config=GcpConfig(project="p", zone="us-central1-a"))
+
+    @app.function(image=img, gpu=["T4", "L4", "A100"], min_cpu=4, min_memory=24)
+    def train():
+        return "ok"
+
+    train.module_file = str(script)
+    app.bind("gcp", repo_root=repo)
+
+    # Stockout fell back to L4 on attempt 1 (22.30 GiB) -> jumps straight to 40 GB.
+    assert next_gpu_vram_tier(train, backend="gcp", observed_capacity_gb=22.30) == 40
+    # Higher multiplier (2.0x of 22.30 GiB = 44.6 GB) jumps to 80 GB.
+    assert (
+        next_gpu_vram_tier(train, backend="gcp", observed_capacity_gb=22.30, multiplier=2.0) == 80
+    )
+    # max_gpu_memory cap stops escalation above 40 GB.
+    assert (
+        next_gpu_vram_tier(
+            train.with_options(min_gpu_memory=40),
+            backend="gcp",
+            observed_capacity_gb=39.4,
+            max_gpu_memory=40,
+        )
+        is None
+    )
+
+    # Single pinned GPU (T4 only) has no higher tier -> logs cleanly, does not crash.
+    t4_only = train.with_options(gpu="T4", retries=Retries(1, delay=0.0))
+    seen_vram: list[float | None] = []
+
+    def fail_once(app_obj, fn, args, kwargs, **kw):
+        seen_vram.append(fn.min_gpu_memory)
+        if len(seen_vram) == 1:
+            raise GpuOutOfMemoryError("oom", gpu_capacity_gb=14.56)
+        return "recovered"
+
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fail_once)):
+        assert t4_only.remote() == "recovered"
+    assert seen_vram == [None, None]
+    assert "no higher eligible GPU VRAM tier" in capsys.readouterr().err
+
+    # Pinned machine_type refuses VRAM escalation so validate_pinned_machine cannot crash.
+    pinned_fn = train.with_options(
+        retries=Retries(1, delay=0.0),
+        backend_config={"gcp": {"machine_type": "g2-standard-8"}},
+    )
+    pinned_vram: list[float | None] = []
+
+    def fail_pinned(app_obj, fn, args, kwargs, **kw):
+        pinned_vram.append(fn.min_gpu_memory)
+        if len(pinned_vram) == 1:
+            raise GpuOutOfMemoryError("oom", gpu_capacity_gb=22.3)
+        return "ok"
+
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fail_pinned)):
+        assert pinned_fn.remote() == "ok"
+    assert pinned_vram == [None, None]
+    assert "pinned hardware (g2-standard-8)" in capsys.readouterr().err
+
+
+def test_host_oom_retry_caps_min_memory_to_catalog_gpu_maximum(tmp_path):
+    """Host-RAM OOM on GCP/AWS caps min_memory to the largest eligible GPU offering (#523)."""
+    repo, script = _make_repo(tmp_path)
+    img = Image.from_registry("python:3.11-slim")
+    app = App("gce-host-oom", gcp_config=GcpConfig(project="p", zone="us-central1-a"))
+
+    @app.function(
+        image=img,
+        gpu=["T4", "L4", "A100"],
+        min_cpu=4,
+        min_memory=24,
+        retries=Retries(3, delay=0.0, memory_multiplier=2.0),
+    )
+    def prep():
+        return "done"
+
+    prep.module_file = str(script)
+    app.bind("gcp", repo_root=repo)
+
+    # T4 max=120, L4 max=128, A100-40GB max=85 -> largest selectable is 128 GB (g2-standard-32).
+    assert max_host_memory_gb(prep, backend="gcp") == 128
+    assert max_host_memory_gb(prep.with_options(gpu="A100-40GB"), backend="gcp") == 85
+    assert max_host_memory_gb(prep, backend="gcp", exclude_gpus=("L4", "A100")) == 120
+    assert max_host_memory_gb(prep.with_options(gpu="T4"), backend="aws") == 256
+    assert max_host_memory_gb(prep.with_options(gpu=None), backend="gcp") is None
+    assert max_host_memory_gb(prep, backend="modal") is None
+    assert max_host_memory_gb(prep.with_options(gpu="UNKNOWN_GPU"), backend="gcp") is None
+
+    # Non-catalog and exclude_gpus / multiplier=1.0 branches of next_gpu_vram_tier.
+    assert next_gpu_vram_tier(prep, backend="gcp", multiplier=1.0) is None
+    assert next_gpu_vram_tier(prep, backend="gcp", exclude_gpus=("L4", "A100")) is None
+    assert next_gpu_vram_tier(prep.with_options(gpu=None, min_gpu_memory=16), backend="gcp") == 24
+    assert next_gpu_vram_tier(prep, backend="modal", observed_capacity_gb=14.56) == 24
+    assert (
+        next_gpu_vram_tier(
+            prep.with_options(gpu=None, min_gpu_memory=16),
+            backend="modal",
+            observed_capacity_gb=14.56,
+        )
+        == 24
+    )
+
+    seen: list[tuple[float | None, str]] = []
+
+    def fake_host_oom(app_obj, fn, args, kwargs, **kw):
+        cfg = app_obj.resolve_config("gcp", fn)
+        shapes = gcp.resolve_shapes(cfg, fn)
+        seen.append((fn.min_memory, shapes[0][0]))
+        if len(seen) < 4:
+            raise OutOfMemoryError("killed by oom-killer", exit_code=137, backend="gcp")
+        return shapes[0][0]
+
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fake_host_oom)):
+        assert prep.remote() == "g2-standard-32"
+
+    assert seen == [
+        (24, "n1-standard-8"),
+        (48.0, "n1-standard-16"),
+        (96.0, "n1-standard-32"),
+        (128.0, "g2-standard-32"),
+    ]
+
+
+def test_container_launch_error_is_retried_without_inflating_resources(tmp_path):
+    """Issue #523: ContainerLaunchError retries cleanly; exit-255 CalledProcessError does not."""
+    repo, script = _make_repo(tmp_path)
+    img = Image.from_registry("python:3.11-slim")
+    app = App("launch-retry", gcp_config=GcpConfig(project="p", zone="us-central1-a"))
+
+    @app.function(
+        image=img,
+        gpu=["T4", "L4"],
+        min_memory=24,
+        retries=Retries(1, delay=0.0),
+    )
+    def run_gpu():
+        return "ok"
+
+    run_gpu.module_file = str(script)
+    app.bind("gcp", repo_root=repo)
+
+    attempts: list[tuple[float | None, float | None, str | None]] = []
+
+    def fail_then_succeed(app_obj, fn, args, kwargs, **kw):
+        attempts.append((fn.min_memory, fn.min_gpu_memory, fn.env.get("RUNPLZ_PREV_FAILURE")))
+        if len(attempts) == 1:
+            raise ContainerLaunchError(
+                "open /run/nvidia-persistenced/socket: no such file or directory",
+                exit_code=127,
+                backend="gcp",
+                backend_state="CONTAINER_LAUNCH_FAILED",
+            )
+        return "started"
+
+    with mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fail_then_succeed)):
+        assert run_gpu.remote() == "started"
+
+    assert attempts == [
+        (24, None, None),
+        (24, None, "container_launch_failed"),
+    ]
+
+    # Raw CalledProcessError (exit 255 unconfirmed transport drop) is NOT retried.
+    unconfirmed_calls = {"n": 0}
+
+    def fail_255(app_obj, fn, args, kwargs, **kw):
+        unconfirmed_calls["n"] += 1
+        raise subprocess.CalledProcessError(255, "ssh")
+
+    with (
+        mock.patch.object(registry, "load", return_value=SimpleNamespace(run=fail_255)),
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        run_gpu.remote()
+    assert unconfirmed_calls["n"] == 1
