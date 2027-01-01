@@ -337,3 +337,21 @@ Covered in [docker setup](../tests/test_docker_setup.py),
 [retry escalation](../tests/test_retry_escalation.py), and
 [worker reuse](../tests/test_worker_reuse.py)
 ([#523](https://github.com/pirl-unc/runplz/issues/523)).
+
+### 2027-01-01 · GCE / AWS · unattended-upgrades breaks NVIDIA NVML mid-build
+
+On Ubuntu 24.04 DLVMs (`common-cu129-ubuntu-2404-nvidia-580`),
+`apt-daily-upgrade.timer` / `unattended-upgrades` can upgrade `nvidia-*-server`
+and `libnvidia-*-server` userspace packages live during a Docker build while
+the booted kernel module remains on the older minor version, causing
+`Failed to initialize NVML: Driver/library version mismatch`, killing
+`nvidia-persistenced`, and failing `docker run --gpus all` with exit 127.
+Stop/mask `apt-daily*.timer` and `unattended-upgrades.service` at boot via
+GCE `--metadata=startup-script=...` / EC2 `--user-data` (and idempotently at
+SSH bootstrap on ephemeral cloud VMs only, never user-owned `ssh` hosts), hold
+only currently-installed NVIDIA/CUDA driver packages (excluding
+`nvidia-container-*` / `libnvidia-container*` so toolkit installs remain
+unblocked), and probe `nvidia-smi -L` plus capture stderr in GPU preflight so
+NVML mismatches fail fast and loudly instead of being swallowed by
+`>/dev/null 2>&1 || true`. Covered in [docker setup](../tests/test_docker_setup.py)
+([#526](https://github.com/pirl-unc/runplz/issues/526)).

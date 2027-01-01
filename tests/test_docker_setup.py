@@ -365,3 +365,253 @@ sudo() {
     start_npd = calls.index("systemctl start nvidia-persistenced")
     refresh_cdi = calls.index("systemctl restart nvidia-cdi-refresh.service")
     assert start_npd < refresh_cdi
+
+
+@pytest.mark.parametrize("use_sudo", [False, True])
+def test_disable_unattended_upgrades_script_zero_commas_and_real_shell(tmp_path, use_sudo):
+    """Verify boot/SSH unattended-upgrade freeze script under real bash -euo pipefail (#526)."""
+    script = ssh.disable_unattended_upgrades_script(use_sudo=use_sudo)
+    assert "," not in script, "GCE --metadata splits on commas"
+    if not use_sudo:
+        assert script.startswith("#!/bin/sh\n")
+
+    (tmp_path / "driver").mkdir()
+    conf_dir = tmp_path / "apt" / "apt.conf.d"
+    conf_dir.mkdir(parents=True)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for exe in ("awk", "sh", "true"):
+        (tools / exe).symlink_to(shutil.which(exe))
+
+    # Fake systemctl, dpkg-query (returning rc=1 when one glob misses, like real dpkg-query),
+    # apt-mark, and sudo.
+    (tools / "systemctl").write_text('#!/bin/sh\necho "systemctl $*" >> calls\n')
+    (tools / "systemctl").chmod(0o755)
+    (tools / "dpkg-query").write_text(
+        "#!/bin/sh\n"
+        "printf 'install ok installed libnvidia-compute-580-server\\n'\n"
+        "printf 'install ok installed nvidia-utils-580-server\\n'\n"
+        "printf 'install ok installed nvidia-container-toolkit\\n'\n"
+        "printf 'install ok installed libnvidia-container1\\n'\n"
+        "printf 'deinstall ok config-files nvidia-driver-550\\n'\n"
+        "printf 'install ok installed cuda-runtime-12-9\\n'\n"
+        "exit 1\n"
+    )
+    (tools / "dpkg-query").chmod(0o755)
+    (tools / "apt-mark").write_text('#!/bin/sh\necho "apt-mark $*" >> calls\n')
+    (tools / "apt-mark").chmod(0o755)
+    (tools / "sudo").write_text('#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n')
+    (tools / "sudo").chmod(0o755)
+
+    patched = script.replace("/proc/driver/nvidia", "./driver").replace(
+        "/etc/apt/apt.conf.d", "./apt/apt.conf.d"
+    )
+    (tmp_path / "freeze.sh").write_text("set -euo pipefail\n" + patched)
+    result = login_shell(tmp_path, ". ./freeze.sh", PATH=str(tools))
+    assert result.returncode == 0, result.stderr
+
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert any(c.startswith("systemctl stop --no-block apt-daily.timer") for c in calls)
+    assert any(c.startswith("systemctl mask apt-daily.timer") for c in calls)
+    hold_calls = [c for c in calls if c.startswith("apt-mark hold ")]
+    assert len(hold_calls) == 1
+    held = hold_calls[0]
+    assert "libnvidia-compute-580-server" in held
+    assert "nvidia-utils-580-server" in held
+    assert "cuda-runtime-12-9" in held
+    # Uninstalled packages and container-toolkit packages must NOT be held.
+    assert "nvidia-driver-550" not in held
+    assert "nvidia-container-toolkit" not in held
+    assert "libnvidia-container1" not in held
+
+    apt_conf = (conf_dir / "99-runplz-no-unattended").read_text()
+    assert 'APT::Periodic::Enable "0";' in apt_conf
+    assert 'APT::Periodic::Unattended-Upgrade "0";' in apt_conf
+
+
+def test_ephemeral_vm_create_commands_and_prepare_remote_run_freeze_updates(tmp_path):
+    from runplz import App, AwsConfig, GcpConfig
+    from runplz.backends import aws, gcp
+
+    app = App(
+        "freeze-test",
+        gcp_config=GcpConfig(project="demo", zone="us-east1-b"),
+        aws_config=AwsConfig(region="us-east-1", key_name="k"),
+    )
+
+    @app.function(image=Image.from_registry("python:3.12"))
+    def work():
+        pass
+
+    # GCE: ephemeral delete/stop pass startup-script; leave omits it.
+    for finish in ("delete", "stop"):
+        cmd = gcp.build_create_command(
+            GcpConfig(project="demo", zone="us-east1-b", on_finish=finish),
+            work,
+            name="vm-1",
+            machine_type="n2-standard-2",
+            accelerator=None,
+        )
+        meta_flags = [a for a in cmd if a.startswith("--metadata=startup-script=")]
+        assert len(meta_flags) == 1 and "apt-daily-upgrade.timer" in meta_flags[0]
+    leave_gcp = gcp.build_create_command(
+        GcpConfig(project="demo", zone="us-east1-b", on_finish="leave"),
+        work,
+        name="vm-2",
+        machine_type="n2-standard-2",
+        accelerator=None,
+    )
+    assert not any(a.startswith("--metadata=") for a in leave_gcp)
+
+    # AWS: ephemeral delete/stop pass --user-data; leave omits it.
+    aws_cmd = aws.build_run_instances_command(
+        AwsConfig(region="us-east-1", key_name="k", on_finish="delete"),
+        work,
+        name="vm-1",
+        instance_type="m6i.large",
+        ami="ami-12345",
+    )
+    assert "--user-data" in aws_cmd
+    assert "apt-daily-upgrade.timer" in aws_cmd[aws_cmd.index("--user-data") + 1]
+    aws_leave = aws.build_run_instances_command(
+        AwsConfig(region="us-east-1", key_name="k", on_finish="leave"),
+        work,
+        name="vm-2",
+        instance_type="m6i.large",
+        ami="ami-12345",
+    )
+    assert "--user-data" not in aws_leave
+
+    # prepare_remote_run freezes ephemeral cloud VMs only, never user-owned ssh or on_finish=leave.
+    captured: list[str] = []
+    with patch.object(ssh, "ssh_exec", side_effect=lambda _t, cmd, **kw: captured.append(cmd)):
+        for backend, manifest in (
+            ("gcp", {"gcp": {"on_finish": "delete"}}),
+            ("aws", {"aws": {"on_finish": "stop"}}),
+            ("gcp", {"gcp": {"on_finish": "leave"}}),
+            ("ssh", {}),
+        ):
+            rr = ssh.make_remote_run_context(backend=backend, target="box", function_name="work")
+            ssh.prepare_remote_run("box", rr, manifest=manifest)
+    assert "apt-daily-upgrade.timer" in captured[0]
+    assert "apt-daily-upgrade.timer" in captured[1]
+    assert "apt-daily-upgrade.timer" not in captured[2]
+    assert "apt-daily-upgrade.timer" not in captured[3]
+
+
+def test_nvidia_preflight_surfaces_nvml_mismatch_and_stderr_loudly(tmp_path):
+    """NVML driver/library mismatch and CDI failure emit diagnostics and exit non-zero (#526)."""
+    (tmp_path / "driver").mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for exe in ("grep", "true"):
+        (tools / exe).symlink_to(shutil.which(exe))
+
+    # 1. NVML mismatch fails loudly before touching nvidia-persistenced.
+    (tools / "nvidia-smi").write_text(
+        "#!/bin/sh\n"
+        "echo 'Failed to initialize NVML: Driver/library version mismatch "
+        "(NVML library version: 580.196)' >&2\n"
+        "exit 18\n"
+    )
+    (tools / "nvidia-smi").chmod(0o755)
+
+    script = (
+        ssh.nvidia_persistenced_ready_script()
+        .replace("/proc/driver/nvidia", "./driver")
+        .replace("/run/nvidia-persistenced/socket", "./missing-sock")
+    )
+    (tmp_path / "nvml.sh").write_text("set -euo pipefail\n" + script)
+    res = login_shell(tmp_path, ". ./nvml.sh", PATH=str(tools))
+    assert res.returncode == 1
+    assert "Driver/library version mismatch" in res.stderr
+    assert "unattended-upgrades" in res.stderr
+
+    # 2. Healthy nvidia-smi, but nvidia-persistenced & nvidia-ctk cdi generate fail:
+    # stderr is preserved and non-zero exit is surfaced (never swallowed).
+    sub = tmp_path / "cdi_fail"
+    sub.mkdir()
+    (sub / "driver").mkdir()
+    (sub / "etc_cdi.yaml").write_text("hostPath: ./missing-sock\n")
+    sub_bin = sub / "bin"
+    sub_bin.mkdir()
+    for exe in ("grep", "true"):
+        (sub_bin / exe).symlink_to(shutil.which(exe))
+    (sub_bin / "nvidia-smi").write_text("#!/bin/sh\necho 'GPU 0: Tesla T4'\n")
+    (sub_bin / "nvidia-smi").chmod(0o755)
+    for fake in ("systemctl", "nvidia-persistenced", "nvidia-ctk"):
+        (sub_bin / fake).symlink_to(sub_bin / "true")
+
+    sub_script = (
+        ssh.nvidia_persistenced_ready_script()
+        .replace("/proc/driver/nvidia", "./driver")
+        .replace("/run/nvidia-persistenced/socket", "./missing-sock")
+        .replace("/var/run/cdi/nvidia.yaml", "./var_cdi.yaml")
+        .replace("/etc/cdi/nvidia.yaml", "./etc_cdi.yaml")
+    )
+    stubs = """
+set -euo pipefail
+sudo() {
+    case "${1:-} ${2:-}" in
+        "systemctl start") echo "npd start denied" >&2; return 1 ;;
+        "nvidia-persistenced "*) echo "npd binary failed" >&2; return 1 ;;
+        "systemctl restart") echo "cdi-refresh failed" >&2; return 1 ;;
+        "nvidia-ctk cdi") echo "NVML init failed during cdi generate" >&2; return 1 ;;
+    esac
+}
+"""
+    (sub / "cdi.sh").write_text(stubs + sub_script)
+    res2 = login_shell(sub, ". ./cdi.sh", PATH=str(sub_bin))
+    assert res2.returncode == 1
+    assert "npd start denied" in res2.stderr
+    assert "NVML init failed during cdi generate" in res2.stderr
+
+
+def test_remote_has_nvidia_fails_fast_on_nvml_mismatch():
+    from runplz.errors import ContainerLaunchError
+
+    with patch.object(
+        ssh.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(
+            [],
+            19,
+            stdout="",
+            stderr=(
+                "runplz: NVIDIA GPU preflight failed (nvidia-smi -L): "
+                "Driver/library version mismatch\n"
+            ),
+        ),
+    ):
+        with pytest.raises(ContainerLaunchError, match="Driver/library version mismatch") as exc:
+            ssh.remote_has_nvidia("gpu-box")
+    assert exc.value.exit_code == 19
+    assert exc.value.backend_state == "NVML_MISMATCH"
+
+
+def test_docker_wait_script_fast_exits_when_cloud_init_done(tmp_path):
+    """When cloud-init reports status: done and docker is absent, exit 1 immediately (#526)."""
+    import time
+
+    case_bin = tmp_path / "bin"
+    case_bin.mkdir()
+    for tool in ("date", "sleep"):
+        (case_bin / tool).symlink_to(shutil.which(tool))
+    (case_bin / "sudo").write_text("#!/bin/sh\nexit 1\n")
+    (case_bin / "sudo").chmod(0o755)
+    (case_bin / "cloud-init").write_text("#!/bin/sh\necho 'status: done'\n")
+    (case_bin / "cloud-init").chmod(0o755)
+
+    script = ssh.docker_wait_script(wait_s=30, poll_s=5, missing_checks=3)
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["/bin/sh", "-c", script],
+        env={"PATH": str(case_bin)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 1
+    assert "docker not preinstalled" in res.stdout
+    assert elapsed < 3.0

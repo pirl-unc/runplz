@@ -59,6 +59,8 @@ __all__ = [
     "PreconditionFailed",
     "docker_wait_script",
     "ensure_docker",
+    "disable_unattended_upgrades_script",
+    "nvidia_nvml_check_script",
     "nvidia_persistenced_ready_script",
     "remote_has_nvidia",
     "build_image",
@@ -743,8 +745,16 @@ def prepare_remote_run(
         sort_keys=True,
     )
     manifest_json = json.dumps(manifest, indent=2, sort_keys=True)
+    backend_meta = manifest.get(remote_run.backend)
+    on_finish = backend_meta.get("on_finish") if isinstance(backend_meta, dict) else None
+    freeze_updates = (
+        disable_unattended_upgrades_script(use_sudo=True)
+        if remote_run.backend in ("gcp", "aws", "brev") and on_finish != "leave"
+        else ""
+    )
     remote = (
         "set -euo pipefail\n"
+        f"{freeze_updates}"
         f'mkdir -p "{remote_run.run_root_shell}" "{remote_run.repo_shell}" '
         f'"{remote_run.out_shell}" "{remote_run.meta_shell}"\n'
         f'ln -sfn "{remote_run.run_root_shell}" "$HOME/{REMOTE_LATEST_LINK}"\n'
@@ -1512,15 +1522,86 @@ runplz_apt_update
 """
 
 
-def nvidia_persistenced_ready_script(*, refresh_cdi: bool = True) -> str:
-    """Return a POSIX-sh guard ensuring ``/run/nvidia-persistenced/socket`` or CDI is valid.
+def disable_unattended_upgrades_script(*, use_sudo: bool = False, hold_nvidia: bool = True) -> str:
+    """Return a zero-comma POSIX-sh script that disables Ubuntu unattended-upgrades (#526).
 
-    On GPU VMs where ``nvidia-persistenced`` was not started (for example after
-    a ``get-docker.sh`` fallback or on a reused VM), CDI specs that reference
-    ``/run/nvidia-persistenced/socket`` cause ``docker run --gpus all`` to fail
-    during OCI init with ENOENT. This fast guard is a no-op when the socket
-    already exists; otherwise it starts ``nvidia-persistenced`` and, if the
-    socket still does not appear, refreshes any stale CDI spec referencing it.
+    Prevents ``apt-daily-upgrade.timer`` / ``unattended-upgrades.service`` from
+    upgrading userspace NVIDIA libraries (``libnvidia-*-server``,
+    ``nvidia-utils-*``, etc.) out from under the running kernel module on
+    ephemeral cloud VMs. Holds only already-installed NVIDIA/CUDA driver
+    packages while explicitly excluding ``nvidia-container-*`` /
+    ``libnvidia-container*`` so container-toolkit installation is never blocked.
+
+    Intentionally contains no commas so it can be passed directly in GCE
+    ``--metadata=startup-script=...`` without delimiter escaping.
+    """
+    sudo = "sudo -n " if use_sudo else ""
+    lines = [
+        "#!/bin/sh" if not use_sudo else "true",
+        "if command -v systemctl >/dev/null 2>&1; then",
+        (
+            f"  {sudo}systemctl stop --no-block apt-daily.timer apt-daily-upgrade.timer "
+            "unattended-upgrades.service >/dev/null 2>&1 || true"
+        ),
+        (
+            f"  {sudo}systemctl mask apt-daily.timer apt-daily-upgrade.timer "
+            "unattended-upgrades.service >/dev/null 2>&1 || true"
+        ),
+        "fi",
+        "if [ -d /etc/apt/apt.conf.d ]; then",
+        (
+            f'  {sudo}sh -c \'printf "APT::Periodic::Enable \\"0\\";\\n'
+            'APT::Periodic::Unattended-Upgrade \\"0\\";\\n" '
+            ">/etc/apt/apt.conf.d/99-runplz-no-unattended' >/dev/null 2>&1 || true"
+        ),
+        "fi",
+    ]
+    if hold_nvidia:
+        lines.extend(
+            [
+                "if [ -d /proc/driver/nvidia ] && command -v apt-mark >/dev/null 2>&1 "
+                "&& command -v dpkg-query >/dev/null 2>&1; then",
+                (
+                    "  runplz_nv_pkgs=$((dpkg-query -W -f='${Status} ${Package}\\n' "
+                    "'nvidia-*' 'libnvidia-*' 'cuda*' 2>/dev/null || true) | "
+                    'awk \'$1=="install" && $3=="installed" '
+                    "&& $4 !~ /^(lib)?nvidia-container/ {print $4}')"
+                ),
+                '  if [ -n "$runplz_nv_pkgs" ]; then',
+                f"    {sudo}apt-mark hold $runplz_nv_pkgs >/dev/null 2>&1 || true",
+                "  fi",
+                "fi",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def nvidia_nvml_check_script() -> str:
+    """Return a POSIX-sh guard verifying ``nvidia-smi -L`` initializes NVML cleanly (#526)."""
+    return (
+        "if [ -d /proc/driver/nvidia ] && command -v nvidia-smi >/dev/null 2>&1; then "
+        "  if ! runplz_nvml_out=$(nvidia-smi -L 2>&1); then "
+        '    printf "runplz: NVIDIA GPU preflight failed (nvidia-smi -L): %s\\n" '
+        '"$runplz_nvml_out" >&2; '
+        '    case "$runplz_nvml_out" in '
+        '      *"Driver/library version mismatch"*|*"Failed to initialize NVML"*) '
+        '        printf "runplz: kernel NVIDIA driver and userspace NVML libraries disagree '
+        '(often caused by unattended-upgrades); reboot or use a fresh VM.\\n" >&2 ;; '
+        "    esac; "
+        "    exit 1; "
+        "  fi; "
+        "fi; "
+    )
+
+
+def nvidia_persistenced_ready_script(*, refresh_cdi: bool = True) -> str:
+    """Return a POSIX-sh guard verifying NVML health and ``/run/nvidia-persistenced/socket``.
+
+    Checks ``nvidia-smi -L`` first so an NVML driver/library mismatch fails
+    loudly instead of hiding behind a missing persistenced socket (#526).
+    Otherwise starts ``nvidia-persistenced`` (capturing stderr instead of
+    discarding it) and refreshes any stale CDI spec referencing the socket if
+    it still does not appear (#523).
     """
     cdi_refresh = ""
     if refresh_cdi:
@@ -1528,25 +1609,47 @@ def nvidia_persistenced_ready_script(*, refresh_cdi: bool = True) -> str:
             "if [ ! -S /run/nvidia-persistenced/socket ] "
             "&& command -v nvidia-ctk >/dev/null 2>&1; then "
             "  if command -v systemctl >/dev/null 2>&1; then "
-            "    sudo systemctl restart nvidia-cdi-refresh.service >/dev/null 2>&1 || true; "
+            "    if ! runplz_cdi_svc=$(sudo systemctl restart nvidia-cdi-refresh.service 2>&1); "
+            "then "
+            '      if [ -n "$runplz_cdi_svc" ]; then '
+            '        printf "runplz: warning: nvidia-cdi-refresh.service failed: %s\\n" '
+            '"$runplz_cdi_svc" >&2; '
+            "      fi; "
+            "    fi; "
             "  fi; "
             "  for runplz_cdi in /var/run/cdi/nvidia.yaml /etc/cdi/nvidia.yaml; do "
             '    if [ -f "$runplz_cdi" ] '
             '&& grep -Fq "/run/nvidia-persistenced/socket" "$runplz_cdi"; then '
-            '      sudo nvidia-ctk cdi generate --output="$runplz_cdi" >/dev/null 2>&1 || true; '
+            "      if ! runplz_cdi_err=$("
+            'sudo nvidia-ctk cdi generate --output="$runplz_cdi" 2>&1); '
+            "then "
+            '        printf "runplz: nvidia-ctk cdi generate failed for %s: %s\\n" '
+            '"$runplz_cdi" "$runplz_cdi_err" >&2; '
+            "        exit 1; "
+            "      fi; "
             "    fi; "
             "  done; "
             "fi; "
         )
     return (
-        "if [ -d /proc/driver/nvidia ] && [ ! -S /run/nvidia-persistenced/socket ]; then "
+        nvidia_nvml_check_script()
+        + "if [ -d /proc/driver/nvidia ] && [ ! -S /run/nvidia-persistenced/socket ]; then "
         "  runplz_npd=0; "
+        '  runplz_npd_err=""; '
         "  if command -v systemctl >/dev/null 2>&1; then "
-        "    sudo systemctl start nvidia-persistenced >/dev/null 2>&1 && runplz_npd=1 || true; "
+        "    if runplz_err=$(sudo systemctl start nvidia-persistenced 2>&1); then "
+        "      runplz_npd=1; "
+        "    else "
+        '      runplz_npd_err="$runplz_err"; '
+        "    fi; "
         "  fi; "
         "  if [ ! -S /run/nvidia-persistenced/socket ] "
         "&& command -v nvidia-persistenced >/dev/null 2>&1; then "
-        "    sudo nvidia-persistenced >/dev/null 2>&1 && runplz_npd=1 || true; "
+        "    if runplz_err=$(sudo nvidia-persistenced 2>&1); then "
+        "      runplz_npd=1; "
+        "    else "
+        '      runplz_npd_err="${runplz_npd_err:+$runplz_npd_err; }$runplz_err"; '
+        "    fi; "
         "  fi; "
         '  if [ "$runplz_npd" = 1 ] && [ ! -S /run/nvidia-persistenced/socket ] '
         "&& command -v sleep >/dev/null 2>&1; then "
@@ -1554,6 +1657,10 @@ def nvidia_persistenced_ready_script(*, refresh_cdi: bool = True) -> str:
         "      if [ -S /run/nvidia-persistenced/socket ]; then break; fi; "
         "      sleep 0.2 || sleep 1 || true; "
         "    done; "
+        "  fi; "
+        '  if [ ! -S /run/nvidia-persistenced/socket ] && [ -n "$runplz_npd_err" ]; then '
+        '    printf "runplz: warning: nvidia-persistenced did not create '
+        '/run/nvidia-persistenced/socket: %s\\n" "$runplz_npd_err" >&2; '
         "  fi; "
         f"  {cdi_refresh}"
         "fi; "
@@ -1647,10 +1754,16 @@ def docker_wait_script(wait_s: int, *, poll_s: int = 5, missing_checks: int = 3)
         "  sudo systemctl start docker >/dev/null 2>&1 || true; "
         "  if sudo docker info >/dev/null 2>&1; then exit 0; fi; "
         "  idle=0; echo 'waiting for docker daemon'; "
-        "elif sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 "
-        "  || ( command -v cloud-init >/dev/null 2>&1 "
-        '       && [ "$(cloud-init status 2>/dev/null)" = "status: running" ] ); then '
+        "elif sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then "
         "  idle=0; echo 'apt busy, waiting'; "
+        "elif command -v cloud-init >/dev/null 2>&1; then "
+        "  ci_status=$(cloud-init status 2>/dev/null || true); "
+        '  case "$ci_status" in '
+        '    "status: running"*) idle=0; echo "apt busy, waiting" ;; '
+        '    "status: done"*|"status: disabled"*) echo "docker not preinstalled"; exit 1 ;; '
+        "    *) idle=$((idle + 1)); echo 'waiting for docker daemon'; "
+        f'       if [ "$idle" -ge {missing_checks} ]; then exit 1; fi ;; '
+        "  esac; "
         "else "
         "  idle=$((idle + 1)); "
         "  echo 'waiting for docker daemon'; "
@@ -1665,7 +1778,13 @@ def docker_wait_script(wait_s: int, *, poll_s: int = 5, missing_checks: int = 3)
     )
 
 
-def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOptions] = None):
+def ensure_docker(
+    target: str,
+    timeout_s: int = 420,
+    *,
+    ssh_opts: Optional[SshOptions] = None,
+    ephemeral: bool = False,
+):
     """Wait for docker daemon to be reachable on the remote, installing
     Docker and any required NVIDIA runtime if the daemon never appears."""
     timeout_s = max(1, int(timeout_s))
@@ -1698,8 +1817,13 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
             f"falling back to get-docker.sh",
             flush=True,
         )
+        install_cmd = (
+            disable_unattended_upgrades_script(use_sudo=True) + _INSTALL_DOCKER
+            if ephemeral
+            else _INSTALL_DOCKER
+        )
         retry_on_transport_failure(
-            lambda: ssh_exec(target, _INSTALL_DOCKER, ssh_opts=ssh_opts),
+            lambda: ssh_exec(target, install_cmd, ssh_opts=ssh_opts),
             label=f"install docker on {target}",
         )
 
@@ -1707,14 +1831,29 @@ def ensure_docker(target: str, timeout_s: int = 420, *, ssh_opts: Optional[SshOp
 def remote_has_nvidia(target: str, *, ssh_opts: Optional[SshOptions] = None) -> bool:
     # nvidia-smi is often pre-installed without a real GPU; the reliable
     # signal is /proc/driver/nvidia, which only exists when the kernel
-    # module is loaded against real hardware.
+    # module is loaded against real hardware. When hardware is present and
+    # nvidia-smi is installed, verify NVML initializes cleanly before spending
+    # minutes building an image (#526).
+    probe_cmd = (
+        "if [ -d /proc/driver/nvidia ]; then "
+        "  if command -v nvidia-smi >/dev/null 2>&1; then "
+        "    if ! runplz_nvml_out=$(nvidia-smi -L 2>&1); then "
+        '      printf "runplz: NVIDIA GPU preflight failed (nvidia-smi -L): %s\\n" '
+        '"$runplz_nvml_out" >&2; '
+        "      exit 19; "
+        "    fi; "
+        "  fi; "
+        "  echo y; "
+        "else echo n; fi"
+    )
+
     def _probe():
         r = subprocess.run(
             [
                 "ssh",
                 *ssh_cmd_opts(ssh_opts),
                 target,
-                "test -d /proc/driver/nvidia && echo y || echo n",
+                probe_cmd,
             ],
             capture_output=True,
             text=True,
@@ -1728,6 +1867,15 @@ def remote_has_nvidia(target: str, *, ssh_opts: Optional[SshOptions] = None) -> 
         return r
 
     r = retry_on_transport_failure(_probe, label=f"probe GPUs on {target}")
+    if r.returncode == 19:
+        from runplz.errors import ContainerLaunchError
+
+        detail = (r.stderr or r.stdout or "").strip()
+        raise ContainerLaunchError(
+            f"NVIDIA GPU preflight failed on {target}: {detail}",
+            exit_code=19,
+            backend_state="NVML_MISMATCH",
+        )
     return r.returncode == 0 and r.stdout.strip() == "y"
 
 
@@ -4300,7 +4448,10 @@ def _execute_dispatch_mode(
                     build_image(target, function.image, remote_run=remote_run, ssh_opts=ssh_opts)
                     worker.built_images.add(remote_run.image_id)
         else:
-            ensure_docker(target, ssh_opts=ssh_opts)
+            if remote_run.backend in ("gcp", "aws", "brev"):
+                ensure_docker(target, ssh_opts=ssh_opts, ephemeral=True)
+            else:
+                ensure_docker(target, ssh_opts=ssh_opts)
             gpu_flag = "--gpus all" if remote_has_nvidia(target, ssh_opts=ssh_opts) else ""
         container_name = make_container_name(function.name)
         set_container_name(container_name)
@@ -4798,7 +4949,10 @@ def run_on_provisioned_vm(
 
                     if not worker.initialized:
                         ensure_remote_rsync(target, ssh_opts=ssh_opts)
-                        ensure_docker(target, ssh_opts=ssh_opts)
+                        if backend in ("gcp", "aws", "brev"):
+                            ensure_docker(target, ssh_opts=ssh_opts, ephemeral=True)
+                        else:
+                            ensure_docker(target, ssh_opts=ssh_opts)
                         if function_local_nvme_gb(function) is not None:
                             worker.scratch = prepare_local_nvme_scratch(target, ssh_opts=ssh_opts)
                         worker.initialized = True

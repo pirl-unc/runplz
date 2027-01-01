@@ -871,6 +871,10 @@ def build_run_instances_command(
         ]
     if detached and cfg.on_finish == "delete" and cfg.discard_outputs:
         cmd += ["--instance-initiated-shutdown-behavior", "terminate"]
+    if cfg.on_finish != "leave":
+        from runplz.backends.ssh_common import disable_unattended_upgrades_script
+
+        cmd += ["--user-data", disable_unattended_upgrades_script(use_sudo=False)]
     return cmd
 
 
