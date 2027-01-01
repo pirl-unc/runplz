@@ -3,29 +3,26 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
-import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
-from pathlib import Path
+from contextlib import ExitStack
+from dataclasses import replace
 
 from runplz import readiness
-from runplz.backends import gcp
+from runplz.backends import bake_common, gcp
 from runplz.backends.provisioning import CloudCliError, ProvisioningError
-from runplz.backends.ssh_common import ssh_cmd_opts
 from runplz.config import GcpConfig
 from runplz.metrics import atomic_write_json
 
 
 def _journal(token):
-    if not re.fullmatch("[a-f0-9]{32}", token):
-        raise ValueError("Expected a builder launch ID")
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return root / "runplz" / "builders" / (token + ".json")
+    return bake_common.builder_journal_path(token, namespace="builders")
+
+
+_capture = bake_common.capture_stream
+_script = bake_common.run_builder_script
+_checks = bake_common.run_builder_checks
 
 
 def _resource(meta, resource, verb, *flags, timeout=120):
@@ -127,105 +124,6 @@ def cleanup(token):
     path.unlink(missing_ok=True)
 
 
-_TAIL_BYTES = 16 * 1024
-_TAIL_LINES = 60
-
-
-@contextmanager
-def _capture(tail, log):
-    """Drain output while subprocess.run sends stdin and enforces the timeout."""
-    io_error = None
-    stopped = threading.Event()
-
-    def drain(reader):
-        nonlocal io_error
-        try:
-            with reader:
-                # Bound bytes before lines. A progress line can be arbitrarily long.
-                while chunk := reader.read1(_TAIL_BYTES):
-                    if stopped.is_set():
-                        return
-                    tail.extend(chunk)
-                    del tail[:-_TAIL_BYTES]
-                    if log is not None:
-                        log.write(chunk)
-                        log.flush()
-        except OSError as exc:
-            io_error = exc
-
-    read, write = os.pipe()
-    stream = threading.Thread(target=drain, args=(os.fdopen(read, "rb"),), daemon=True)
-    try:
-        with os.fdopen(write, "wb") as writer:
-            stream.start()
-            yield writer
-    finally:
-        # An orphaned SSH proxy can hold a copy of stderr after a timeout.
-        if stream.ident is not None:
-            stream.join(timeout=2)
-            stopped.set()
-    if stream.is_alive():
-        raise OSError("Builder output did not close")
-    if io_error:
-        raise io_error
-
-
-def _script(connection, script, timeout, label, log=None):
-    target, opts = connection
-    # Only the command's output is captured. Pass scripts over stdin as before.
-    cmd = ["ssh", *ssh_cmd_opts(opts), "-o", "BatchMode=yes", target, "bash -euo pipefail -s"]
-    tail = bytearray()
-    try:
-        with _capture(tail, log) as writer:
-            subprocess.run(
-                cmd,
-                input=script.encode(),
-                stdout=writer,
-                stderr=subprocess.STDOUT,
-                check=True,
-                timeout=timeout,
-            )
-        return
-    except subprocess.CalledProcessError as exc:
-        reason = f"failed with exit code {exc.returncode}"
-    except subprocess.TimeoutExpired:
-        reason = f"timed out after {timeout}s"
-    except OSError as exc:
-        reason = f"I/O failed ({exc})"
-    except subprocess.SubprocessError:
-        reason = "could not run SSH"
-    lines = tail.decode("utf-8", errors="replace").splitlines()[-_TAIL_LINES:]
-    detail = "\n" + "\n".join(lines) if lines else ""
-    raise ProvisioningError(f"Builder {label} {reason}{detail}") from None
-
-
-def _checks(profile, python, checks, execute):
-    result = []
-    if profile and profile.endpoints:
-        endpoints = [asdict(e) for e in profile.endpoints]
-        execute(
-            f"""{python} -I - <<'PY'
-from runplz.readiness import Endpoint, probe_endpoint
-for endpoint in {endpoints!r}:
-    recorded = probe_endpoint(Endpoint(**endpoint), timeout=5)
-    if not recorded.get("http") or not all(recorded.values()):
-        raise SystemExit(1)
-PY
-""",
-            "endpoint checks",
-        )
-        result.extend(
-            (f"{i}.{k}", True)
-            for i in range(len(endpoints))
-            for k in ("dns", "route", "tls", "http")
-        )
-    for key, script in checks.items():
-        if script is not None:
-            execute(script, key)
-            result.append((key, True))
-    return tuple(result)
-
-
 def bake(
     cfg,
     image,
@@ -240,26 +138,17 @@ def bake(
 ):
     if not isinstance(cfg, GcpConfig) or cfg.dry_run or cfg.detach or cfg.flex_start:
         raise ValueError("Baking requires a live, attached GCE configuration without Flex-start")
-    if (
-        type(lifetime) is not int
-        or not 30 <= lifetime <= 120 * 86400
-        or not isinstance(setup, str)
-        or not setup.strip()
-        or isinstance(imports, str)
-        or not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", image)
-    ):
+    if not isinstance(image, str) or not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", image):
         raise ValueError("Check setup, imports, GCE image name and 30s–120d builder lifetime")
-    if profile is not None and not isinstance(profile, readiness.Profile):
-        raise ValueError("Expected a readiness.Profile")
-    checks = dict(metadata=metadata_check, return_path=return_path_check)
-    for key, script in checks.items():
-        required = bool(profile and getattr(profile, key))
-        if (
-            script is not None
-            and (not required or not isinstance(script, str) or not script.strip())
-        ) or (required and script is None):
-            raise ValueError(f"Supply {key}_check exactly when required by the output profile")
-    template = readiness.NativeEnvironment(image, "0", python, tuple(imports))
+    checks, normalized_imports = bake_common.validate_bake_inputs(
+        setup=setup,
+        imports=imports,
+        lifetime=lifetime,
+        profile=profile,
+        metadata_check=metadata_check,
+        return_path_check=return_path_check,
+    )
+    template = readiness.NativeEnvironment(image, "0", python, normalized_imports)
     cfg = replace(cfg, on_finish="delete")
     gcp.validate_ssh_fields(cfg)
     machine = cfg.machine_type or "n2-standard-2"
@@ -296,16 +185,7 @@ def bake(
     # A stopped VM loses its provider termination timestamp. Retain the
     # ownership record until the VM and disk have both been observed absent.
     with ExitStack() as stack:
-        log = None
-        if log_path is not None:
-            # Never overwrite an existing log or follow a symlink to another file.
-            log = stack.enter_context(
-                open(
-                    Path(log_path).expanduser(),
-                    "xb",
-                    opener=lambda p, flags: os.open(p, flags, 0o600),
-                )
-            )
+        log = bake_common.open_builder_log(stack, log_path)
         atomic_write_json(_journal(token), meta)
         stack.callback(cleanup, token)
         gcp.run_cli(create, label="create image builder", timeout=min(900, remaining()))
@@ -365,4 +245,9 @@ def bake(
                 readiness_receipt=None,
             )
             receipt = readiness.Receipt(readiness.scope_key(target), stamp, verified)
-        return readiness.BakedEnvironment(cfg.project, native, receipt)
+        return readiness.BakedEnvironment.for_gcp(
+            cfg.project,
+            native,
+            receipt,
+            software=profile.software if profile else None,
+        )

@@ -161,6 +161,8 @@ def plan_worker(function, backend, detach=None, worker_lifetime_seconds=None):
         else:
             if cfg.placement:
                 cfg.placement.validate()
+            if detached:
+                aws.validate_detached_outputs(cfg, function)
             policy = function.app.resolve_placement_policy("aws", function)
             aws_cands = aws.placement_candidates(cfg, function, policy=policy)
             plan["placement"] = [c.machine for c in aws_cands]

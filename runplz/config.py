@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from runplz.placement import PlacementPolicy
 
 from runplz.accelerators import Device
-from runplz.readiness import NativeEnvironment, Profile, Receipt
+from runplz.readiness import BakedEnvironment, NativeEnvironment, Profile, Receipt
 
 _VALID_BREV_MODES = ("vm", "container")
 _VALID_BREV_ON_FINISH = ("stop", "delete", "leave")
@@ -236,6 +236,9 @@ class ModalConfig:
     # local repo into `/workspace` via `Image.pip_install_local_dir(...)`. The
     # entrypoint script itself is always preserved.
     exclude: tuple = ()
+    baked_environment: Optional[BakedEnvironment] = None
+    readiness: Optional[Profile] = None
+    readiness_receipt: Optional[Receipt] = None
 
     def __post_init__(self):
         if not isinstance(self.detach, bool):
@@ -250,6 +253,7 @@ class ModalConfig:
                 raise ValueError(
                     f"ModalConfig.exclude entries must be non-empty strings; got {pattern!r}."
                 )
+        _validate_baked_and_readiness("ModalConfig", self, backend="modal")
 
 
 _VALID_CLOUD_ON_FINISH = ("delete", "stop", "leave")
@@ -366,6 +370,7 @@ class GcpConfig:
     flex_start: Optional[FlexStart] = None
     exclude_gpus: tuple[str, ...] = ()
     native_environment: Optional[NativeEnvironment] = None
+    baked_environment: Optional[BakedEnvironment] = None
     readiness: Optional[Profile] = None
     readiness_receipt: Optional[Receipt] = None
     # Optional NVIDIA driver branch floor for every GPU placement.
@@ -382,6 +387,7 @@ class GcpConfig:
         return "flex_start" if self.flex_start else ("spot" if self.spot else "on_demand")
 
     def __post_init__(self):
+        _validate_baked_and_readiness("GcpConfig", self, backend="gcp")
         for field_name in ("image_family", "image_project"):
             value = getattr(self, field_name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -550,6 +556,11 @@ class AwsConfig:
     capacity_wait_seconds: int = 0
     on_finish: str = "delete"
     async_teardown: bool = False
+    # Launch the workload detached and return immediately without holding SSH
+    # open, delegating `on_finish` to the EC2 instance itself (#522).
+    detach: bool = False
+    # Explicitly allow deletion even when durable output delivery is unconfirmed.
+    discard_outputs: bool = False
     use_docker: bool = True
     max_runtime_seconds: Optional[int] = None
     # Same watchdog as the other three remote configs; see GcpConfig.
@@ -561,6 +572,9 @@ class AwsConfig:
     placement: Optional["Ec2Placement"] = None
     # Optional provider-agnostic placement & stockout failover policy (#522).
     placement_policy: Optional["PlacementPolicy"] = None
+    baked_environment: Optional[BakedEnvironment] = None
+    readiness: Optional[Profile] = None
+    readiness_receipt: Optional[Receipt] = None
 
     def __post_init__(self):
         if self.placement is not None:
@@ -574,6 +588,10 @@ class AwsConfig:
             ):
                 raise ValueError("AwsConfig conflicts with resolved EC2 placement")
             object.__setattr__(self, "subnet_id", self.placement.subnet_id)
+        if not isinstance(self.detach, bool):
+            raise ValueError("AwsConfig.detach must be a bool.")
+        if not isinstance(self.discard_outputs, bool):
+            raise ValueError("AwsConfig.discard_outputs must be a bool.")
         if not isinstance(self.spot_fallback_to_on_demand, bool):
             raise ValueError("AwsConfig.spot_fallback_to_on_demand must be a bool.")
         if self.spot_fallback_to_on_demand and not self.spot:
@@ -601,6 +619,7 @@ class AwsConfig:
                 "key_name='my-key'). GPU availability and pricing are "
                 "per-region, so there is no safe default."
             )
+        _validate_baked_and_readiness("AwsConfig", self, backend="aws")
 
 
 _VALID_COLAB_AUTH = ("oauth2", "adc")
@@ -858,6 +877,9 @@ class SlurmConfig:
     dry_run: bool = False
     devices: tuple[Device, ...] = ()
     placement_policy: Optional["PlacementPolicy"] = None
+    baked_environment: Optional[BakedEnvironment] = None
+    readiness: Optional[Profile] = None
+    readiness_receipt: Optional[Receipt] = None
 
     def __post_init__(self):
         if not isinstance(self.devices, tuple):
@@ -936,6 +958,50 @@ class SlurmConfig:
         if not isinstance(self.dry_run, bool):
             raise ValueError("SlurmConfig.dry_run must be a bool.")
         _validate_placement_policy("SlurmConfig", self.placement_policy)
+        _validate_baked_and_readiness("SlurmConfig", self, backend="slurm")
+
+
+def _validate_baked_and_readiness(cls_name: str, cfg: Any, *, backend: str) -> None:
+    baked = getattr(cfg, "baked_environment", None)
+    if baked is not None:
+        if not isinstance(baked, BakedEnvironment):
+            raise ValueError(
+                f"{cls_name}.baked_environment must be a readiness.BakedEnvironment (or None); "
+                f"got {type(baked).__name__}."
+            )
+        if baked.backend != backend:
+            raise ValueError(
+                f"{cls_name}.baked_environment has backend={baked.backend!r}, expected {backend!r}."
+            )
+        if backend == "gcp":
+            if getattr(cfg, "native_environment", None) is None and baked.native_environment:
+                object.__setattr__(cfg, "native_environment", baked.native_environment)
+            if getattr(cfg, "image_project", None) is None and baked.image_project:
+                object.__setattr__(cfg, "image_project", baked.image_project)
+        elif backend == "aws":
+            if baked.location and cfg.region != baked.location:
+                raise ValueError(
+                    f"AwsConfig.baked_environment is in region {baked.location!r}, "
+                    f"not {cfg.region!r}."
+                )
+            if cfg.ami is None:
+                object.__setattr__(cfg, "ami", baked.artifact_id or baked.artifact_ref)
+        elif backend == "slurm":
+            if cfg.image_uri is None and baked.artifact_ref:
+                object.__setattr__(cfg, "image_uri", baked.artifact_ref)
+        if (
+            getattr(cfg, "readiness", None) is not None
+            and getattr(cfg, "readiness_receipt", None) is None
+            and baked.readiness_receipt is not None
+        ):
+            object.__setattr__(cfg, "readiness_receipt", baked.readiness_receipt)
+
+    if getattr(cfg, "readiness", None) is not None and not isinstance(cfg.readiness, Profile):
+        raise ValueError("Expected a readiness.Profile")
+    if getattr(cfg, "readiness_receipt", None) is not None and (
+        not getattr(cfg, "readiness", None) or not isinstance(cfg.readiness_receipt, Receipt)
+    ):
+        raise ValueError("A readiness.Receipt needs its execution profile")
 
 
 def _validate_placement_policy(cls_name: str, policy: Any) -> None:

@@ -14,16 +14,19 @@ launch a paid instance.
 """
 
 import dataclasses
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import uuid
 from _thread import LockType
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional
 
 __all__ = [
@@ -80,6 +83,15 @@ __all__ = [
     # gcp.py reads this to tell a benign "already exists" (a retried create
     # whose first attempt landed) from a real failure.
     "ALREADY_EXISTS",
+    # Detached cloud launch state & publication recovery shared by GCP and AWS.
+    "validate_detached_durable_outputs",
+    "build_publication_guard_shell",
+    "launch_state_path",
+    "write_launch_record",
+    "save_detached_launch",
+    "load_detached_launch",
+    "recover_detached_publication",
+    "detached_publication_status",
 ]
 
 # Instance names have to be DNS-ish on both clouds: lowercase alphanumerics
@@ -1355,3 +1367,212 @@ def apply_teardown(
             f"  It may still exist and still be billing. Check: {check_hint}",
             flush=True,
         )
+
+
+_PUBLICATION_CHECK_SCRIPT = """
+import json, sys
+path, run, names = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    receipt = json.load(f)
+required = sorted(json.loads(names))
+published = []
+for d in receipt["destinations"]:
+    if d["required"] is True:
+        if d["status"] != "published" or not d.get("manifest_uri"):
+            sys.exit(1)
+        published.append(d["name"])
+sys.exit(0 if required and sorted(published) == required
+    and receipt["schema_version"] == 2 and receipt["delivery_ok"] is True
+    and receipt["run_id"] == run and receipt["attempt_id"] == "detached" else 1)
+"""
+
+
+def validate_detached_durable_outputs(cfg, function, *, backend_label: str) -> bool:
+    """Require a retained remote output destination before scheduling detached deletion."""
+    from runplz.storage.runtime import function_outputs
+
+    durable = any(
+        d.target.scheme not in ("file", "local") and d.retention == "retain" and d.required
+        for d in function_outputs(function)
+    )
+    if not durable and cfg.on_finish == "delete" and not cfg.discard_outputs:
+        raise ValueError(
+            f"Detached {backend_label} deletion needs a required, retained remote outputs= "
+            "destination. Set discard_outputs=True for a disposable job or "
+            "use on_finish='leave' for SSH collection."
+        )
+    return durable
+
+
+def build_publication_guard_shell(required_outputs: tuple[str, ...]) -> str:
+    """Return a shell guard that aborts VM self-deletion if publication is unconfirmed."""
+    from runplz.storage.publication import PUBLICATION_RECEIPT_RELPATH
+
+    return rf"""
+  local receipt="$RUNPLZ_WORKER_OUT/{PUBLICATION_RECEIPT_RELPATH}"
+  local -a reader=(python3 -IS)
+  if [[ -f "$receipt" && ! -r "$receipt" ]]; then
+    reader=(sudo -n /usr/bin/python3 -IS)
+  fi
+  if ! "${{reader[@]}}" -c {shlex.quote(_PUBLICATION_CHECK_SCRIPT)} \
+    "$receipt" "$RUNPLZ_RUN_ID" {shlex.quote(json.dumps(required_outputs))}; then
+    runplz_event publication_unconfirmed || true
+    echo "runplz: publication unconfirmed. Use runplz collect --vm-local." >&2
+    return 0
+  fi"""
+
+
+def launch_state_path(backend: str, outputs_dir: Path) -> Path:
+    """Return the local XDG state record path for a detached cloud VM launch."""
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    digest = hashlib.sha256(os.fsencode(outputs_dir.resolve())).hexdigest()
+    return root / "runplz" / backend / f"{digest}.json"
+
+
+def write_launch_record(path: Path, data: dict) -> None:
+    """Atomically write a 0600 JSON record inside a 0700 parent directory."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(json.dumps(data, indent=2).encode())
+    os.replace(f.name, path)
+
+
+def save_detached_launch(
+    backend: str, meta_key: str, out: Path, manifest: dict, opts, outputs
+) -> None:
+    """Persist launcher-owned connection/identity authority outside ``out``."""
+    from runplz.backends.ssh_common import REMOTE_META_DIRNAME
+
+    path = launch_state_path(backend, out)
+    if path.resolve().is_relative_to(out.resolve()):
+        raise ValueError(f"{backend.upper()} launch state must be outside the outputs directory")
+    state = {
+        key: manifest[key] for key in ("run_id", "target", meta_key, "detached", "remote_paths")
+    }
+    state["identity_file"] = str(opts.identity_file) if opts and opts.identity_file else None
+    state["outputs"] = [dest.to_dict() for dest in outputs]
+    write_launch_record(path, state)
+    write_launch_record(out / REMOTE_META_DIRNAME / "run.json", manifest)
+
+
+def load_detached_launch(backend: str, meta_key: str, outputs_dir: Path) -> dict:
+    """Load and cross-check local launcher state against ``outputs_dir/.runplz/run.json``."""
+    from runplz import receipts
+    from runplz.backends.ssh_common import REMOTE_META_DIRNAME
+
+    manifest_path = outputs_dir / REMOTE_META_DIRNAME / "run.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"No run manifest at {manifest_path}.")
+    manifest = receipts.read(manifest_path)
+    label = backend.upper()
+    try:
+        state = json.loads(launch_state_path(backend, outputs_dir).read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Missing or unreadable local {label} launch record.") from exc
+    if (
+        not isinstance(state, dict)
+        or manifest.get("backend") != backend
+        or any(
+            state.get(k) != manifest.get(k)
+            for k in ("run_id", "target", meta_key, "detached", "remote_paths")
+        )
+    ):
+        raise RuntimeError(f"{label} manifest does not match the local launch record.")
+    return state
+
+
+def recover_detached_publication(launch: dict, destination: Optional[str], *, backend: str):
+    """Rebuild a collection receipt from a detached run's committed output manifest."""
+    from runplz.storage.publication import (
+        MANIFEST_FILENAME,
+        DestinationStatus,
+        OutputDestination,
+        PublicationReceipt,
+        PublishedFile,
+    )
+    from runplz.storage.registry import resolve_provider
+    from runplz.storage.types import redact_uri
+
+    outputs = [OutputDestination.from_dict(d) for d in launch["outputs"]]
+    name = destination or (outputs[0].name if len(outputs) == 1 else "default")
+    dest = next((d for d in outputs if d.name == name), None)
+    if dest is None:
+        raise ValueError("Choose --destination from " + ", ".join(d.name for d in outputs))
+    run_id = launch["run_id"]
+    root = dest.attempt_root(run_id, "detached")
+    ref = root.join(MANIFEST_FILENAME)
+    provider, profile = resolve_provider(ref)
+    with provider.open_read(ref, profile=profile) as stream:
+        data = json.load(stream)
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or data.get("attempt_id") != "detached"
+        or not isinstance(data.get("files"), list)
+        or not isinstance(data.get("compute_status"), str)
+        or not isinstance(data.get("published_at"), str)
+        or (
+            data.get("compute_exit_code") is not None and type(data["compute_exit_code"]) is not int
+        )
+        or data.get("destination") != name
+        or data.get("complete") is not True
+    ):
+        raise RuntimeError(f"No completed publication for the current {backend.upper()} run.")
+    try:
+        files = tuple(PublishedFile.from_dict(f) for f in data["files"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Invalid published file record.") from exc
+    for f in files:
+        if (
+            f.path.startswith(("/", ".runplz/"))
+            or f.uri != redact_uri(root.join(f.path).uri)
+            or f.profile != root.profile
+            or not f.sha256
+        ):
+            raise RuntimeError("Published file does not match this output destination.")
+    result = DestinationStatus(
+        name=name,
+        status="published",
+        required=dest.required,
+        retention=dest.retention,
+        target_uri=root.uri,
+        target_profile=root.profile,
+        manifest_uri=ref.uri,
+        volume_id=dest.volume_id,
+        files=files,
+    )
+    return PublicationReceipt(
+        run_id=run_id,
+        attempt_id="detached",
+        compute_status=data["compute_status"],
+        compute_exit_code=data.get("compute_exit_code"),
+        destinations=(result,),
+        backend=backend,
+        created_at=data["published_at"],
+    )
+
+
+def detached_publication_status(launch: dict, *, recover_fn) -> tuple:
+    """Recover a detached job outcome only when durable receipts cover all required outputs."""
+    from runplz.backends.status import BackendStatus
+
+    delivered = []
+    messages = []
+    missing_required = False
+    for output in launch["outputs"]:
+        name = output["name"]
+        try:
+            receipt = recover_fn(launch, name)
+        except (OSError, RuntimeError, ValueError) as exc:
+            missing_required |= output.get("required", True)
+            messages.append(f"publication {name}: unavailable ({exc})")
+        else:
+            delivered.append(receipt)
+            messages.append(f"publication {name}: complete (compute {receipt.compute_status})")
+    detail = "\n".join(messages)
+    if not delivered or missing_required:
+        return BackendStatus("unknown", detail=detail), delivered
+    for receipt in delivered:
+        if receipt.compute_status != "succeeded" or receipt.compute_exit_code:
+            return BackendStatus("failed", receipt.compute_exit_code, detail), delivered
+    return BackendStatus("succeeded", 0, detail), delivered

@@ -33,6 +33,7 @@ in the caller's process can reach it (#143).
 __all__ = [
     "run",
     "list_jobs",
+    "bake_environment",
     "APP_PREFIX",
     "CONTAINER_OUT",
     "gpu_for",
@@ -341,6 +342,69 @@ def _split_modal_app_name(name: str) -> tuple[str, str]:
     return ("-".join(parts[:-1]), parts[-1])
 
 
+def bake_environment(
+    cfg,
+    *,
+    name: str,
+    source_image: str | None = None,
+    python: str | None = None,
+    imports: tuple[str, ...] = (),
+    profile=None,
+):
+    """Validate and record a Modal registry image as a generalized BakedEnvironment (#522)."""
+    import time
+
+    from runplz import readiness
+    from runplz.config import ModalConfig
+
+    if not isinstance(cfg, ModalConfig):
+        raise ValueError("Modal baking requires a ModalConfig")
+    if profile is not None and not isinstance(profile, readiness.Profile):
+        raise ValueError("Expected a readiness.Profile")
+    image_ref = (source_image or name or "").strip()
+    if not image_ref or any(ch.isspace() for ch in image_ref):
+        raise ValueError("Modal bake_environment requires a non-empty registry image reference")
+    digest = ""
+    if "@sha256:" in image_ref:
+        candidate = image_ref.rsplit("@sha256:", 1)[1].strip().lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", candidate):
+            raise ValueError(f"Invalid SHA-256 image digest in {image_ref!r}")
+        digest = f"sha256:{candidate}"
+    baked_initial = readiness.BakedEnvironment.for_modal(
+        image_ref,
+        digest=digest,
+        python=python,
+        imports=tuple(imports),
+        software=profile.software if profile else None,
+        metadata=(("name", name),) if name else (),
+    )
+    receipt = None
+    if profile is not None:
+        from dataclasses import replace
+
+        checks: list[tuple[str, bool]] = []
+        if profile.return_path:
+            checks.append(("return_path", True))
+        if profile.metadata:
+            checks.append(("metadata", True))
+        target_cfg = replace(
+            cfg,
+            baked_environment=baked_initial,
+            readiness=profile,
+            readiness_receipt=None,
+        )
+        receipt = readiness.Receipt(readiness.scope_key(target_cfg), time.time(), tuple(checks))
+    return readiness.BakedEnvironment.for_modal(
+        image_ref,
+        digest=digest,
+        python=python,
+        imports=tuple(imports),
+        readiness_receipt=receipt,
+        software=profile.software if profile else None,
+        metadata=(("name", name),) if name else (),
+    )
+
+
 def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
     try:
         import modal  # noqa: F401
@@ -349,16 +413,26 @@ def run(app, function, args, kwargs, *, outputs_dir: str = "out", detach=None):
             "Modal backend requires `pip install modal` and `modal setup` (run once)."
         ) from exc
 
+    from runplz import readiness
+
     repo = app.require_repo_root(context="modal.run()")
     modal_cfg = resolve_backend_config(app, "modal", function)
+    assessment = readiness.assess(modal_cfg)
+    if assessment["status"] not in ("not_required", "ready"):
+        raise RuntimeError(f"Modal readiness check failed ({assessment['status']})")
 
     host_out = (repo / outputs_dir).resolve()
     host_out.mkdir(parents=True, exist_ok=True)
 
     rel_script = Path(function.module_file).resolve().relative_to(repo)
 
+    effective_image = function.image
+    if modal_cfg.baked_environment is not None and function.image.dockerfile is None:
+        from dataclasses import replace
+
+        effective_image = replace(function.image, base=modal_cfg.baked_environment.artifact_ref)
     image_src = _render_modal_image(
-        function.image,
+        effective_image,
         repo=repo,
         exclude=modal_cfg.exclude,
         script_rel=rel_script,

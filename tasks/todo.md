@@ -6,39 +6,36 @@ reviews belong on their PRs; durable operational rules live in
 
 ## Current Queue
 
-### #521 — Non-blocking / parallel GCE VM teardown after verified output delivery (`v5.33.0`)
+### #521 — Non-blocking / parallel GCE VM teardown after verified output delivery (`v5.33.0`, shipped)
 
 - Owner: Antigravity.
-- Goal: Add a shared bounded `TeardownPool` (`runplz/teardown.py`) with
-  `teardown_scope()`, `wait_for_teardowns()`, and `atexit` drain safety;
-  add `async_teardown: bool = False` uniformly on `GcpConfig`, `AwsConfig`,
-  and `BrevConfig`; retire pooled workers in parallel on `WorkerPool.__exit__`;
-  keep `teardown="requested"` → `teardown="released"` monitor transitions
-  thread-safe; drain same-zone pending teardowns on quota rejections; and
-  refactor long `_run()` / `dispatch_to_target()` functions into clear
-  lifecycle helpers.
-- Acceptance tests: `tests/test_teardown.py` (pool parallelism, context-manager
-  drain, timeout, failure warning, monitor replay accuracy, quota-triggered
-  same-zone drain, GCP/AWS/Brev async teardown parity, parallel WorkerPool
-  retirement) plus full offline suite + CI.
-- Next step: Implement `runplz/teardown.py`, backend wiring, and lifecycle refactor.
+- Shipped in [PR #525](https://github.com/pirl-unc/runplz/pull/525) (`45b746e`, `v5.33.0` on PyPI).
+- Added `runplz/teardown.py` (`TeardownPool`, `TeardownRecord`, `teardown_scope`,
+  `wait_for_teardowns`, `atexit` drain hook), uniform `async_teardown` across
+  `GcpConfig`, `AwsConfig`, and `BrevConfig`, thread-safe monitor teardown
+  reporting, quota-triggered same-zone teardown drain, parallel `WorkerPool`
+  retirement, and lifecycle helper extraction in `gcp.py`, `aws.py`, and
+  `ssh_common.py`.
 
 ### #522 — Provider-agnostic placement failover, generalized `BakedEnvironment`, and remote controller (`v5.34.0` + `v5.35.0`)
 
 - Owner: Antigravity.
 - Dependencies: Builds on `runplz/teardown.py` (#521) for quota-triggered
   teardown draining inside the unified failover loop.
-- Approach:
-  1. (`v5.34.0`) Add `runplz/placement.py` (`PlacementCandidate`, `StockoutLedger`,
-     `PlacementPolicy`, `failover_allocate`) shared across `gcp`, `aws`, and
-     `slurm`, plus `AwsConfig` fallback/spot/capacity-wait parity and offline
-     `plan_worker` integration.
-  2. (`v5.35.0`) Generalize `BakedEnvironment`, `scope_key`, `assess`, and
-     `bake_environment` across GCE images, EC2 AMIs (`aws_bake.py`), Modal
-     images, and Slurm Apptainer SIF bundles; add detached execution parity
-     to `aws.py`; and add `runplz/controller.py` (`ControllerSpec`,
-     `ControllerHandle`, `launch_controller`, `plan_controller`) with durable
-     object-storage log/status streaming across providers.
+- Progress:
+  - [x] (`v5.34.0`, [PR #527](https://github.com/pirl-unc/runplz/pull/527), `8bf1cf4`)
+    Added `runplz/placement.py` (`PlacementCandidate`, `StockoutLedger`,
+    `PlacementPolicy`, `failover_allocate`) shared across `gcp`, `aws`, and
+    `slurm`, plus `AwsConfig` fallback/spot/capacity-wait parity and offline
+    `plan_worker` integration.
+  - [x] (`v5.35.0`) Generalized `BakedEnvironment`, `scope_key`, `assess`, and
+    `bake_environment` across GCE images, EC2 AMIs (`aws_bake.py` + shared
+    `bake_common.py`), Modal images, and Slurm Apptainer SIF bundles; factored
+    shared detached launch & publication helpers into `provisioning.py` and
+    added detached execution parity to `aws.py` / `runs.py` / `worker_plan.py`;
+    and added `runplz/controller.py` (`ControllerSpec`, `ControllerHandle`,
+    `launch_controller`, `plan_controller`, `run_controller_command`) with
+    durable object-storage log/status streaming across providers.
 - Acceptance tests: `tests/test_placement.py`, `tests/test_baked_environment.py`,
   `tests/test_controller.py`, plus full offline suite + CI.
 

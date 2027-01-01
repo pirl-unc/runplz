@@ -29,6 +29,7 @@ __all__ = [
     "sif_cache_path",
     "resolve_sif_cache_dir",
     "ensure_cached_sif",
+    "bake_environment",
 ]
 
 import fnmatch
@@ -383,6 +384,121 @@ def ensure_cached_sif(
         script = _build_sif_pull_script(config.runtime, raw_uri, target_sif)
         _exec_cluster(["bash", "-c", script], host=host, ssh_opts=ssh_opts)
     return target_sif
+
+
+def _hash_cluster_file(path: str, *, host: Optional[str], ssh_opts: SshOptions) -> str:
+    """Compute the SHA-256 hex digest of a local or remote cluster file."""
+    if host is None:
+        local = Path(path)
+        if not local.is_file() or local.stat().st_size == 0:
+            raise RuntimeError(f"Slurm SIF artifact not found or empty: {path}")
+        digest = hashlib.sha256()
+        with local.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    q_path = shlex.quote(path)
+    script = (
+        f"if [ ! -s {q_path} ]; then echo 'missing' >&2; exit 1; fi; "
+        f"if command -v sha256sum >/dev/null 2>&1; then sha256sum {q_path} | awk '{{print $1}}'; "
+        f"else shasum -a 256 {q_path} | awk '{{print $1}}'; fi"
+    )
+    res = _exec_cluster(["bash", "-c", script], host=host, ssh_opts=ssh_opts)
+    digest_hex = (res.stdout or "").strip().splitlines()[-1].strip().lower()
+    if not re.fullmatch(r"[a-f0-9]{64}", digest_hex):
+        raise RuntimeError(f"Could not compute SHA-256 for {path}: {digest_hex!r}")
+    return digest_hex
+
+
+def bake_environment(
+    config: SlurmConfig,
+    *,
+    name: str,
+    source_image: Optional[str] = None,
+    python: Optional[str] = None,
+    imports: tuple[str, ...] = (),
+    profile: Any = None,
+    work_root: Optional[str] = None,
+):
+    """Pre-pull and verify a Slurm Apptainer/Singularity ``.sif`` as a BakedEnvironment (#522)."""
+    from types import SimpleNamespace
+
+    from runplz import readiness
+
+    if not isinstance(config, SlurmConfig) or config.dry_run:
+        raise ValueError("Slurm baking requires a live SlurmConfig (dry_run=False)")
+    if profile is not None and not isinstance(profile, readiness.Profile):
+        raise ValueError("Expected a readiness.Profile")
+    raw_uri = (source_image or config.image_uri or name or "").strip()
+    if not raw_uri:
+        raise ValueError("Slurm bake_environment requires source_image, config.image_uri, or name")
+    ssh_opts = _ssh_options(config)
+    effective_host = config.host
+    resolved_root = (
+        work_root.rstrip("/")
+        if work_root
+        else _resolve_work_root(config, host=effective_host, ssh_opts=ssh_opts)
+    )
+    if config.runtime in ("apptainer", "singularity") and _is_remote_container_uri(raw_uri):
+        sif_path = ensure_cached_sif(
+            function=SimpleNamespace(image=SimpleNamespace(base=raw_uri)),
+            config=replace(config, image_uri=raw_uri),
+            work_root=resolved_root,
+            host=effective_host,
+            ssh_opts=ssh_opts,
+        )
+    else:
+        sif_path = raw_uri
+
+    sha256_hex = ""
+    if config.runtime in ("apptainer", "singularity") and not _is_remote_container_uri(sif_path):
+        sha256_hex = _hash_cluster_file(sif_path, host=effective_host, ssh_opts=ssh_opts)
+    if python or imports:
+        py_bin = python or "python3"
+        import_stmt = "import " + ", ".join(("runplz", *imports))
+        if config.runtime in ("apptainer", "singularity"):
+            check_argv = [config.runtime, "exec", sif_path, py_bin, "-I", "-c", import_stmt]
+        elif config.runtime == "docker":
+            check_argv = ["docker", "run", "--rm", sif_path, py_bin, "-I", "-c", import_stmt]
+        else:
+            check_argv = [py_bin, "-I", "-c", import_stmt]
+        _exec_cluster(check_argv, host=effective_host, ssh_opts=ssh_opts)
+
+    baked_initial = readiness.BakedEnvironment.for_slurm(
+        sif_path,
+        sha256=sha256_hex,
+        location=effective_host or "local",
+        python=python,
+        imports=tuple(imports),
+        software=profile.software if profile else None,
+        metadata=(("name", name),) if name else (),
+    )
+    receipt = None
+    if profile is not None:
+        stamp = time.time()
+        checks: list[tuple[str, bool]] = []
+        if profile.return_path:
+            checks.append(("return_path", True))
+        if profile.metadata:
+            checks.append(("metadata", True))
+        target_cfg = replace(
+            config,
+            image_uri=sif_path,
+            baked_environment=baked_initial,
+            readiness=profile,
+            readiness_receipt=None,
+        )
+        receipt = readiness.Receipt(readiness.scope_key(target_cfg), stamp, tuple(checks))
+    return readiness.BakedEnvironment.for_slurm(
+        sif_path,
+        sha256=sha256_hex,
+        location=effective_host or "local",
+        python=python,
+        imports=tuple(imports),
+        readiness_receipt=receipt,
+        software=profile.software if profile else None,
+        metadata=(("name", name),) if name else (),
+    )
 
 
 def prepare_fanout(
@@ -951,7 +1067,12 @@ def run(
     **_,
 ) -> Optional[dict[str, Any]]:
     """Submit and run ``function`` as a Slurm batch job."""
+    from runplz import readiness
+
     config: SlurmConfig = resolve_backend_config(app, "slurm", function)
+    assessment = readiness.assess(config)
+    if assessment["status"] not in ("not_required", "ready"):
+        raise RuntimeError(f"Slurm readiness check failed ({assessment['status']})")
     policy = (
         app.resolve_placement_policy("slurm", function)
         if hasattr(app, "resolve_placement_policy")
@@ -1036,6 +1157,20 @@ def run(
                 host=effective_host,
                 ssh_opts=ssh_opts,
             )
+    if (
+        not config.dry_run
+        and config.baked_environment is not None
+        and config.baked_environment.artifact_id
+        and config.runtime in ("apptainer", "singularity")
+    ):
+        effective_sif = image_uri_override or _container_image_uri(function, config)
+        if not _is_remote_container_uri(effective_sif):
+            observed_sha = _hash_cluster_file(effective_sif, host=effective_host, ssh_opts=ssh_opts)
+            if observed_sha != config.baked_environment.artifact_id:
+                raise RuntimeError(
+                    f"Slurm baked SIF checksum mismatch for {effective_sif}: "
+                    f"expected {config.baked_environment.artifact_id}, got {observed_sha}"
+                )
 
     sbatch_script = render_sbatch_script(
         job_name=job_name,
