@@ -1522,7 +1522,12 @@ def _warm_gcp_worker(
                 "command -v rsync >/dev/null && " + state.cfg.native_environment.check_command()
             )
         else:
-            ssh.ensure_docker(target, timeout_s=min(budget(), 420), ssh_opts=opts)
+            ssh.ensure_docker(
+                target,
+                timeout_s=min(budget(), 420),
+                ssh_opts=opts,
+                ephemeral=state.cfg.on_finish != "leave",
+            )
             base = function.image.base
             if not base:
                 budget()
@@ -2183,6 +2188,12 @@ def build_create_command(
         # Spot instances that GCP reclaims should stay down; a restart
         # would resume a box with no job on it and bill for it.
         cmd.append("--no-restart-on-failure")
+    if cfg.on_finish != "leave":
+        from runplz.backends.ssh_common import disable_unattended_upgrades_script
+
+        cmd.append(
+            "--metadata=startup-script=" + disable_unattended_upgrades_script(use_sudo=False)
+        )
     limit, term_action = worker_deadline(cfg, detached, worker_lifetime_seconds)
     if limit is not None:
         if preserve_at_deadline:
